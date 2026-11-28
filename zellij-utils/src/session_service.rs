@@ -566,12 +566,16 @@ fn session_up_inside(argument: &str) -> Option<&str> {
 /// exactly as written - a bare `zellij` from an `sh -c` job is not an absolute path and is not
 /// turned into one, because a relative name is precisely the thing a caller comparing against a
 /// pinned path needs to see.
+///
+/// Zellij's own global options may sit between the binary and the subcommand - `zellij --layout
+/// <file> session up work` - so the binary is the word before those, not the word before `session`.
 pub fn session_up_exe(exec: &[String]) -> Option<&str> {
     if let Some(index) = exec
         .windows(2)
         .position(|pair| pair[0] == "session" && pair[1] == "up")
     {
-        return index.checked_sub(1).map(|before| exec[before].as_str());
+        let words: Vec<&str> = exec[..index].iter().map(String::as_str).collect();
+        return binary_before_global_options(&words);
     }
     exec.iter().find_map(|argument| {
         let words = word_spans(argument);
@@ -579,8 +583,79 @@ pub fn session_up_exe(exec: &[String]) -> Option<&str> {
         let index = words
             .windows(2)
             .position(|pair| word(&pair[0]) == "session" && word(&pair[1]) == "up")?;
-        index.checked_sub(1).map(|before| word(&words[before]))
+        let before: Vec<&str> = words[..index].iter().map(word).collect();
+        binary_before_global_options(&before)
     })
+}
+
+/// Zellij's global options that take a value as the next argument. `--layout=<file>` is one word
+/// and needs no entry.
+const GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--config",
+    "--config-dir",
+    "--data-dir",
+    "-l",
+    "--layout",
+    "--layout-string",
+    "--max-panes",
+    "-n",
+    "--new-session-with-layout",
+    "-s",
+    "--session",
+    "--server",
+];
+
+/// Whether `word` is a global option that takes the next word as its value: a listed flag, or a
+/// cluster of short flags that ends in one (`-dl <file>`).
+fn takes_a_value(word: &str) -> bool {
+    if GLOBAL_VALUE_FLAGS.contains(&word) {
+        return true;
+    }
+    match word.strip_prefix('-') {
+        Some(cluster) if !cluster.starts_with('-') && !cluster.contains('=') => {
+            cluster.chars().last().map_or(false, |last| {
+                GLOBAL_VALUE_FLAGS.contains(&format!("-{}", last).as_str())
+            })
+        },
+        _ => false,
+    }
+}
+
+/// Whether everything in `words` reads as zellij's global options: flags, each with its value.
+fn only_global_options(words: &[&str]) -> bool {
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        if !word.starts_with('-') {
+            return false;
+        }
+        if takes_a_value(word) && rest.next().is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The binary among `words`, which end where the subcommand begins. A candidate is a word that only
+/// global options follow. Several words can qualify: in `caffeinate -s zellij` both `caffeinate`
+/// and `zellij` do, and in `zellij --layout <file>` both `zellij` and the file do. So a word named
+/// `zellij` wins. Otherwise a word that is the value of the flag before it is not the binary, and
+/// the first remaining candidate is. None when nothing but options precedes the subcommand.
+fn binary_before_global_options<'a>(words: &[&'a str]) -> Option<&'a str> {
+    let named_zellij = |word: &str| {
+        std::path::Path::new(word)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map_or(false, |name| name == "zellij")
+    };
+    let candidates: Vec<usize> = (0..words.len())
+        .filter(|&index| !words[index].starts_with('-') && only_global_options(&words[index + 1..]))
+        .collect();
+    let first =
+        |keep: &dyn Fn(usize) -> bool| candidates.iter().copied().find(|&index| keep(index));
+    first(&|index| named_zellij(words[index]))
+        .or_else(|| first(&|index| index == 0 || !takes_a_value(words[index - 1])))
+        .map(|index| words[index])
 }
 
 /// What the config's `pin_exe` and the installed unit say between them.
@@ -4988,6 +5063,83 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(session_up_exe(&bare), None);
+    }
+
+    /// A LaunchAgent that runs `zellij --layout <file> session up <name>` read the layout file as
+    /// its binary, so `pin_exe` warned every tick and the restart preflight ran the layout file.
+    #[test]
+    fn global_options_before_the_subcommand_are_not_the_binary() {
+        let to_vec = |words: &[&str]| words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let layout = to_vec(&[
+            "/opt/homebrew/bin/zellij",
+            "--layout",
+            "/srv/project/layout.kdl",
+            "session",
+            "up",
+            "work",
+        ]);
+        assert_eq!(session_up_exe(&layout), Some("/opt/homebrew/bin/zellij"));
+        assert_eq!(session_up_target(&layout), Some("work"));
+
+        let mixed = to_vec(&[
+            "/data/zellij/bin/zellij",
+            "-c",
+            "/etc/zj.kdl",
+            "--debug",
+            "--layout=/tmp/l.kdl",
+            "session",
+            "up",
+            "work",
+        ]);
+        assert_eq!(session_up_exe(&mixed), Some("/data/zellij/bin/zellij"));
+
+        let shell = to_vec(&[
+            "/bin/sh",
+            "-c",
+            "exec /opt/homebrew/bin/zellij --layout '/my dir/l.kdl' session up work",
+        ]);
+        assert_eq!(session_up_exe(&shell), Some("/opt/homebrew/bin/zellij"));
+
+        // a wrapper's own flag that is spelt like a zellij value flag does not swallow the binary
+        let caffeinate = to_vec(&[
+            "/usr/bin/caffeinate",
+            "-s",
+            "/opt/homebrew/bin/zellij",
+            "session",
+            "up",
+            "work",
+        ]);
+        assert_eq!(
+            session_up_exe(&caffeinate),
+            Some("/opt/homebrew/bin/zellij")
+        );
+
+        // a cluster of short flags that ends in a value flag takes the value
+        let cluster = to_vec(&[
+            "/opt/z/zellij",
+            "-dl",
+            "/srv/l.kdl",
+            "session",
+            "up",
+            "work",
+        ]);
+        assert_eq!(session_up_exe(&cluster), Some("/opt/z/zellij"));
+
+        // a renamed binary is still found when nothing is named zellij
+        let renamed = to_vec(&[
+            "/opt/zj-dev",
+            "--layout",
+            "/srv/l.kdl",
+            "session",
+            "up",
+            "work",
+        ]);
+        assert_eq!(session_up_exe(&renamed), Some("/opt/zj-dev"));
+
+        // options with no binary in front name none
+        let options_only = to_vec(&["--layout", "l.kdl", "session", "up", "work"]);
+        assert_eq!(session_up_exe(&options_only), None);
     }
 
     /// Turning `pin_exe` on AFTER `session enable` is the state that looks like the feature does not

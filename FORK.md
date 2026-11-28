@@ -2013,6 +2013,15 @@ somewhere inside itself. So the warning says what the scan can support — *no l
 found naming `session up <name>`; one that reaches it through a wrapper may not be recognisable from
 its plist* — rather than the stronger claim that no agent runs it whatever its label.
 
+**The binary a job runs is the word before zellij's global options.** `pin_exe`, `session status`
+and the `session restart` preflight read the job's binary from its command line. They took the word
+right before `session`. A job that runs `zellij --layout <file> session up <name>` therefore reported
+the layout file as its binary. The pin warning then fired on every watchdog tick, and the preflight
+tried to run the layout file with `--version`. The reader now steps back over zellij's global
+options (`--layout <file>`, `-c <file>`, `--debug`, `--layout=<file>`, `-dl <file>`, and the rest)
+and takes the word before them. When a wrapper's own flag reads like one of zellij's
+(`caffeinate -s zellij`), a word whose file name is `zellij` wins.
+
 ### The timer is found through the service it starts
 
 The patch above found the **service** by behaviour. The timer line one row below it still derived a
