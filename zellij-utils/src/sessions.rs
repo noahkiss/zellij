@@ -1132,6 +1132,14 @@ pub struct SessionListEntry {
     /// `server_identity_fields` for the two ways it is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_version: Option<String>,
+    /// Whether moving this session onto the build running this command needs a restart. It is the
+    /// same decision `session restart --dry-run` prints, so a newer build that declares the same
+    /// server reads `false`. Anything not known reads `true`. Absent for a dead session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_needed: Option<bool>,
+    /// Why, in the words of the `session restart --dry-run` line. Present with `restart_needed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_reason: Option<String>,
 }
 
 /// What `ls --json` reports about the binary behind one live session.
@@ -1158,21 +1166,38 @@ fn server_identity_fields(name: &str, is_dead: bool) -> ServerIdentityFields {
         return ServerIdentityFields::default();
     }
     let Some(server) = crate::session_lifecycle::the_server_for_session(name) else {
-        return ServerIdentityFields::default();
+        // nothing is known about the server, but the session is live: a restart reads as needed,
+        // as `session restart --dry-run` says
+        let (restart_needed, restart_reason) =
+            restart_fields(None, crate::session_lifecycle::BuildMatch::Unknown);
+        return ServerIdentityFields {
+            restart_needed,
+            restart_reason,
+            ..Default::default()
+        };
     };
     let stamp = std::fs::read_to_string(server_version_stamp_file_name(&session_id_for(name))).ok();
     let Some(theirs) = crate::session_lifecycle::executable_of_server(&server) else {
+        let version = server_version(
+            crate::session_lifecycle::BuildMatch::Unknown,
+            stamp.as_deref(),
+            server.pid,
+        );
+        let (restart_needed, restart_reason) = restart_fields(
+            version.as_deref(),
+            crate::session_lifecycle::BuildMatch::Unknown,
+        );
         return ServerIdentityFields {
-            server_version: server_version(
-                crate::session_lifecycle::BuildMatch::Unknown,
-                stamp.as_deref(),
-                server.pid,
-            ),
+            server_version: version,
+            restart_needed,
+            restart_reason,
             ..Default::default()
         };
     };
     let ours = crate::session_lifecycle::own_executable();
     let verdict = crate::session_lifecycle::compare_builds(ours.as_ref(), Some(&theirs));
+    let version = server_version(verdict, stamp.as_deref(), server.pid);
+    let (restart_needed, restart_reason) = restart_fields(version.as_deref(), verdict);
     ServerIdentityFields {
         server_exe: Some(theirs.path.display().to_string()),
         server_build_id: theirs.build_id.as_ref().map(|id| {
@@ -1189,7 +1214,22 @@ fn server_identity_fields(name: &str, is_dead: bool) -> ServerIdentityFields {
             .to_owned(),
         ),
         server_exe_replaced: theirs.replaced.then_some(true),
-        server_version: server_version(verdict, stamp.as_deref(), server.pid),
+        server_version: version,
+        restart_needed,
+        restart_reason,
+    }
+}
+
+/// `restart_needed` and `restart_reason` for a server running `version` whose build compares with
+/// this one as `build`.
+fn restart_fields(
+    version: Option<&str>,
+    build: crate::session_lifecycle::BuildMatch,
+) -> (Option<bool>, Option<String>) {
+    use crate::session_lifecycle::{restart_need, RestartNeed, SERVER_UNCHANGED};
+    match restart_need(VERSION, &SERVER_UNCHANGED, version, build) {
+        RestartNeed::Needed(why) => (Some(true), Some(why)),
+        RestartNeed::NotNeeded(why) => (Some(false), Some(why)),
     }
 }
 
@@ -1293,6 +1333,8 @@ struct ServerIdentityFields {
     server_build: Option<String>,
     server_exe_replaced: Option<bool>,
     server_version: Option<String>,
+    restart_needed: Option<bool>,
+    restart_reason: Option<String>,
 }
 
 /// Build the `ls --json` listing from the session names and the metadata each live session wrote.
@@ -1331,6 +1373,8 @@ pub fn session_list_entries(
                 server_build: server.server_build,
                 server_exe_replaced: server.server_exe_replaced,
                 server_version: server.server_version,
+                restart_needed: server.restart_needed,
+                restart_reason: server.restart_reason,
                 name,
             }
         })
@@ -2179,6 +2223,7 @@ mod tests {
         let rendered = serde_json::to_string(&entries[0]).expect("TEST");
         assert!(!rendered.contains("connected_clients"), "{}", rendered);
         assert!(!rendered.contains("server_"), "{}", rendered);
+        assert!(!rendered.contains("restart_"), "{}", rendered);
     }
 
     /// A live session nothing is actually serving - which is every session in these tests, and any
@@ -2204,6 +2249,13 @@ mod tests {
         assert_eq!(entries[0].connected_clients, Some(1));
         let rendered = serde_json::to_string(&entries[0]).expect("TEST");
         assert!(!rendered.contains("server_"), "{}", rendered);
+        // a live session nothing is known about needs a restart, as the dry-run says
+        assert_eq!(entries[0].restart_needed, Some(true));
+        assert!(entries[0]
+            .restart_reason
+            .as_deref()
+            .expect("TEST")
+            .contains("not known"));
     }
 
     /// The three verdicts are the strings a consumer matches on, and `unknown` is one of them - it
@@ -2225,6 +2277,8 @@ mod tests {
             server_build: Some("unknown".to_owned()),
             server_exe_replaced: None,
             server_version: None,
+            restart_needed: None,
+            restart_reason: None,
         };
         let rendered = serde_json::to_string(&entry).expect("TEST");
         assert!(
@@ -2263,6 +2317,8 @@ mod tests {
             server_build: None,
             server_exe_replaced: None,
             server_version: Some("0.45.1-nkmk.36".to_owned()),
+            restart_needed: None,
+            restart_reason: None,
         };
         let rendered = serde_json::to_string(&entry).expect("TEST");
         assert!(
@@ -2273,6 +2329,67 @@ mod tests {
         entry.server_version = None;
         let rendered = serde_json::to_string(&entry).expect("TEST");
         assert!(!rendered.contains("server_version"), "{}", rendered);
+    }
+
+    /// `restart_needed` is the dry-run's decision: the same build, or a server this build declares
+    /// the same, needs none; a version it does not list, or none known, needs one.
+    #[test]
+    fn restart_fields_follow_the_restart_decision() {
+        use crate::session_lifecycle::{BuildMatch, SERVER_UNCHANGED};
+        let (needed, why) = restart_fields(Some(VERSION), BuildMatch::Same);
+        assert_eq!(needed, Some(false));
+        assert!(why.expect("TEST").contains("already runs this build"));
+
+        let (needed, _) = restart_fields(None, BuildMatch::Unknown);
+        assert_eq!(needed, Some(true));
+
+        let (needed, _) = restart_fields(Some("0.0.1-unlisted"), BuildMatch::Different);
+        assert_eq!(needed, Some(true));
+
+        if SERVER_UNCHANGED.declared_for == VERSION {
+            if let Some(listed) = SERVER_UNCHANGED.same_server_as.first() {
+                let (needed, why) = restart_fields(Some(listed), BuildMatch::Different);
+                assert_eq!(needed, Some(false));
+                assert!(why.expect("TEST").contains("declares the same server"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_restart_fields_are_in_the_json_only_when_known() {
+        let mut entry = SessionListEntry {
+            name: "s".to_owned(),
+            created_seconds_ago: 1,
+            is_current: false,
+            is_dead: false,
+            connected_clients: None,
+            web_client_count: None,
+            web_clients_allowed: None,
+            tab_count: None,
+            pane_count: None,
+            server_exe: None,
+            server_build_id: None,
+            server_build: None,
+            server_exe_replaced: None,
+            server_version: None,
+            restart_needed: Some(false),
+            restart_reason: Some("the session already runs this build".to_owned()),
+        };
+        let rendered = serde_json::to_string(&entry).expect("TEST");
+        assert!(
+            rendered.contains(r#""restart_needed":false"#),
+            "{}",
+            rendered
+        );
+        assert!(
+            rendered.contains(r#""restart_reason":"the session already runs this build""#),
+            "{}",
+            rendered
+        );
+        entry.restart_needed = None;
+        entry.restart_reason = None;
+        let rendered = serde_json::to_string(&entry).expect("TEST");
+        assert!(!rendered.contains("restart_"), "{}", rendered);
     }
 
     #[test]

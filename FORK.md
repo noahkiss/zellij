@@ -4761,7 +4761,14 @@ build", which is the question a script asks.
 * `server_version` — the version the server is running: what its `zellij --version` prints after
   "zellij ", such as `0.45.1-nkmk.36`. Absent when it is not known.
 
-All five are absent for a dead session, and for a live one with two servers for its name. The first
+* `restart_needed` — whether moving the session onto the build running the command needs a
+  restart. It is the decision `session restart --dry-run` prints: `false` when the session already
+  runs this build, or runs a version this build declares the same server as. Anything not known
+  reads `true`.
+* `restart_reason` — why, in the words of the dry-run's `restart` line.
+
+`restart_needed` and `restart_reason` are on every live session; the other five are absent for a
+dead session, and for a live one with two servers for its name. The first
 four are also absent for a live one whose executable the platform will not answer about. Each is
 omitted rather than null, like the metadata fields beside them, so a consumer that sees `server_exe`
 can trust it.
