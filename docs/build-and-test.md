@@ -12,8 +12,8 @@ cargo test -p zellij-utils --profile quick   # the loop: the area you changed
 Local runs the quick loop. The branch push runs the full gate: `rust.yml` triggers on every
 `feat/**`, `fix/**`, `rc/**` (and the other prefixes it lists) push and runs `cargo xtask build`
 (the plugins from source, so wasm is covered), `cargo xtask test` on every crate, `cargo xtask
-integration-test`, the `--no-web` pass and the assets check, on Linux and macOS. The pull request
-adds the Docker e2e suite. Do not repeat that locally; read it with `gh run list` and
+integration-test`, the `--no-web` pass and the assets check, on Linux and macOS. `e2e.yml` runs
+the Docker e2e suite and the plugin-system suite on the same pushes. Do not repeat that locally; read it with `gh run list` and
 `gh run view --log-failed`. Local release builds are not a gate either: `release.yml` builds the
 artifact that ships.
 
@@ -43,10 +43,9 @@ binary to CI.
 -p zellij-server -p zellij-client`, plus `-p zellij` after a plugins-only build) are the fast loop.
 `cargo xtask integration-test` is the whole-app suite the `Rust` workflow runs — snapshot changes
 that touch pane titles or handles land here, and nothing in the fast loop covers it. The Docker
-e2e suite (`src/tests/e2e`, the `End to End tests` workflow) runs on pushes to `main` and on pull
-requests — **an `rc/**` push never exercises it**, which is why the RC opens a pull request. The
-release gate is a green `Rust` run on the RC branch and green `Rust` and `End to End tests` runs
-on its pull request, on the exact commit to be tagged, checked with `gh run list`. Run the
+e2e suite (`src/tests/e2e`, the `End to End tests` workflow) runs on the same branch pushes as
+`Rust`. The release gate is green `Rust`, `End to End tests` and `Leak scan` runs on the exact
+commit to be tagged, checked with `gh run list`. No pull request is opened. Run the
 integration suite locally only when you expect a snapshot to change, because accepting a snapshot
 needs a local run. The v16 release shipped with four stale integration snapshots and two stale
 e2e snapshots because local gates covered only the first surface. v19 reached `main` with six
@@ -56,11 +55,13 @@ stale plugin-system snapshots for the same reason, fixed in `5fef6e6b1` before t
 a private or tailnet address, a tailnet name, or a term on the private deny list.** It runs on
 every branch and tag push. Locally: `.github/scripts/leak-scan.sh <base> HEAD` (set
 `LEAK_SCAN_DENY_FILE` to check the deny list too), and `leak-scan-test.sh` beside it; a known
-upstream fixture goes in `leak-scan-allowlist.txt` there. FORK.md has the deny list's rules.
+upstream fixture goes in `leak-scan-allowlist.txt` there. FORK.md describes the deny list.
 
-**That e2e job is also the only runner of zellij-server's `--ignored` plugin-system suite.**
-`cargo xtask ci e2e --test` runs the Docker e2e tests, then runs `cargo test -- --ignored` inside
-`zellij-server` (`xtask/src/ci.rs:195-221`). Nothing else passes `--ignored` — not `cargo xtask
+**The `End to End tests` workflow is also the only runner of zellij-server's `--ignored`
+plugin-system suite.** Its `plugin-system` job runs `cargo test -- --ignored` inside
+`zellij-server`, in parallel with the Docker job; locally, `cargo xtask ci e2e --test` runs both
+(`xtask/src/ci.rs:195-221`). The workflow builds with fat LTO off
+(`CARGO_PROFILE_RELEASE_LTO=false`), because these tests never run the shipped binary. Nothing else passes `--ignored` — not `cargo xtask
 test`, not the nextest suites — so the fast loop never compiles those tests, let alone runs them.
 Their snapshots capture `RunCommand`'s derived `Debug`, so a new field on it lands here and in no
 other surface. Run them locally only when `RunCommand`'s `Debug` changes; without Docker:

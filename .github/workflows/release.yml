@@ -165,9 +165,11 @@ jobs:
           cache: false
           rustflags: ""
 
+      # Restore only: a tag's cache entry is never read again, and it evicts main's.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+          save-if: false
 
       # ZELLIJ_BUILD_DATE is what `zellij --version` reports as the build date. It is deliberately
       # set here and nowhere else: a local `cargo build` leaves it unset and stays reproducible.

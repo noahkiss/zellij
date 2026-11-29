@@ -62,10 +62,11 @@ rebase onto a new upstream tag carves the series into one commit per area, and e
 body lists its ledger entries, one per line.
 
 1. **Branch per patch.** Never commit a patch to main directly.
-2. **Prove it with a release candidate, on the branch.** Tag `v<version>-rc.N` and push the tag by
-   name (`git push origin v<version>-rc.N`); `push.followTags` is off. `release.yml` publishes an
-   RC as a `--prerelease` and bumps the separate `zellij-nkmk-rc` formula, so a candidate installs
-   beside the release:
+2. **Prove a server change with a release candidate, on the branch.** A patch that changes only
+   the CLI client skips this step: its green branch run is the proof. Tag `v<version>-rc.N` and
+   push the tag by name (`git push origin v<version>-rc.N`); `push.followTags` is off.
+   `release.yml` publishes an RC as a `--prerelease` and bumps the separate `zellij-nkmk-rc`
+   formula, so a candidate installs beside the release:
 
    ```
    brew update && brew unlink zellij-nkmk
@@ -76,9 +77,9 @@ body lists its ledger entries, one per line.
 
    An RC binary reports the RC (`zellij --version` prints `0.45.0-nkmk.12-rc.1`). RC tags are
    proof, never install targets.
-3. **Open a pull request when the RC tag goes up.** The `End to End tests` workflow runs only on
-   a pull request and on a push to `main`. Do not tag the release until it is green. The PR is
-   never merged: land as below and close it.
+3. **Wait for the branch's CI.** `Rust`, `End to End tests` and `Leak scan` run on each push to
+   a topic branch (the prefixes `rust.yml` lists). Open no pull request. Tag only when all three
+   are green.
 4. **Land by squash-merge**, with `FORK.md` updated in that commit.
 5. **Tag the final release from main** (`v<version>`, no suffix) and push it by name.
 
@@ -99,7 +100,7 @@ cargo check -p session-manager --target wasm32-wasip1   # after any zellij-utils
 - **A change to `zellij-utils` must also build for wasm.** The plugins are checked in prebuilt,
   so local builds stay green while CI's `cargo xtask build` fails.
 - **A release needs three green surfaces:** the nextest suites, `cargo xtask integration-test`
-  (the `Rust` workflow), and the Docker e2e suite (`End to End tests`, on the pull request).
+  (the `Rust` workflow), and the Docker e2e and plugin-system suites (`End to End tests`).
   Check the runs with `gh run list` after you push.
 - **To refresh the checked-in plugin assets** run `cargo xtask build --plugins-only --release`.
 - Windows is not a shipped target. Do not spend effort on a Windows-only failure.

@@ -16,6 +16,12 @@ name: Rust
 # "push, wait for Rust green, then tag" has nothing to wait for. The version bump
 # touches Cargo.toml and always runs, so gate the tag on that push's run.
 #
+# No pull_request trigger: the fork lands patches by squash-merge and opens no pull request, so
+# the branch push is the gate. e2e.yml runs on the same branches.
+#
+# Caches are saved from main only (cache-save-if). A branch run restores main's cache and saves
+# nothing, so branch entries no longer evict main's and send main runs in cold.
+#
 # Topic branches run too. The flow in AGENTS.md is "branch per patch, prove it with
 # an RC tag from the branch, then squash-merge" - so the branch is where a patch has
 # to go green, and before this the only way to get a run on one was a manual
@@ -36,13 +42,6 @@ on:
       - 'style/**'
       - 'test/**'
       - 'rc/**'
-    paths-ignore:
-      - '**.md'
-      - 'LICENSE.md'
-      - 'docs/**'
-      - 'assets/**.md'
-  pull_request:
-    branches: [main]
     paths-ignore:
       - '**.md'
       - 'LICENSE.md'
@@ -92,6 +91,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
         run: cargo xtask build
@@ -125,6 +125,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
         run: cargo xtask test
@@ -158,6 +159,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -195,6 +197,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -229,6 +232,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test without web support
         run: cargo xtask test --no-web
@@ -244,6 +248,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test xtask
         run: cargo test -p xtask
@@ -278,6 +283,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check Format
         run: cargo xtask format --check

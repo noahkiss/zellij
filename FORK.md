@@ -10491,9 +10491,17 @@ it lands, which is what "prove it on the branch" needs. The list is enumerated r
 that `backup/` snapshots and `rebase/` scratch branches do not each burn a full matrix, and a
 `rust-${{ github.ref }}` concurrency group cancels a superseded push. From nkmk.31 that applies to
 topic branches only: a run on `main` or a tag is never cancelled, in `rust.yml` or `e2e.yml`,
-because a release needs green runs on the exact tagged commit. `e2e.yml` is deliberately not
-on that list — it builds a binary and drives it through a docker terminal, and it is the slowest
-thing here — but it now has a `workflow_dispatch`, so it can be aimed at a branch on demand.
+because a release needs green runs on the exact tagged commit. `e2e.yml` triggers on the same
+list, and neither workflow has a `pull_request` trigger: the fork opens no pull request, so the
+branch push is the gate.
+
+**The gate is slimmed without touching what ships.** `e2e.yml` builds with fat LTO off
+(`CARGO_PROFILE_RELEASE_LTO=false`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`): its tests run a
+musl binary that never ships, so the release profile's long link buys them nothing. `release.yml`
+keeps the profile. zellij-server's `--ignored` plugin-system suite runs as its own job beside the
+Docker job, not after it. Caches are saved from `main` only (`cache-save-if`), and `release.yml`
+restores but never saves (`save-if: false`): branch and tag entries had been evicting main's under
+the repository's cache limit, so main runs started cold.
 
 **Dependabot opens no pull requests.** Upstream's `.github/dependabot.yml` is kept, with
 `open-pull-requests-limit: 0` on every entry. A bot commit does not fit a patch series: dependencies
@@ -10501,7 +10509,8 @@ move when the base moves to a newer upstream tag. The file is edited rather than
 upstream change to it conflicts on one line instead of on the whole file. Vulnerability alerts stay
 on; automated security fixes are off in the repository settings.
 
-A patch is proved as a **release candidate** before it lands. On its branch, bump the version it is
+A patch that changes the server is proved as a **release candidate** before it lands; a
+CLI-only patch's green branch run is its proof. On its branch, bump the version it is
 heading for, then tag `v<version>-rc.1` and push the tag. The pipeline runs exactly as below, with
 three differences: the workspace version is patched to the whole tag before the build, the GitHub
 release is marked `--prerelease`, and the tap bump rewrites `zellij-nkmk-rc` instead of
@@ -10526,8 +10535,8 @@ squash-merge the branch and cut the final tag from main:
 
 1. Land the patches, bump the workspace version in `Cargo.toml` (and the `zellij-client` /
    `zellij-server` pins), `cargo build --release` once so `Cargo.lock` is current, commit.
-2. `git push origin main`, wait for the **`Rust`** workflow to go green — it builds the plugins
-   from source, which `Release` does not — then `git tag v<version> && git push origin v<version>`.
+2. `git push origin main`, wait for the **`Rust`** and **`End to End tests`** workflows to go
+   green — `Rust` builds the plugins from source, which `Release` does not — then `git tag v<version> && git push origin v<version>`.
    Tags are immutable once a formula pins them — never move one.
 3. Watch the run: `gh run watch -R noahkiss/zellij $(gh run list -R noahkiss/zellij --workflow=release.yml --limit 1 --json databaseId --jq '.[0].databaseId')`.
 4. The tap bump runs itself. The `bump-tap` job dispatches `bump-zellij.yml` in

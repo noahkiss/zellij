@@ -59,8 +59,8 @@ kinds of rewrite, two checks:
 - **New base — rebase.** Run `git range-diff <old-base>..<old-tip> <new-base>..<new-tip>`. It shows
   each patch's drift on its own, so a conflict resolved wrong stands out from the base moving under
   it. Read every patch it marks `!`. Then run the whole gate from "Build and test": the nextest
-  suites, `cargo xtask integration-test`, the wasm check, and e2e — which runs on a pull request
-  and on a push to `main`, never on a bare `rc/**` push.
+  suites, `cargo xtask integration-test`, the wasm check, and e2e, which runs on every topic-branch
+  push, `rc/**` included.
 
 Keep the pre-rewrite tip on a `backup/main-pre-<rewrite>-<date>` branch until both the checks and
 the next release pass; it is the `<old-tip>` those commands need, and the only place to bisect.
