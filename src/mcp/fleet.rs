@@ -202,7 +202,7 @@ pub fn merge(
 }
 
 /// The one instruction an agent listing carries: how to send a message to a row.
-pub const HOW_TO_MESSAGE: &str = "To message an agent, call zellij_send with to = \
+pub const HOW_TO_MESSAGE: &str = "To message an agent, call zellij_message_agent with to = \
 host/tab, host/handle or the agent's name: \"X on <machine>\" is to=<machine>/X, and one agent \
 must match. It waits until that agent is idle and nobody is typing there, and says delivered, \
 queued or refused. A pane entry's address works as to = host/session/handle. Do not wait for \

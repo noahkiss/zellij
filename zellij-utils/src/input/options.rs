@@ -922,7 +922,7 @@ pub struct Options {
     pub person_name: Option<String>,
     /// How long `send-message` holds a message that does not pass `--expire-s`: `"never"`, a
     /// whole number of seconds, or a number with `s`, `m`, `h` or `d` (`"4h"`). Read by the CLI
-    /// on the receiving machine, where `zellij_send` runs it; the session never reads it. Unset
+    /// on the receiving machine, where `zellij_message_agent` runs it; the session never reads it. Unset
     /// means 30 minutes
     #[clap(skip)]
     #[serde(default)]

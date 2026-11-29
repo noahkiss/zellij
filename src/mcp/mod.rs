@@ -40,9 +40,17 @@ use tools::reason;
 use zellij_utils::consts::VERSION;
 
 /// What a client is told this server is, before it asks for anything.
+///
+/// Line 1 is the routing rule, one sentence with no newline in it: Codex shows only the first line
+/// of a server's instructions, cut at 250 characters, and pi shows only the first line. The `\`
+/// continuations below keep it one line in the string.
 const INSTRUCTIONS: &str = "\
-Drive a running zellij session: read what is on a pane, wait for something to happen in one, type
-into one, and make or close panes and tabs.
+Drive a running zellij session and message the coding agents in its panes: \
+\"the X agent\" or \"X on boxa\" is an agent in a pane, reached with zellij_message_agent to=X, \
+never a subagent.
+
+Read what is on a pane, wait for something to happen in one, type into one, and make or close
+panes and tabs.
 
 Start with zellij_overview. Panes are addressed by their two-word handle - `sunny-otter` - which is
 the pane's address, survives a session restore, and is what every other tool wants. An integer id
@@ -75,18 +83,19 @@ zellij_create never splits or floats.
 
 zellij_overview with scope=agents answers which panes are running a coding agent, and which agent
 each one is, including its live messaging name. Refresh the list before addressing another agent.
-To message another agent, on this machine or another, use zellij_send: it finds the agent by host,
+To message another agent, on this machine or another, use zellij_message_agent: it finds the agent by host,
 tab, handle, name or project, and types the message in only when that agent is idle and nobody is
 typing there (an OpenCode agent gets it through its own server instead). Do not wait for the answer: it arrives typed into your own prompt as a new message
 once you are idle, so end your turn or carry on. Use zellij_write_input for a pane that runs no
 agent.
-The agents prompt and zellij://agents resource return the same live list.
+The agents prompt and zellij://agents resource return the same live list; the prompt opens
+with the first line of these instructions.
 
 Sessions on other machines: write `session` as `host/session` - `boxa/work` - and every tool acts
 on that session over ssh, the same as on a local one. Only hosts listed in remote_hosts in
 config.kdl are reachable. zellij_overview with scope=fleet lists the coding agents in every
 session on every listed host, one row per agent, with its host and session. `develop on boxa`
-is zellij_send to=boxa/develop.";
+is zellij_message_agent to=boxa/develop.";
 
 /// The server itself. It holds nothing: every answer comes from a child process.
 #[derive(Clone, Debug, Default)]
@@ -124,8 +133,10 @@ impl ZellijMcp {
         remote::RemoteHosts::load(self.config_path.as_deref())
     }
 
-    /// One tool call, and the parameters it was given that its tool does not take.
+    /// One tool call, and the parameters it was given that its tool does not take. An old tool
+    /// name runs as the tool it now names.
     async fn call(&self, name: &str, arguments: Map<String, Value>) -> CallToolResult {
+        let name = tools::canonical(name);
         let ignored = tools::ignored_parameters(name, &arguments);
         let mut result = self.run_call(name, arguments).await;
         note_ignored(&mut result, name, &ignored);
@@ -147,7 +158,7 @@ impl ZellijMcp {
             }
             return fleet::overview(&self.remote_hosts(), local).await;
         }
-        if name == "zellij_send" {
+        if name == "zellij_message_agent" {
             return self.send(&arguments, local).await;
         }
         // `host/session` picks the machine and leaves the bare session for the command line
@@ -296,7 +307,7 @@ impl ZellijMcp {
         (wrote, Some(waited))
     }
 
-    /// `zellij_send`: resolve where the message goes, then run `action send-message` there.
+    /// `zellij_message_agent`: resolve where the message goes, then run `action send-message` there.
     async fn send(&self, arguments: &Map<String, Value>, local: &str) -> CallToolResult {
         let hosts = self.remote_hosts();
         let local_name = hosts.local_name(local);
@@ -441,7 +452,7 @@ impl ZellijMcp {
         with_host(result, &route.target)
     }
 
-    /// `zellij_send cancel=<id>`: run `action message-cancel` in the session that holds the
+    /// `zellij_message_agent cancel=<id>`: run `action message-cancel` in the session that holds the
     /// message. Ids are counted per receiving session, so the session is named, never guessed: a
     /// fall-back to this server's own session could cancel another sender's message there.
     async fn cancel(
@@ -1117,6 +1128,17 @@ fn agents_prompt_list() -> ListPromptsResult {
     result
 }
 
+/// The `agents` prompt: the routing rule, then the live list. The resource is the list alone,
+/// since it is JSON.
+fn agents_prompt_text(agents: &str) -> String {
+    format!("{}\n\n{}", routing_rule(), agents)
+}
+
+/// The instructions' first line, which says what "the X agent" means and how to reach one.
+fn routing_rule() -> &'static str {
+    INSTRUCTIONS.lines().next().unwrap_or(INSTRUCTIONS)
+}
+
 fn agents_resource_list() -> ListResourcesResult {
     let mut result = ListResourcesResult::default();
     result.resources = vec![Resource::new("zellij://agents", "agents")
@@ -1157,7 +1179,7 @@ fn looks_like_uuid(pane: &str) -> bool {
 
 /// What `zellij_write_input` adds when the pane it typed into runs a coding agent.
 ///
-/// `agents` is the session's `list-agents --json`. Any agent row points at `zellij_send`, which
+/// `agents` is the session's `list-agents --json`. Any agent row points at `zellij_message_agent`, which
 /// waits for the agent to be idle and its prompt clear. A row with `message_to` names that address
 /// too, as the harness's own route. A pane with no agent gets no hint.
 fn agent_hint(agents: &str, pane: &str, remote: bool) -> Option<String> {
@@ -1178,7 +1200,7 @@ fn agent_hint(agents: &str, pane: &str, remote: bool) -> Option<String> {
     };
     let same_session = if remote { " with the same session" } else { "" };
     let mut hint = format!(
-        "{}; to message it, use zellij_send to={}{}: it waits until the agent is idle and \
+        "{}; to message it, use zellij_message_agent to={}{}: it waits until the agent is idle and \
          nobody is typing there",
         runs, handle, same_session
     );
@@ -1229,7 +1251,7 @@ impl ServerHandler for ZellijMcp {
             }
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
                 Role::User,
-                self.live_agents().await?,
+                agents_prompt_text(&self.live_agents().await?),
             )])
             .into())
         }
@@ -1338,7 +1360,7 @@ fn record_on_top(
     }
 }
 
-/// `zellij_send reply_to`: the command that looks message `id` up, in `caller_session` only - the
+/// `zellij_message_agent reply_to`: the command that looks message `id` up, in `caller_session` only - the
 /// session of the pane this server runs in, from its own environment. Ids repeat from session to
 /// session, so the lookup never falls back to another one; with no session of its own, a reply
 /// cannot be resolved here at all.
@@ -1390,10 +1412,10 @@ mod tests {
     }
 
     #[test]
-    fn input_hint_points_every_agent_at_zellij_send() {
+    fn input_hint_points_every_agent_at_zellij_message_agent() {
         let rows = r#"[{"handle":"sunny-otter","pane_id":3,"kind":"claude","name":"proj-45"},
             {"handle":"quiet-fox","pane_id":4,"kind":"codex","name":null}]"#;
-        let expected = "this pane runs claude `proj-45`; to message it, use zellij_send \
+        let expected = "this pane runs claude `proj-45`; to message it, use zellij_message_agent \
                         to=sunny-otter: it waits until the agent is idle and nobody is typing there";
         for target in ["sunny-otter", "3", "terminal_3"] {
             assert_eq!(agent_hint(rows, target, false).as_deref(), Some(expected));
@@ -1401,8 +1423,8 @@ mod tests {
         assert_eq!(
             agent_hint(rows, "quiet-fox", true).as_deref(),
             Some(
-                "this pane runs codex; to message it, use zellij_send to=quiet-fox with the same \
-                 session: it waits until the agent is idle and nobody is typing there"
+                "this pane runs codex; to message it, use zellij_message_agent to=quiet-fox with the \
+                 same session: it waits until the agent is idle and nobody is typing there"
             )
         );
         assert!(agent_hint(rows, "missing", false).is_none());
@@ -1422,9 +1444,9 @@ mod tests {
     }
 
     #[test]
-    fn the_server_offers_exactly_the_tools_in_the_table() {
+    fn the_server_offers_exactly_the_tools_in_the_table_and_their_old_names() {
         let listed = tools::tool_list();
-        assert_eq!(listed.len(), tools::TOOLS.len());
+        assert_eq!(listed.len(), tools::TOOLS.len() + tools::ALIASES.len());
         for tool in &listed {
             assert!(
                 tools::tool_spec(&tool.name).is_some(),
@@ -1448,7 +1470,10 @@ mod tests {
         let result = tool_list_result();
         assert_eq!(result.ttl_ms, Some(TOOL_LIST_TTL_MS));
         assert_eq!(result.cache_scope, Some(CacheScope::Private));
-        assert_eq!(result.tools.len(), tools::TOOLS.len());
+        assert_eq!(
+            result.tools.len(),
+            tools::TOOLS.len() + tools::ALIASES.len()
+        );
 
         // and on the wire, where the client actually reads them
         let wire = serde_json::to_value(&result).expect("the tool list serializes");
@@ -1662,6 +1687,51 @@ mod tests {
             assert!(!said.contains("agent-change"), "{}", said);
         }
         assert!(INSTRUCTIONS.contains("until=agent_change"));
+    }
+
+    #[test]
+    fn the_first_line_of_the_instructions_is_the_routing_rule() {
+        // Codex shows only line 1, cut at 250 characters, and pi only line 1: the rule has to be
+        // whole there, and line 1 has to be the whole sentence
+        let mut lines = INSTRUCTIONS.split('\n');
+        let first = lines.next().unwrap();
+        assert!(first.chars().count() <= 250, "{} chars", first.len());
+        assert_eq!(lines.next(), Some(""), "line 1 runs on into line 2");
+        assert!(first.ends_with('.'), "{}", first);
+        for words in [
+            "\"the X agent\"",
+            "zellij_message_agent",
+            "never a subagent",
+        ] {
+            assert!(first.contains(words), "line 1 lacks {}: {}", words, first);
+        }
+        assert_eq!(routing_rule(), first);
+        // Claude Code cuts the instructions at 4,096 characters
+        assert!(INSTRUCTIONS.chars().count() <= 4096);
+        assert!(!INSTRUCTIONS.contains("zellij_send"));
+    }
+
+    #[test]
+    fn the_agents_prompt_opens_with_the_routing_rule() {
+        let text = agents_prompt_text("[]");
+        assert!(text.starts_with(routing_rule()));
+        assert!(text.ends_with("\n\n[]"));
+    }
+
+    #[tokio::test]
+    async fn the_old_send_name_answers_as_the_new_one() {
+        let server = ZellijMcp::default();
+        let arguments = Map::from_iter([("bogus".to_owned(), json!(1))]);
+        let old = server.call("zellij_send", arguments.clone()).await;
+        let new = server.call("zellij_message_agent", arguments).await;
+        assert_eq!(old.is_error, Some(true));
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::to_value(&new).unwrap()
+        );
+        let text = serde_json::to_string(&old.content).unwrap();
+        assert!(text.contains("Pass `to`"), "{}", text);
+        assert!(text.contains("zellij_message_agent"), "{}", text);
     }
 
     #[test]

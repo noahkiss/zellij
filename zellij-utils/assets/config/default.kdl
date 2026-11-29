@@ -761,7 +761,7 @@ context_menu {
 // pane_env_drop "FPATH"
 
 // How long a message to a busy coding agent waits before it expires, when its sender gives no
-// expiry (`send-message --expire-s`, `zellij_send expire_s`)
+// expiry (`send-message --expire-s`, `zellij_message_agent expire_s`)
 // Read on the receiving machine. Seconds, a number with s, m, h or d, or "never"
 // Default: 30 minutes
 //

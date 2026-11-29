@@ -3488,7 +3488,7 @@ pub fn reply_target(
     };
     if !address.host.is_empty() && !is_this_host(&address.host) {
         return Err(format!(
-            "Message {} came from {}, which is another machine. Reply with zellij_send reply_to={}, or on that machine: zellij --session {} action send-message --to {} -- <text>",
+            "Message {} came from {}, which is another machine. Reply with zellij_message_agent reply_to={}, or on that machine: zellij --session {} action send-message --to {} -- <text>",
             id, address.host, id, address.session, address.handle
         ));
     }

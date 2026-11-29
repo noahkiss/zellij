@@ -5266,19 +5266,26 @@ Capability: `action-watch`.
 From nkmk.35 the server also drives sessions on other machines: see [`zellij mcp` reaches sessions
 on other machines over ssh](#zellij-mcp-reaches-sessions-on-other-machines-over-ssh).
 
+Most harnesses defer an MCP server's tools until a search finds them. The key each harness takes to
+load this server's tools up front is in ["The X agent" routes to `zellij_message_agent`, not to a
+subagent](#the-x-agent-routes-to-zellij_message_agent-not-to-a-subagent).
+
 `setup --dump-surface` already describes the whole command tree in one call, which is most of what
 an agent needs. What it cannot do is help a harness that **cannot shell out**, and it cannot be
 gated per verb - an MCP client allows or denies each tool by name, which on a machine where "read a
 pane" and "close a tab" want different answers is the whole point. Hence a server, in the binary, so
 it is version-synced and there is nothing to install.
 
-**Six tools, not eighty-seven.** `zellij_overview` (panes, agents, or the sessions on this
-machine), `zellij_read_pane`, `zellij_wait_for`, `zellij_write_input`, `zellij_create`,
-`zellij_close`. `zellij_close` is the one that cannot be undone, kept apart so a client can allow
-the others without it. Session lifecycle -
+**Seven tools, not eighty-seven.** `zellij_overview` (panes, agents, or the sessions on this
+machine), `zellij_read_pane`, `zellij_wait_for`, `zellij_write_input`, `zellij_message_agent`,
+`zellij_create`, `zellij_close`. `zellij_close` is the one that cannot be undone, kept apart so a
+client can allow the others without it. Session lifecycle -
 `up`, `down`, `restart`, `enable` - is deliberately not among them: those start and stop the thing
-the server is talking to. A test fails if the surface grows past six tools, or a tool past nine
-parameters (eight until nkmk.32, when `zellij_create` took `run_in` and `wait_ready`).
+the server is talking to. `tools/list` also lists `zellij_send`, the old name of
+`zellij_message_agent`, which runs as that tool and is not counted. A test fails if the table
+grows past seven tools, or a tool past nine parameters (eight until nkmk.32, when `zellij_create`
+took `run_in` and `wait_ready`); another fails unless the list is exactly the table plus the old
+names.
 
 **The descriptions are generated from the surface map.** A tool's `Returns:` line is built from the
 same `OUTPUTS` row `--dump-surface` prints, and each input-schema property that stands for a real
@@ -5324,7 +5331,7 @@ past a day is cut to a day, with a warning. A config that does not parse leaves 
 server starts all the same. An older build warns about an unknown top-level key and keeps 300 s.
 Capability: `mcp-wait-timeout`.
 
-**Every tool declares the shape of what it returns**, and it is the same shape for all six: the
+**Every tool declares the shape of what it returns**, and it is the same shape for all seven: the
 CLI's exit code, what it printed - parsed when that was JSON - what it wrote to stderr, and on a
 failure whether it was a miss or an error. The per-operation part stays in the `Returns:` line,
 which is generated. A tool that multiplexes several operations says what each of them returns
@@ -5415,7 +5422,7 @@ listed name or alias alone, and agents wrote the short name a person uses: three
 that is the start or the end of exactly one listed name, alias or first label now reaches that host
 (`alpha/work` reaches a listed `labalpha`), and the answer's `host` names the host in full. Two
 matches, or none, keep the refusal that lists the hosts. Only a word written as a host is matched
-this way: `zellij_send` tries the first word of `to` as a host before it reads it as a session, and
+this way: `zellij_message_agent` tries the first word of `to` as a host before it reads it as a session, and
 that lookup stays exact, so a session is never sent to another machine for sharing a host's prefix.
 
 **`zellij_write_input` `then` waits and reads in the same call (nkmk.47).** Write, then
@@ -9732,7 +9739,7 @@ alias column. MCP-side only; no contract change.
 
 ```
 zellij_overview {"scope": "fleet"}
-To message an agent, call zellij_send with to = host/tab, host/handle or the agent's name ...
+To message an agent, call zellij_message_agent with to = host/tab, host/handle or the agent's name ...
 [{"host": "boxa", "host_alias": "a", "tabs": [
    {"session": "work", "tab": "develop", "panes": [
      {"handle": "brisk-heron", "kind": "claude", "name": "develop-1", "state": "idle", ...,
@@ -9748,7 +9755,7 @@ way a message goes. `zellij_overview` with `scope=agents`, `my_agents` and `flee
 grouped the way a person names an agent: host, then tab (with its session), then pane.
 
 - **The text** is one instruction, `how_to_message`, then the grouped view as JSON. The
-  instruction is static: message an agent with `zellij_send` (see "Agent messages wait until the
+  instruction is static: message an agent with `zellij_message_agent` (see "Agent messages wait until the
   agent is idle and nobody is typing"); "X on <machine>" is `to=<machine>/X`; do not wait for the
   answer, which arrives typed into your own prompt.
 - **Each pane entry keeps only the keys that help a decision** (table below). `display_title` is
@@ -9781,7 +9788,7 @@ grouped the way a person names an agent: host, then tab (with its session), then
 Every other row key stays in the flat `result` only. `pane_id`, `tab_id`, `tab_position`,
 `tab_name`, `session`, `host` and `host_alias` are the groups above the pane. `title` becomes
 `display_title`. `state_at`, `last_output_at` and `chat_started_at` become ages. `message_to`
-and `message_route` stay flat: `zellij_send` reaches every agent, and a bridge id in the grouped
+and `message_route` stay flat: `zellij_message_agent` reaches every agent, and a bridge id in the grouped
 view read as a `to` target. `command`, `pid`, `source`, `session_source`, `agent_id`, `state_app`,
 `state_title`, `state_progress` and `state_working` decide nothing a reader of the grouped view
 does.
@@ -9794,11 +9801,11 @@ row with no session, and the fleet merge's text and structure. MCP-side only; no
 ### The `zellij_write_input` hint names the address that reaches the agent
 
 ```text
-this pane runs claude `project-1`; to message it, use zellij_send to=brisk-heron: it waits until the agent is idle and nobody is typing there, or your harness's messaging tool at `bridge:session_01AbC`
+this pane runs claude `project-1`; to message it, use zellij_message_agent to=brisk-heron: it waits until the agent is idle and nobody is typing there, or your harness's messaging tool at `bridge:session_01AbC`
 ```
 
 After a successful `zellij_write_input` into a pane that runs a coding agent, the hint points at
-`zellij_send`, the guarded route, for every harness and every machine. A target on another machine
+`zellij_message_agent`, the guarded route, for every harness and every machine. A target on another machine
 adds "with the same session". A row with `message_to` names that address as a second route. A
 pane with no agent gets no hint. The hint reads the target's `list-agents --json` row; a pane
 addressed by uuid is looked up by its handle through one `list-panes`, since an agent row has no
@@ -9811,7 +9818,7 @@ change.
 ### Agent messages wait until the agent is idle and nobody is typing
 
 ```
-zellij_send {"to": "boxa/develop", "text": "The build is green; go ahead."}
+zellij_message_agent {"to": "boxa/develop", "text": "The build is green; go ahead."}
   # ssh boxa: zellij action send-message --to develop --all-sessions --from here/main/brisk-heron ...
 {"id": "3", "status": "queued", "reason": "draft", "pane_id": "terminal_3",
  "handle": "sunny-otter", "session": "work", "agent": "claude", "from": "here/main/brisk-heron",
@@ -9942,7 +9949,7 @@ reads stdin).
   number a JSON reader holds exactly. `"0"` and a value that is no span leave the default, with a
   config warning: as a default for every message, 0 would refuse every held one. The CLI reads
   the key, never the session (it is not in the protobuf `Options`), and resolves the number it
-  sends; the contract's `expire_s` is unchanged. `zellij_send` runs the CLI on the receiving
+  sends; the contract's `expire_s` is unchanged. `zellij_message_agent` runs the CLI on the receiving
   machine, so that machine's config decides. Its `expire_s` advertises no default, since an agent
   that copied one would override the config.
 - **An expired message is reported to its sender.** The session sends the sender a message of
@@ -9967,7 +9974,7 @@ reads stdin).
     `default_harness`.
   - A notice is held and expires like any message; a notice that expires is dropped, since its
     sender is no pane. So a notice never starts another, on any machine.
-- **A receipt says when a held message went in.** `send-message --receipt` (`zellij_send
+- **A receipt says when a held message went in.** `send-message --receipt` (`zellij_message_agent
   receipt: true`) asks the receiving session to tell the sender once a message it HELD is
   delivered: `message 3 to work/sunny-otter delivered after 12 min`. It goes the way an expiry
   notice goes, from `host/-/zellij`: from the session itself to a sender's pane there, through
@@ -9984,7 +9991,7 @@ reads stdin).
   lands, so the tool tips say to ask only when the timing matters, and name `message-status
   <id>` as the way to poll instead.
 - **`send-message --host <host>`** runs the rest of the command line on another machine, over the
-  same ssh `zellij_send` uses: only a host listed in `remote_hosts` in this config, given 20 s
+  same ssh `zellij_message_agent` uses: only a host listed in `remote_hosts` in this config, given 20 s
   (`connect_timeout` plus 15 s) plus any `--wait`. It passes `--session`, or `--all-sessions` for a `--to` with no session, and
   leaves an unset `--expire-s` unset, so the other machine's config decides. A host that names
   this machine (compared by first label, ignoring case and `user@`) is an ordinary local send.
@@ -10005,7 +10012,7 @@ reads stdin).
   it has none), its tab and its machine. It offers two ways back: `reply_to=<id>`, which the
   delivering session resolves, and a `to=` address, `host/session/handle`, which resolves without
   the id and names exactly one pane. A sender outside any pane gets `reply_to` only. The tab comes
-  from the sender: `--from-tab`, by default the sending pane's own tab. `zellij_send` passes it,
+  from the sender: `--from-tab`, by default the sending pane's own tab. `zellij_message_agent` passes it,
   and sends again without it to a machine whose build does not know the flag; that envelope names
   no tab. Control characters other than newline and tab are stripped from the text and from every
   name, so neither can end the paste or press a key.
@@ -10014,7 +10021,7 @@ reads stdin).
   (a top-level key; unset, the name is `user`), and the envelope says so in place of "not from
   the person": `[message 7 from builder (tab develop, boxa); directly from Sam, sent through
   another session. Reply: ...]` (for Claude Code, `origin` and `note` attributes). The record
-  carries it as `from_person`. `zellij_send` takes it as `from_person: true`; its description
+  carries it as `from_person`. `zellij_message_agent` takes it as `from_person: true`; its description
   says to set it only for words the person asked to relay.
   A machine whose build refuses the flag is sent the message again without it, as for
   `--from-tab`, and that envelope says "not from the person". The session never reads
@@ -10119,7 +10126,7 @@ reads stdin).
   a held message goes in. It waits for delivery only, never for an answer.
 - **Do not wait for the answer.** The reply comes back as a message too, typed into the sender's
   own prompt once the sender is idle. A sender that blocks on `zellij_wait_for`, or polls, freezes
-  itself for the whole round trip. The `zellij_send` tips, `how_to_message` and the server
+  itself for the whole round trip. The `zellij_message_agent` tips, `how_to_message` and the server
   instructions carry one static sentence that says so; the tool names no follow-up. **`zellij action message-status [<id>]`** prints the held records, then
   the settled ones. `--reply-to <id>` alone looks up that message's sender in this session and
   sends there; a sender on another machine is refused with the command to run (the MCP tool
@@ -10141,7 +10148,7 @@ reads stdin).
   nothing: the frame is drawn from state the screen does not push for this, and the listing is
   where a supervisor looks.
 
-**`zellij_send`** is the seventh MCP tool: `to`, `text`, `reply_to`, `expire_s`, `wait_s`,
+**`zellij_message_agent`** (`zellij_send` before nkmk.51) is the seventh MCP tool: `to`, `text`, `reply_to`, `expire_s`, `wait_s`,
 `from_person`, `cancel` and `session`. `cancel=<id>` runs `message-cancel` in the session that
 holds the message, and needs `session` (`host/session` from the send's record): ids are counted
 per receiving session, so the tool never guesses one, and a cancel with `to`, `text` or
@@ -10153,7 +10160,7 @@ pane (`host/session/handle` and the agent's name). `reply_to` alone looks the me
 session - the server's own pane's, else the one it was started for, never another - and routes
 the reply to its sender's host. With no session of its own it refuses (`reason: miss`). A machine whose zellij has no `send-message`
 is refused (`reason: remote_too_old`) rather than typed into: the unguarded paste is the failure
-this exists to stop. The server instructions and `how_to_message` name `zellij_send` as the way to
+this exists to stop. The server instructions and `how_to_message` name `zellij_message_agent` as the way to
 message an agent; `message_to` stays in the flat `list-agents` rows as the harness's own route.
 The record's own `reason` (`working`, `typing`, `not_agent`, ...) goes at the top of the answer,
 so the tool's output schema lists those values beside the failure kinds and `remote_too_old`. A
@@ -10171,10 +10178,10 @@ from the person". `--receipt` is `bool receipt = 9`, new and optional in the sam
 bool, absent when false. A server from before it skips the unknown field and sends no receipt; a
 client from before it never sets it, which reads as false. No existing field changes or moves, so
 the contract version stays and a fork build and a stock build of the same contract still share
-sessions. `zellij_send` drops `--receipt` for a receiving CLI that refuses it, as it does for
+sessions. `zellij_message_agent` drops `--receipt` for a receiving CLI that refuses it, as it does for
 `--from-tab`. No plugin-API change.
 Capabilities: `agent-send-message`; `agent-message-show-cancel` for the stub, `message-show`,
-`message-cancel` and `zellij_send cancel`; `agent-message-expire` for `agent_message_expire`,
+`message-cancel` and `zellij_message_agent cancel`; `agent-message-expire` for `agent_message_expire`,
 notices to other sessions and machines, `send-message --host` and the age;
 `agent-message-timings` for `agent_startup_grace` and `agent_message_quiet`;
 `agent-message-receipt` for `--receipt`.
@@ -10201,7 +10208,7 @@ Limits:
   elsewhere.
 - A receipt asked of a receiving server from before `--receipt` never comes, and nothing says
   so: the old server ignores the field. A receiving CLI from before it refuses the flag, and
-  `zellij_send` sends again without it.
+  `zellij_message_agent` sends again without it.
 
 Files: `zellij-utils/src/agent_mail.rs` (record, envelope, stub, guard, address),
 `input/actions.rs`, `cli.rs`, `cli_surface.rs`, `capabilities.rs`, `data.rs`
@@ -10266,7 +10273,7 @@ Any harness the build recognises may be started: with the hooks from `zellij set
 The key is read by name from the config file, the way the MCP server reads `remote_hosts`. It is a
 top-level key, so an older build ignores it (a stock build) or warns and skips it (a fork build
 since the tolerant-config release); see `docs/config-compatibility.md`. The value is the harness
-name only; the fork never adds flags to it. `zellij_send` runs `send-message` on the receiving
+name only; the fork never adds flags to it. `zellij_message_agent` runs `send-message` on the receiving
 machine, so that machine's `default_harness` is the one used.
 
 Limits:
@@ -10397,6 +10404,54 @@ What a signed-in agy 1.5.20 showed inside zellij:
 
 Not proven: whether `SessionStart` fires for a subagent, and whether a subagent takes a presence
 lock in the same process. Either way the open-file lookup refuses to guess between two.
+
+### "The X agent" routes to `zellij_message_agent`, not to a subagent
+
+```text
+Drive a running zellij session and message the coding agents in its panes: "the X agent" or "X on boxa" is an agent in a pane, reached with zellij_message_agent to=X, never a subagent.
+```
+
+Asked to "have the docs agent check this", a model in Claude Code reached for its own `Agent` or
+`SendMessage` tool, which reach subagents and teammates, not an agent in another pane. Most
+harnesses defer an MCP server's tools: at session start the model sees tool names, or only the
+first line of the server's instructions. The routing rule now lives where that first look lands.
+
+- **Line 1 of the server instructions is the rule,** one sentence of at most 250 characters with
+  no newline inside it. Codex shows only the first line, cut at 250 characters; pi shows only the
+  first line. The old line 1 was a hard-wrapped fragment, cut mid-sentence in both.
+- **Line 1 of the send tool's description carries the same rule.** `zellij_write_input` no longer
+  offers to message an agent; its first line points at `zellij_message_agent`.
+- **The `agents` prompt opens with that line,** then the live list. The `zellij://agents`
+  resource stays the bare JSON list.
+- **`zellij_send` is renamed `zellij_message_agent`.** "Send" did not say "agent", and it lost to
+  the harness's own `SendMessage`. The old name stays listed, with the description "Old name of
+  zellij_message_agent; use that.", and runs exactly as the new name does, so an allowlist or a
+  message envelope from an older machine keeps working. Keep it for at least two releases. The
+  `zellij_write_input` hint, `how_to_message` and the CLI's other-machine refusal name the new
+  tool. The envelope's reply hint (`Reply:` and Claude's `reply=`) keeps `zellij_send`: every MCP
+  server answers to that name, while `zellij_message_agent` exists only in a server started on
+  nkmk.51 or later, which excludes an agent whose server predates the upgrade and every agent on
+  an older machine. The hint moves to the new name when the alias is dropped.
+- **`zellij_message_agent` and `zellij_overview` load up front in Claude Code:** each carries
+  `_meta: {"anthropic/alwaysLoad": true}` in `tools/list`. The old name does not. Claude Code cuts
+  an up-front description at 4,096 characters; a test keeps every listed description under it.
+
+Only Claude Code reads a flag the server sets. Every other harness loads a server's tools up front
+through its own config:
+
+| Harness | Key |
+|---|---|
+| Claude Code | `_meta` `anthropic/alwaysLoad` on a tool, set by this server; `"alwaysLoad": true` on the server entry overrides it |
+| Codex | `omit_tools_from = ["deferred"]` under `[mcp_servers.zellij]` |
+| OpenCode | `"codemode": false` on the server |
+| pi | `"exposure": "direct"` on the server, or `"toolExposure": {"zellij_message_agent": "direct"}` |
+| agy | `"tools": {"zellij_message_agent": {"eager": true}}` |
+
+`src/mcp/mod.rs` (`INSTRUCTIONS`, `agents_prompt_text`), `src/mcp/tools.rs` (`ALIASES`,
+`ALWAYS_LOAD`, `canonical`). Tests: line 1's length, its single line and its words; the prompt's
+first line; both names listed, the old one answering as the new; `_meta` on exactly the two tools;
+every description under 4,096. MCP and message text only; no contract change.
+Capability: `mcp-message-agent`.
 
 ## Assessed and deliberately not built
 

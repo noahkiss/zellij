@@ -1199,9 +1199,9 @@ fn argv_in(
             };
             Ok(scoped(rest))
         },
-        // `zellij_send` is routed and given its sender in `ZellijMcp::send`; this is its command
+        // `zellij_message_agent` is routed and given its sender in `ZellijMcp::send`; this is its command
         // line on this machine, from a caller with no pane of its own
-        "zellij_send" => {
+        "zellij_message_agent" => {
             let route = super::send::Route {
                 target: Target::Local,
                 session: args.string("session"),

@@ -96,9 +96,9 @@ pub const CAPABILITIES: &[&str] = &[
     // the watchdog refreshes the pin from the installed build and restarts a clientless, idle
     // session onto it; session_service { upgrade_restarts }
     "session-upgrade-restarts",
-    // action send-message / message-status, zellij_send: guarded, queued agent messages
+    // action send-message / message-status, zellij_message_agent: guarded, queued agent messages
     "agent-send-message",
-    // a long message goes in as a stub; action message-show / message-cancel, zellij_send cancel
+    // a long message goes in as a stub; action message-show / message-cancel, zellij_message_agent cancel
     "agent-message-show-cancel",
     // send-message starts the config's default_harness in a target tab or pane with no agent
     "send-default-harness",
@@ -113,12 +113,15 @@ pub const CAPABILITIES: &[&str] = &[
     // mcp_wait_timeout: zellij_wait_for's default wait, in its description and its command line
     "mcp-wait-timeout",
     "pane-frame-handle", // pane_frame_handle false: no handle on the frame
-    // send-message --receipt, zellij_send receipt: a notice when a held message is delivered
+    // send-message --receipt, zellij_message_agent receipt: a notice when a held message is delivered
     "agent-message-receipt",
     // input_guard_ms, input_guard_typing: an agent's focus change holds the person's input
     "input-guard",
     // focus_wait_idle, focus_wait_max, action --now: an agent's focus change waits for a pause
     "focus-wait",
+    // zellij_message_agent, with zellij_send kept as its old name; anthropic/alwaysLoad on it
+    // and zellij_overview; the routing rule on line 1 of the MCP instructions
+    "mcp-message-agent",
 ];
 
 /// The version, split into the parts that can actually be compared.

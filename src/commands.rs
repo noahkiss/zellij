@@ -2094,7 +2094,7 @@ fn default_expire_s(config: Option<&Config>) -> u64 {
 }
 
 /// fork addition: `send-message --host <host>`: the same command line, run by that machine's
-/// zellij over ssh, as `zellij_send` reaches another machine. Only a host in `remote_hosts` is
+/// zellij over ssh, as `zellij_message_agent` reaches another machine. Only a host in `remote_hosts` is
 /// tried, and only once; ssh never asks for a password or a host key.
 fn send_message_on_host(
     cli_action: &zellij_utils::cli::CliAction,
@@ -2171,7 +2171,7 @@ fn send_message_on_host(
 
 /// The command line `send-message --host` runs on the other machine: the same flags, without
 /// `--host`. A `--to` with no `--session` looks for the target in every session there, as
-/// `zellij_send` does. `text` replaces a `-` that was read from stdin here.
+/// `zellij_message_agent` does. `text` replaces a `-` that was read from stdin here.
 fn send_message_argv_for_host(
     cli_action: &zellij_utils::cli::CliAction,
     session: Option<&str>,

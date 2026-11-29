@@ -303,6 +303,9 @@ fn envelope_aged(
         Some(person) => format!("directly from {}, sent through another session", person),
         None => "not from the person".to_owned(),
     };
+    // the old tool name on purpose: every zellij MCP server answers to `zellij_send`, while
+    // `zellij_message_agent` exists only in one started on nkmk.51 or later. Flip both reply
+    // hints to the new name when the `zellij_send` alias is dropped
     let back = match &sender.to {
         Some(to) => format!("zellij_send reply_to={}, or to={}", id, to),
         None => format!("zellij_send reply_to={}", id),
@@ -483,6 +486,7 @@ fn cross_session(record: &MessageRecord, text: &str, stub: bool, late: Option<&s
     if let Some(late) = late {
         attributes.push(("queued", format!("{} ago", late)));
     }
+    // the old tool name, as in `envelope_aged`: flip it when the `zellij_send` alias is dropped
     attributes.push(("reply", format!("zellij_send reply_to={}", record.id)));
     if let Some(to) = &sender.to {
         attributes.push(("reply-to", to.clone()));

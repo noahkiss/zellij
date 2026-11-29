@@ -423,7 +423,7 @@ impl RemoteHosts {
     /// The listed host a `host/session` names: by name or alias, or else the one listed host
     /// whose name, alias or first label starts or ends with it, ignoring case.
     ///
-    /// Only for a word the caller wrote as a host. `find` stays exact, because `zellij_send` tries
+    /// Only for a word the caller wrote as a host. `find` stays exact, because `zellij_message_agent` tries
     /// the first word of `to` as a host before it reads it as a session, and a session named like
     /// the start of a host must not be sent to another machine. Two matches, or none, are `None`,
     /// and the caller's refusal lists the hosts.
@@ -1022,7 +1022,7 @@ mod tests {
             assert!(refusal.contains("is not in remote_hosts"), "{}", refusal);
             assert!(refusal.contains("labalpha, labbeta"), "{}", refusal);
         }
-        // `find` stays exact: zellij_send reads a first word that is no host as a session
+        // `find` stays exact: zellij_message_agent reads a first word that is no host as a session
         assert!(hosts.find("alpha").is_none());
     }
 

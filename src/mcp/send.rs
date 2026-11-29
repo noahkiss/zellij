@@ -1,4 +1,4 @@
-//! `zellij_send`: a message to a coding agent in another pane, on this machine or another.
+//! `zellij_message_agent`: a message to a coding agent in another pane, on this machine or another.
 //!
 //! The tool runs `zellij action send-message` where the receiver lives - over ssh for another
 //! machine - so the session that holds a message is the receiver's own, and a held message waits

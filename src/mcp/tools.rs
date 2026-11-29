@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use rmcp::model::{JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{JsonObject, MetaObject, Tool, ToolAnnotations};
 use serde_json::{json, Map, Value};
 use zellij_utils::cli_surface;
 
@@ -327,10 +327,10 @@ pub const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "zellij_write_input",
-        summary: "Type into a named pane, as if at its keyboard, or send a coding agent in it a \
-                  message.",
+        summary: "Type into a named pane, as if at its keyboard. To message a coding agent, use \
+                  zellij_message_agent.",
         best_for: "driving a program that is already running in a pane - answering a prompt, \
-                   sending a line to a shell, talking to an agent in another pane.",
+                   sending a line to a shell.",
         not_for: "starting something in a NEW pane, and not for a pane you have not named. There \
                   is no focused pane here: an unnamed target would be a pane you have never seen.",
         follow_up: Some(
@@ -344,9 +344,9 @@ pub const TOOLS: &[ToolSpec] = &[
                a list of keys presses them in order in one call. text is written literally and \
                presses nothing. Pass one of keys or text. This \
                is the cheap way to do more work in a pane you already made: reach for it before \
-               zellij_create. To message a coding agent, use zellij_send: it waits until the \
-               agent is idle and nobody is typing there. Successful input to an agent adds that \
-               hint. To send pane input, pass text with \
+               zellij_create. To message a coding agent, use zellij_message_agent: it waits \
+               until the agent is idle and nobody is typing there. Successful input to an agent \
+               adds that hint. To send pane input, pass text with \
                submit=true: the text goes in as one bracketed paste, so its newlines do not send \
                it early, and then Enter sends it. then waits after the input and returns the \
                screen in the same call: then=agent_idle after a message to an agent, then=quiet \
@@ -445,9 +445,10 @@ pub const TOOLS: &[ToolSpec] = &[
         idempotent: false,
     },
     ToolSpec {
-        name: "zellij_send",
-        summary: "Send a message to a coding agent in another pane, on this machine or another, \
-                  typed in only when that agent is idle and nobody is typing there.",
+        name: "zellij_message_agent",
+        summary: "Message a coding agent in a zellij pane, on this machine or another: \"the X \
+                  agent\" or \"X on boxa\" is an agent in a pane, reached with zellij_message_agent \
+                  to=X, never a subagent; it is typed in once that agent is idle.",
         best_for: "telling another agent something - a request, an answer, a hand-off - by host, \
                    tab, handle, agent name or project. `develop on boxa` is to=boxa/develop.",
         not_for: "a pane that runs no coding agent - type into that with zellij_write_input - and \
@@ -764,14 +765,49 @@ pub fn ignored_parameters(tool: &str, arguments: &Map<String, Value>) -> Vec<Str
         .collect()
 }
 
-/// The tool by that name, or `None`.
+/// Old tool names that still answer, each with the tool it now names.
+///
+/// An old name stays listed, with a one-line description that points at the new one, so an
+/// allowlist or a cached tool list that names it keeps working. It runs exactly as the new name
+/// does. Keep each one for at least two releases after the rename.
+pub const ALIASES: &[(&str, &str)] = &[
+    // renamed in nkmk.51: "send" did not say "agent", and lost to the harness's own SendMessage
+    ("zellij_send", "zellij_message_agent"),
+];
+
+/// The tools a client loads with their full descriptions at session start, rather than deferring
+/// them behind a tool search. Claude Code reads `anthropic/alwaysLoad` in a tool's `_meta`; the
+/// other harnesses are configured on the client side (FORK.md lists their keys). A deferred
+/// messaging tool loses to the harness's own always-loaded SendMessage and Agent tools.
+pub const ALWAYS_LOAD: &[&str] = &["zellij_overview", "zellij_message_agent"];
+
+/// The `_meta` key Claude Code reads to load a tool up front.
+pub const ALWAYS_LOAD_META: &str = "anthropic/alwaysLoad";
+
+/// The name a call runs under: the new name for an old one, else the name as given.
+pub fn canonical(name: &str) -> &str {
+    ALIASES
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, new)| *new)
+}
+
+/// The tool by that name, or by an old name of it, or `None`.
 pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
+    let name = canonical(name);
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
-/// Every tool, as the protocol describes them.
+/// Every tool, as the protocol describes them, and then each old name.
 pub fn tool_list() -> Vec<Tool> {
-    TOOLS.iter().map(describe).collect()
+    let aliases = ALIASES.iter().filter_map(|(old, new)| {
+        let mut tool = describe(tool_spec(new)?);
+        tool.name = Cow::Borrowed(*old);
+        tool.description = Some(Cow::Owned(format!("Old name of {}; use that.", new)));
+        tool.meta = None;
+        Some(tool)
+    });
+    TOOLS.iter().map(describe).chain(aliases).collect()
 }
 
 /// Where the table names `zellij_wait_for`'s own default wait, which the config's
@@ -811,7 +847,7 @@ pub mod reason {
     ];
 
     /// Why a receiving session holds or refused a message: `agent_mail::Reason`, which the
-    /// record of a `zellij_send` carries up to the top of the answer.
+    /// record of a `zellij_message_agent` carries up to the top of the answer.
     pub const HELD: &[&str] = &[
         "working",
         "blocked",
@@ -901,12 +937,12 @@ fn output_schema() -> JsonObject {
             "type": "string",
             "enum": reason::ALL
                 .iter()
-                // zellij_send: why the receiving session holds or refused the message
+                // zellij_message_agent: why the receiving session holds or refused the message
                 .chain(reason::HELD.iter())
                 .collect::<Vec<_>>(),
             "description": "On a failed call, which kind it was. not_ready is a zellij_create \
                             whose pane was made but whose shell was not ready in time. On \
-                            zellij_send, why the message is held or was refused.",
+                            zellij_message_agent, why the message is held or was refused.",
         }),
     );
     let mut schema = Map::new();
@@ -934,6 +970,11 @@ fn describe(spec: &'static ToolSpec) -> Tool {
             // does not own
             .open_world(true),
     );
+    if ALWAYS_LOAD.contains(&spec.name) {
+        let mut meta = JsonObject::new();
+        meta.insert(ALWAYS_LOAD_META.to_owned(), Value::Bool(true));
+        tool.meta = Some(MetaObject::from(meta));
+    }
     tool
 }
 
@@ -1542,6 +1583,103 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    /// Claude Code cuts an always-loaded description at 4,096 characters, and the instructions too.
+    const CLAUDE_CODE_DESCRIPTION_CAP: usize = 4096;
+
+    #[test]
+    fn every_listed_description_fits_claude_codes_cap() {
+        for tool in tool_list() {
+            let description = tool.description.as_deref().unwrap_or_default();
+            let length = description.chars().count();
+            // `--nocapture` prints the lengths
+            println!("{}: {} chars", tool.name, length);
+            assert!(
+                length < CLAUDE_CODE_DESCRIPTION_CAP,
+                "{} is {} chars, past what Claude Code shows",
+                tool.name,
+                length
+            );
+        }
+    }
+
+    #[test]
+    fn the_message_tool_says_on_its_first_line_what_the_x_agent_is() {
+        let tool = tool_list()
+            .into_iter()
+            .find(|tool| tool.name == "zellij_message_agent")
+            .expect("the message tool is listed");
+        let description = tool.description.as_deref().unwrap_or_default();
+        let first = description.lines().next().unwrap_or_default();
+        for words in [
+            "\"the X agent\"",
+            "zellij_message_agent",
+            "never a subagent",
+        ] {
+            assert!(first.contains(words), "line 1 lacks {}: {}", words, first);
+        }
+        assert!(first.chars().count() <= 250, "{}", first);
+    }
+
+    #[test]
+    fn write_input_sends_a_message_to_the_message_tool() {
+        let write = tool_spec("zellij_write_input").unwrap();
+        assert!(!write.summary.contains("send a coding agent"));
+        assert!(!write.best_for.contains("agent"));
+        assert!(write.summary.contains("zellij_message_agent"));
+        assert!(write.tips.contains("use zellij_message_agent"));
+    }
+
+    #[test]
+    fn the_old_send_name_is_listed_and_runs_as_the_new_one() {
+        let listed = tool_list();
+        let find = |name: &str| {
+            listed
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{} is not listed", name))
+        };
+        let new = find("zellij_message_agent");
+        let old = find("zellij_send");
+        assert_eq!(
+            old.description.as_deref(),
+            Some("Old name of zellij_message_agent; use that.")
+        );
+        assert_eq!(old.input_schema, new.input_schema);
+        assert_eq!(old.output_schema, new.output_schema);
+        assert_eq!(old.annotations, new.annotations);
+        assert_eq!(canonical("zellij_send"), "zellij_message_agent");
+        assert_eq!(canonical("zellij_close"), "zellij_close");
+        assert_eq!(
+            tool_spec("zellij_send").map(|spec| spec.name),
+            Some("zellij_message_agent")
+        );
+        let given = json!({"to": "docs", "text": "hi", "bogus": 1});
+        let given = given.as_object().unwrap();
+        assert_eq!(
+            ignored_parameters("zellij_send", given),
+            ignored_parameters("zellij_message_agent", given)
+        );
+        assert_eq!(listed.len(), TOOLS.len() + ALIASES.len());
+    }
+
+    #[test]
+    fn only_the_message_tool_and_the_overview_load_up_front() {
+        let listed = serde_json::to_value(tool_list()).unwrap();
+        let mut loaded: Vec<&str> = Vec::new();
+        for tool in listed.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            match tool.get("_meta") {
+                Some(meta) => {
+                    assert_eq!(meta[ALWAYS_LOAD_META], json!(true), "{}", name);
+                    loaded.push(name);
+                },
+                None => {},
+            }
+        }
+        loaded.sort();
+        assert_eq!(loaded, vec!["zellij_message_agent", "zellij_overview"]);
     }
 
     #[test]
