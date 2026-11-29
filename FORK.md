@@ -10323,26 +10323,34 @@ action, `action watch` or `list-agents --watch` against a server from after it, 
 Upstream actions keep working in both directions. A plugin built before this reads none of the
 fork's `PaneInfo` fields and no `top_only` style; the checked-in plugins are rebuilt with it.
 
-### A change that adds a home path, a private address or a tailnet name fails CI
+### A change that adds a home path, a private address, a tailnet name or a private term fails CI
 
-The `Leak scan` workflow (`.github/workflows/leak-scan.yml`) runs on every pull request and every
-push to `main`, with no path filter: a doc is where such a leak most often lands. It runs
+The `Leak scan` workflow (`.github/workflows/leak-scan.yml`) runs on every branch and tag push,
+with no path filter: a doc is where such a leak most often lands. It runs
 `.github/scripts/leak-scan.sh` over the lines the change ADDS and over the message of every
 commit in it, so content already in the tree never fails it:
 
 - a home directory path, `/home/<name>` or `/Users/<name>`, with a slash after it or ending the
   path (end of line, a quote, a space, a colon);
 - a private IPv4 address (10/8, 172.16/12, 192.168/16) or a Tailscale CGNAT one (100.64/10);
-- a `*.ts.net` name.
+- a `*.ts.net` name;
+- a term on the private deny list.
 
-The rules are generic; the repo is public. `leak-scan-allowlist.txt` beside the script lets
+The deny list names what this public repo must not: machines, accounts, private projects. It is
+not in the tree. CI reads it from the `HYGIENE_PATTERNS` secret, one `<name><TAB><regex>` rule per
+line, and fails when the secret is missing or empty. A hit prints `<path>:<line>: deny[<n>]`, the
+rule's number only, never the match or the name, because the log is public. Deny rules skip the
+scanner's prefilter, and the allowlist does not apply to them. CI runs after the push, so a local
+pre-push hook reading the same list is the first gate; `LEAK_SCAN_DENY_FILE` runs the scan against
+a local copy.
+
+The built-in rules are generic. `leak-scan-allowlist.txt` beside the script lets
 placeholder names and upstream's own fixtures through, one regex per line against `<path>:<match>`.
 Snapshots get no blanket pass: upstream's authors' paths pass by name, so a snapshot regenerated
-on another machine fails. A pull request scans its merge commit against the base; a push scans
-from the commit before it, so a forced push (a rebase onto upstream) scans the whole rewrite, and
-a branch's first push scans everything it holds that the default branch does not. Upstream
-content it flags then goes into the allowlist. The scan fails closed: a `git diff` that fails, or
-a push base the workflow cannot fetch, fails the job rather than scanning less.
+on another machine fails. A push scans from the commit before it, so a forced push (a rebase onto upstream) scans the whole rewrite, and
+a branch's or tag's first push scans everything it holds that the default branch does not. Upstream
+content it flags then goes into the allowlist. The scan fails closed: a `git diff` that fails, a
+push base the workflow cannot fetch, or a missing deny list fails the job rather than scanning less.
 `leak-scan-test.sh` runs first and checks the scanner against crafted diffs and a scratch
 repository.
 

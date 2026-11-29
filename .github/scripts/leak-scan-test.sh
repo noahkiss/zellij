@@ -216,6 +216,57 @@ loose="${repo:?}/.git/objects/${blob:0:2}/${blob:2}"
 rm -f -- "$loose"
 range_check "a diff git cannot read is an error, not a pass" 2 "$told" "$broken"
 
+# The deny list: a private term fails by its rule number, and the output never holds the term.
+term="quill""mantle"
+other="zebra""whisk"
+deny_list="# a comment, then two rules
+first-rule	${other}
+second-rule	${term}[0-9]*"
+cat >"$work/deny.diff" <<EOF
+diff --git a/docs/deny.md b/docs/deny.md
+--- a/docs/deny.md
++++ b/docs/deny.md
+@@ -0,0 +4,2 @@
++a line naming ${term}42 in prose
++a clean line
+EOF
+deny_check() {
+    local name=$1 want=$2
+    shift 2
+    local out status=0
+    out="$(env "$@" "$scan" --diff "$work/deny.diff" 2>&1)" || status=$?
+    if [[ $status -ne $want ]]; then
+        echo "FAIL $name: exit $status, want $want"
+        echo "$out" | sed 's/^/    /'
+        failures=$((failures + 1))
+        return 1
+    fi
+    if [[ $out == *"$term"* || $out == *second-rule* ]]; then
+        echo "FAIL $name: the output names the term or its rule"
+        failures=$((failures + 1))
+        return 1
+    fi
+    echo "ok   $name"
+    LAST_OUT=$out
+}
+if deny_check "a deny term on an added line fails" 1 LEAK_SCAN_DENY="$deny_list"; then
+    if [[ $LAST_OUT != *"docs/deny.md:4: deny[2]"* ]]; then
+        echo "FAIL the deny hit does not print docs/deny.md:4: deny[2]"
+        failures=$((failures + 1))
+    fi
+fi
+printf '%s\n' "$deny_list" >"$work/deny-list"
+deny_check "a deny list read from a file fails the same way" 1 LEAK_SCAN_DENY_FILE="$work/deny-list"
+printf '%s\n' "second-rule	${term}" >"$work/deny-allow"
+deny_check "the allowlist does not let a deny term through" 1 \
+    LEAK_SCAN_DENY="$deny_list" LEAK_SCAN_ALLOWLIST="$work/deny-allow"
+deny_check "without a deny list the line passes" 0
+deny_check "a required deny list that is missing is an error" 2 LEAK_SCAN_REQUIRE_DENY=1
+deny_check "a required deny list of comments only is an error" 2 \
+    LEAK_SCAN_REQUIRE_DENY=1 LEAK_SCAN_DENY="# nothing here"
+deny_check "a deny rule with no tab is an error" 2 LEAK_SCAN_DENY="${term}"
+deny_check "a deny rule that does not compile is an error" 2 LEAK_SCAN_DENY="bad	${term}("
+
 if [[ $failures -ne 0 ]]; then
     echo "$failures failure(s)"
     exit 1

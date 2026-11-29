@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fails when a change ADDS a local-context leak: a home directory path, a private (RFC1918) or
-# Tailscale CGNAT IPv4 address (the 100.64/10 block), or a `*.ts.net` name.
+# Tailscale CGNAT IPv4 address (the 100.64/10 block), a `*.ts.net` name, or a term on the
+# private deny list.
 #
 # Only added lines are scanned, so content already in the tree (upstream's own fixtures) never
 # fails a change that does not touch it. A commit range also scans each commit's message, under
@@ -14,7 +15,15 @@
 # LEAK_SCAN_ALLOWLIST) holds one Perl regex per line, matched against `<path>:<match>`. A hit that
 # matches any of them is let through. Blank lines and lines starting with '#' are ignored.
 #
-# Exit status: 0 clean, 1 a leak was found, 2 usage or git error. A git failure never passes.
+# The deny list holds private terms this public repo must not name. It comes from the
+# LEAK_SCAN_DENY variable (the list's text, for CI's secret) or the file LEAK_SCAN_DENY_FILE. One
+# rule per line, `<name><TAB><extended regex>`; blank lines and lines starting with '#' are
+# ignored. A hit prints `<path>:<line>: deny[<n>]`, where n counts rules from 1. It never prints
+# the match or the name, because CI logs are public. The allowlist does not apply to deny hits.
+# With LEAK_SCAN_REQUIRE_DENY=1, a missing or empty list is an error (exit 2), never a pass.
+#
+# Exit status: 0 clean, 1 a leak was found, 2 usage, git or deny-list error. A git failure never
+# passes.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,7 +79,20 @@ else
     usage
 fi
 
-ALLOWLIST="$allowlist" perl -e '
+# The deny list reaches perl through the environment only, never argv or a file in the tree.
+deny="${LEAK_SCAN_DENY:-}"
+if [[ -z $deny && -n ${LEAK_SCAN_DENY_FILE:-} ]]; then
+    if ! deny="$(cat -- "$LEAK_SCAN_DENY_FILE")"; then
+        echo "leak-scan: cannot read the deny list file" >&2
+        exit 2
+    fi
+fi
+if [[ ${LEAK_SCAN_REQUIRE_DENY:-} == 1 ]] && ! grep -Eqv '^[[:space:]]*(#|$)' <<<"$deny"; then
+    echo "leak-scan: the deny list is required and missing or empty; refusing to scan less" >&2
+    exit 2
+fi
+
+LEAK_SCAN_DENY="$deny" ALLOWLIST="$allowlist" perl -e '
     use strict;
     use warnings;
 
@@ -81,6 +103,21 @@ ALLOWLIST="$allowlist" perl -e '
             next if $line =~ /^\s*(#|$)/;
             push @allow, qr/$line/;
         }
+    }
+
+    # Deny rules: compiled one by one, so a bad rule is reported by its number, never its text.
+    my @deny;
+    my $n = 0;
+    for my $line (split /\n/, $ENV{LEAK_SCAN_DENY} // "") {
+        next if $line =~ /^\s*(#|$)/;
+        $n++;
+        my (undef, $re) = split /\t/, $line, 2;
+        my $qr = defined $re && length $re ? eval { qr/$re/ } : undef;
+        if (!defined $qr) {
+            print STDERR "leak-scan: deny rule $n is not <name><TAB><regex>, or does not compile\n";
+            exit 2;
+        }
+        push @deny, [$n, $qr];
     }
 
     my $octet = qr/(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)/;
@@ -96,6 +133,7 @@ ALLOWLIST="$allowlist" perl -e '
     # A file header is "--- a/..." then "+++ b/...". Outside a hunk only; inside one, a line
     # that starts with "+++" is an added line whose text starts with "++".
     my ($path, $line_no, $hits, $in_hunk, $prev) = ("", 0, 0, 0, "");
+    my $deny_hits = 0;
     while (my $line = <STDIN>) {
         my $was = $prev;
         $prev = $line;
@@ -129,6 +167,15 @@ ALLOWLIST="$allowlist" perl -e '
                 }
             }
             }
+            # Deny rules skip the prefilter: a private term shares no fixed part with it.
+            for my $rule (@deny) {
+                my ($index, $re) = @$rule;
+                if ($text =~ $re) {
+                    print "$path:$line_no: deny[$index]\n";
+                    $hits++;
+                    $deny_hits++;
+                }
+            }
             $line_no++;
         }
     }
@@ -136,6 +183,8 @@ ALLOWLIST="$allowlist" perl -e '
         print STDERR "leak-scan: $hits added line match(es) look like local context. Replace "
             . "each with a placeholder, or add a regex to the allowlist if it is a known "
             . "upstream fixture.\n";
+        print STDERR "leak-scan: a deny[<n>] hit names a private term; remove it. The allowlist "
+            . "does not apply.\n" if $deny_hits;
         exit 1;
     }
     exit 0;
