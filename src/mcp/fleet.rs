@@ -368,9 +368,17 @@ pub fn display_title(title: &str, kind: &str) -> String {
         .trim();
     let generic = bare.is_empty()
         || bare.eq_ignore_ascii_case(kind)
-        || ["claude code", "claude", "codex", "opencode", "pi"]
-            .iter()
-            .any(|name| bare.eq_ignore_ascii_case(name));
+        || [
+            "claude code",
+            "claude",
+            "codex",
+            "opencode",
+            "pi",
+            "agy",
+            "antigravity",
+        ]
+        .iter()
+        .any(|name| bare.eq_ignore_ascii_case(name));
     if generic {
         "new session".to_owned()
     } else {

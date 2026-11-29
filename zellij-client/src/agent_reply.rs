@@ -16,7 +16,8 @@
 //! | codex | `$CODEX_HOME` or `~/.codex`, `sessions/YYYY/MM/DD/rollout-*-<id>.jsonl` |
 //! | pi | `$PI_CODING_AGENT_DIR` or `~/.pi/agent`, `sessions/*/*_<id>.jsonl` |
 //!
-//! opencode keeps its sessions in a database, and is not read.
+//! opencode keeps its sessions in a database, and is not read. Nor is agy: its transcript format is
+//! undocumented.
 //!
 //! **The last reply** is the text the agent wrote after the last thing that was not its own text:
 //! the last prompt, or the last tool call or tool result within the turn. That is the answer a

@@ -3925,6 +3925,7 @@ words, each from the CLI's own `--help`:
 | `codex` | `resume [id]`, `fork [id]`, `--last`, `--all` | `resume --last`, straight after argv0 | `codex resume --help` |
 | `opencode` | `-c`/`--continue`, `-s`/`--session <id>`, `--fork` | `--continue` | opencode's CLI reference; not installed where this was built |
 | `pi` | `-c`/`--continue`, `-r`/`--resume`, `--session <id>`, `--session-id <id>`, `--fork <id>`, `--no-session` | `--continue` | `pi --help` |
+| `agy` | `-c`/`--continue`, `--conversation <id>`, `-r`/`--resume <id>` | none: added after nkmk.31 | `agy --help` 1.5.20 |
 
 A value that may be left out (`--resume`) is taken only when the next word is not a flag; a
 `--flag=value` form is removed whole. The newest-session resume is used only when nothing else
@@ -3940,7 +3941,8 @@ its own process holds, in that agent's own form, and the fallback is the agent's
 The sources, in order of preference: the agent's own report on its pane (`osc`, below), the
 session file its process holds open (`open-file`), claude's per-process record (`record`), an id
 already in the argv (`argv`, recorded as the bare resume of that id from nkmk.32), and last the
-picker (`picker-fallback`).
+picker (`picker-fallback`). One exception: agy reports only a new conversation, so an agy report
+that differs from the presence lock it holds is dropped, and the lock wins.
 
 | agent | own session found from | recorded with an id | recorded with no id |
 |---|---|---|---|
@@ -3948,6 +3950,7 @@ picker (`picker-fallback`).
 | `codex` | the `rollout-*-<uuid>.jsonl` it holds open (`open-file`) | `resume <id>`, after argv0 | `resume`, which opens the picker |
 | `opencode` | nothing | `--session <id>` | the bare command: it has no picker flag |
 | `pi` | nothing | `--session <id>` | `--resume`, which opens the picker |
+| `agy` | the one `presence/<uuid>.lock` it holds open (`open-file`) | `--conversation <id>` | the bare command: `--resume` with no id is a usage error |
 
 The pid rule: walk breadth first from the pane's own child and take the NEAREST process that
 answers. A shell pane's agent is the shell's child, a command pane's agent is the pane's own
@@ -3984,9 +3987,9 @@ recorded as argv0, path and all, plus its session words and nothing else:
 
 | what named the session | recorded |
 |---|---|
-| the live session (`osc`, `record`, `open-file`, `env`) | `claude --resume <id>`, `codex resume <id>`, `opencode --session <id>`, `pi --session <id>` |
+| the live session (`osc`, `record`, `open-file`, `env`) | `claude --resume <id>`, `codex resume <id>`, `opencode --session <id>`, `pi --session <id>`, `agy --conversation <id>` |
 | an id in the argv, nothing live | the same form, with the argv's id |
-| nothing | the picker: `claude --resume`, `codex resume`, `pi --resume`, bare `opencode` |
+| nothing | the picker: `claude --resume`, `codex resume`, `pi --resume`, bare `opencode`, bare `agy` |
 | a configured hint | argv0 and the hint's words |
 
 Launch flags (`--model`, `--dangerously-skip-permissions`) are dropped with the prompt. The
@@ -4054,6 +4057,7 @@ only the last is limited to zellij:
 | `codex` | `config.toml` `[[hooks.SessionStart]]` and `[[hooks.SessionEnd]]`, the same script | none: codex 0.160 has no way | `SessionStart` / `SessionEnd` | yes |
 | `opencode` (v1 and v2) | `~/.config/opencode/plugins/agent-session-env.ts` (server) and `~/.config/opencode/plugins/agent-session/tui.ts`, a TUI plugin directory; v1 also names it in `tui.json` | the server plugin | session opened in the TUI / TUI exit | yes |
 | `pi` | `~/.pi/agent/extensions/agent-session.ts` | its own `process.env`, which every command it runs inherits | `session_start` / `session_shutdown` | yes |
+| `agy` | `~/.gemini/config/hooks.json` `SessionStart`, the same script | none: a hook cannot set it | `SessionStart` / none: agy has no end event | yes |
 
 From nkmk.33 the codex hook also reports codex's state over `OSC 7501`, from four more hook events;
 see [What an agent says it is doing](#what-an-agent-says-it-is-doing-osc-7501-and-state-on-list-agents).
@@ -4151,7 +4155,7 @@ command anyway: `htop`, `tail -f`, an editor.
 | `"agents"` | agents only, with their resume | a command pane, `Waiting to run` |
 | `"prefill"` | agents only, with their resume | a plain shell with the resume typed at its prompt, not run |
 
-An agent is a harness `list-agents` already knows - `claude`, `codex`, `opencode`, `pi`, by
+An agent is a harness `list-agents` already knows - `claude`, `codex`, `opencode`, `pi`, `agy`, by
 basename - or a command a `resurrect_command_hints` entry names. In `"agents"` and `"prefill"`
 every other terminal pane is recorded with no command, editors included, so it comes back as a
 shell in its directory.
@@ -9146,7 +9150,7 @@ Other tests retain parallel execution. Production authentication behavior stays 
 
 ### `setup --harness-map`: shared harness facts and screen rules
 
-`zellij setup --harness-map [--json]` prints one inventory for Claude, Codex, OpenCode, and Pi.
+`zellij setup --harness-map [--json]` prints one inventory for Claude, Codex, OpenCode, Pi, and agy.
 Each fact carries a source, revision, and verification marker.
 The JSON includes verbatim detector TOML and separate fork supplements.
 The command needs no session and changes no client/server contract.
@@ -10341,6 +10345,50 @@ content it flags then goes into the allowlist. The scan fails closed: a `git dif
 a push base the workflow cannot fetch, fails the job rather than scanning less.
 `leak-scan-test.sh` runs first and checks the scanner against crafted diffs and a scratch
 repository.
+
+### agy, Antigravity's terminal agent, is a known harness
+
+`agy` joins `claude`, `codex`, `opencode` and `pi` as a harness kind, everywhere the fork names
+one: `list-agents`, the restored pane's resume, `setup --agent-hooks`, `setup --harness-map` and the
+MCP texts. Sources: `agy --help` and the documentation embedded in agy 1.5.20, the hooks page
+(`https://antigravity.google/docs/hooks.md`) and the Homebrew cask.
+
+| Part | agy |
+|---|---|
+| detection | the basename `agy`, or `antigravity`: the Homebrew cask installs an `agy` wrapper that runs an executable of that name |
+| identity | `AGENT_SESSION_ID` only; agy exports no session variable of its own. The id is the conversation UUID |
+| resume | `agy --conversation <id>`. `-r` and `--resume` are aliases of it, `-c`/`--continue` the newest conversation |
+| no id | the bare `agy`. `agy --resume` with no id is a usage error, and its picker is the in-app `/resume` |
+| own session | the one `presence/<uuid>.lock` the process holds open (`open-file`). A process that holds several is a miss, not a guess |
+| hook | `SessionStart` in `~/.gemini/config/hooks.json` runs `agent-session.sh agy start`, then prints `{}`, the JSON object the hooks contract asks for. agy 1.5.20 also accepts an empty stdout |
+| state | agy reports `OSC 7501` itself, from 1.4.0 |
+| last reply | not read: the transcript format is undocumented |
+
+`hooks.json` is keyed by a hook name, and its `SessionStart` is a flat list of handlers with no
+`matcher` wrapper. The hook's JSON names the session `conversationId`, not `session_id`, so
+`agent-session.sh` reads either key. Its terminal walk accepts `antigravity` for kind `agy`.
+agy has no end event, so the registry entry is never removed, and no way for a hook to export a
+variable, so a nested agent's `AGENT_SESSION_ID` is checked against `AGENT_KIND` as for codex.
+
+What a signed-in agy 1.5.20 showed inside zellij:
+
+- **The presence lock.** agy holds `~/.gemini/antigravity-cli/presence/<uuid>.lock` open for
+  the conversation it is in, and only that one. It takes the lock at start-up on
+  `--conversation`, at the first message otherwise. `/new` and the in-app `/resume` swap it in
+  the same process. The conversation's `conversations/<uuid>.db` is no such handle: it closes
+  about a minute after the conversation goes idle, and after a `/resume` the old one stays open
+  beside the new one until then. An unknown `--conversation` id takes nothing.
+- **`SessionStart` fires only for a new conversation,** at its first message, `/new` included.
+  It does not fire on `--conversation` or on an in-app `/resume`, at start-up or at the next
+  message. So a resumed conversation is never registered in agent-sessions, and its pane's last
+  `OSC 1337` report can name the conversation it left. The pty tick drops a report that differs
+  from the lock, and `list-agents` and serialization then read the lock.
+- **The hook** runs as a child of the agy process, on the pane's terminal, in the directory that
+  holds `hooks.json`. `agent-session.sh` therefore registers an agy session with the JSON's `cwd`.
+- **State.** agy's `OSC 7501` report names `app=antigravity`. agy sets no pane title.
+
+Not proven: whether `SessionStart` fires for a subagent, and whether a subagent takes a presence
+lock in the same process. Either way the open-file lookup refuses to guess between two.
 
 ## Assessed and deliberately not built
 

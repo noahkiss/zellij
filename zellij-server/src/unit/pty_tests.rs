@@ -1750,6 +1750,37 @@ fn a_held_agent_pane_keeps_the_session_the_tick_found_and_its_source() {
     );
 }
 
+/// agy reports a conversation only when it starts one, so after an in-app `/resume` its report
+/// names the conversation it left. The lock it holds wins; a report that agrees is kept.
+#[test]
+fn an_agy_report_that_differs_from_its_open_conversation_is_dropped() {
+    let mock = MockOsApi::new();
+    let (mut pty, _rx) = make_pty_with_plugin_receiver(mock);
+    for (terminal_id, pid, held) in [(1, 100, "resumed"), (2, 200, "reported")] {
+        pty.id_to_child_pid.insert(terminal_id, pid);
+        pty.terminal_cmds.insert(terminal_id, vec!["agy".into()]);
+        pty.note_agent_session_from_osc(terminal_id, "reported".to_owned());
+        let mut found = BTreeMap::new();
+        found.insert(agent_detect::AGENT_SESSION_ID.to_owned(), held.to_owned());
+        found.insert(AGENT_KIND.to_owned(), "agy".to_owned());
+        pty.terminal_agent_envs.insert(terminal_id, found);
+        pty.agent_env_probes.insert(
+            terminal_id,
+            AgentEnvProbe {
+                child_pid: pid,
+                kind: "agy".into(),
+                found: true,
+                ticks_since_probe: 0,
+                live_session: Some(LiveSession::AgyConversation { pid }),
+            },
+        );
+    }
+
+    pty.drop_osc_reports_agy_has_left();
+    assert_eq!(pty.osc_agent_session(1), None);
+    assert_eq!(pty.osc_agent_session(2), Some("reported"));
+}
+
 /// A held agent pane whose session was never found is recorded with its picker, as before.
 #[test]
 fn a_held_agent_pane_with_no_session_is_recorded_with_its_picker() {

@@ -13,7 +13,7 @@ A verified fact describes its cited source, not every installed release.
 
 | Directory | Contents |
 |---|---|
-| `inventory/` | One TOML inventory for Claude, Codex, OpenCode, and Pi. |
+| `inventory/` | One TOML inventory for Claude, Codex, OpenCode, Pi, and agy. agy has no detection manifest: it reports its own state. |
 | `herdr/` | Four verbatim detection manifests, Apache-2.0 license, notices, and regression screens. |
 | `local/` | Fork supplements for explicit question footers and first-run gates. |
 

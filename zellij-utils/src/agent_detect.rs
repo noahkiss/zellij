@@ -32,7 +32,7 @@ use crate::data::{AgentListEntry, ListAgentsResponse, PaneListEntry};
 
 /// One coding-agent harness: how to recognise it, and where it keeps its session id.
 pub struct AgentHarness {
-    /// The name reported to a reader: `claude`, `opencode`, `pi`, `codex`.
+    /// The name reported to a reader: `claude`, `opencode`, `pi`, `codex`, `agy`.
     pub kind: &'static str,
     /// Matched against the BASENAME of the pane's recorded command, exactly. `claude` matches a
     /// pane running `claude` and one running `/opt/homebrew/bin/claude`, and does not match
@@ -51,7 +51,7 @@ pub struct AgentHarness {
 /// --agent-hooks`).
 pub const AGENT_SESSION_ID: &str = "AGENT_SESSION_ID";
 
-/// The harness that exported [`AGENT_SESSION_ID`]: `claude`, `codex`, `pi` or `opencode`. When it
+/// The harness that exported [`AGENT_SESSION_ID`]: `claude`, `codex`, `pi`, `opencode` or `agy`. When it
 /// names another harness than the one detected - a pane running codex whose process tree carries
 /// a nested claude's variables - the shared id is not this pane's and is ignored.
 pub const AGENT_KIND: &str = "AGENT_KIND";
@@ -86,6 +86,15 @@ pub const HARNESSES: &[AgentHarness] = &[
         kind: "pi",
         match_commands: &["pi"],
         identity_env: &[AGENT_SESSION_ID, "PI_SESSION_ID"],
+    },
+    // Antigravity's terminal agent. The Homebrew cask installs an `agy` wrapper that execs an
+    // executable named `antigravity`, so a pane can record either name. It exports no session
+    // variable of its own; its id is the conversation UUID, which only the shared variable or the
+    // agent-sessions registry carries.
+    AgentHarness {
+        kind: "agy",
+        match_commands: &["agy", "antigravity"],
+        identity_env: &[AGENT_SESSION_ID],
     },
 ];
 
@@ -130,7 +139,7 @@ pub fn caller_is_agent(var: impl Fn(&str) -> Option<String>) -> bool {
 /// command line and the MCP server, and the plugin contract costs too much for what it would add.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneAgent {
-    /// The harness: `claude`, `opencode`, `codex` or `pi`.
+    /// The harness: `claude`, `opencode`, `codex`, `pi` or `agy`.
     pub kind: String,
     /// The live messaging name; unknown names stay null.
     #[serde(default)]
@@ -624,6 +633,40 @@ mod tests {
     }
 
     #[test]
+    fn agy_matches_its_wrapper_and_the_executable_it_runs() {
+        assert_eq!(harness_for_command("agy").map(|h| h.kind), Some("agy"));
+        assert_eq!(
+            harness_for_command("/home/u/.local/bin/agy").map(|h| h.kind),
+            Some("agy")
+        );
+        assert_eq!(
+            harness_for_command("/opt/homebrew/Caskroom/antigravity-cli/1.5.20/antigravity")
+                .map(|h| h.kind),
+            Some("agy")
+        );
+        assert!(harness_for_command("agyx").is_none());
+        assert!(harness_for_command("antigravity-ide").is_none());
+    }
+
+    #[test]
+    fn agy_takes_its_id_from_the_shared_variable_only() {
+        let agent = detect(
+            &argv(&["agy", "--conversation", "c-1"]),
+            &env(&[(AGENT_SESSION_ID, "c-2"), (AGENT_KIND, "agy")]),
+        )
+        .unwrap();
+        assert_eq!(agent.kind, "agy");
+        assert_eq!(agent.agent_id.as_deref(), Some("c-2"));
+        let nested = detect(
+            &argv(&["agy"]),
+            &env(&[(AGENT_SESSION_ID, "claude-1"), (AGENT_KIND, "claude")]),
+        )
+        .unwrap();
+        assert_eq!(nested.agent_id, None);
+        assert_eq!(nested.source, "command");
+    }
+
+    #[test]
     fn a_command_that_merely_contains_a_harness_name_is_not_one() {
         assert!(harness_for_command("claude-code").is_none());
         assert!(harness_for_command("myclaude").is_none());
@@ -1059,14 +1102,10 @@ mod tests {
         for harness in HARNESSES {
             assert_eq!(harness.identity_env.first(), Some(&AGENT_SESSION_ID));
             let argv0 = harness.match_commands[0];
-            let found = detect(
-                &argv(&[argv0]),
-                &env(&[
-                    (AGENT_SESSION_ID, "shared"),
-                    (harness.identity_env[1], "native"),
-                ]),
-            )
-            .unwrap();
+            // agy has no native variable: the shared one is all there is
+            let mut pairs = vec![(AGENT_SESSION_ID, "shared")];
+            pairs.extend(harness.identity_env.get(1).map(|name| (*name, "native")));
+            let found = detect(&argv(&[argv0]), &env(&pairs)).unwrap();
             assert_eq!(
                 found.agent_id.as_deref(),
                 Some("shared"),
@@ -1160,7 +1199,7 @@ mod name_tests {
     use super::*;
     #[test]
     fn names_are_null_until_a_live_record_supplies_them() {
-        for kind in ["claude", "codex", "opencode", "pi"] {
+        for kind in ["claude", "codex", "opencode", "pi", "agy"] {
             let agent = detect_command_line(kind, &BTreeMap::new()).unwrap();
             assert!(serde_json::to_value(agent).unwrap()["name"].is_null());
         }

@@ -328,6 +328,43 @@ pub fn codex_session_from_path(path: &Path) -> Option<String> {
     is_uuid.then(|| id.to_owned())
 }
 
+/// The conversation id in an agy presence lock's name: `presence/<uuid>.lock`.
+///
+/// agy 1.5.20 holds the lock of the conversation it is in open, and only that one, for as long
+/// as it is in it: from the first message, or from start-up on `--conversation`, and swapped on
+/// `/new` and an in-app `/resume`. Its `conversations/<uuid>.db` is no such handle: it closes
+/// when the conversation goes idle, and an old one stays open for a while after a `/resume`.
+/// `None` for any other file.
+pub fn agy_conversation_from_path(path: &Path) -> Option<String> {
+    let parent = path.parent()?.file_name()?;
+    if parent != "presence" {
+        return None;
+    }
+    let id = path.file_name()?.to_str()?.strip_suffix(".lock")?;
+    let is_uuid = id.len() == 36
+        && id.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    is_uuid.then(|| id.to_owned())
+}
+
+/// The one agy conversation among `files`: `Ok(None)` when none is open, `Err(count)` when
+/// several distinct ones are, since then nothing says which is the pane's.
+fn agy_conversation_in(files: &[PathBuf]) -> Result<Option<String>, usize> {
+    let mut ids: Vec<String> = files
+        .iter()
+        .filter_map(|path| agy_conversation_from_path(path))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(ids.pop()),
+        count => Err(count),
+    }
+}
+
 /// How a found session is re-read on a later tick without another walk of the process tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveSession {
@@ -335,6 +372,8 @@ pub enum LiveSession {
     ClaudeRecord { pid: u32, dir: PathBuf },
     /// the rollout file codex process `pid` holds. `/new` opens another one.
     CodexRollout { pid: u32 },
+    /// the presence lock agy process `pid` holds. `/new` and `/resume` swap it.
+    AgyConversation { pid: u32 },
 }
 
 impl LiveSession {
@@ -348,6 +387,9 @@ impl LiveSession {
             LiveSession::CodexRollout { pid } => open_files(*pid)?
                 .iter()
                 .find_map(|path| codex_session_from_path(path)),
+            LiveSession::AgyConversation { pid } => {
+                agy_conversation_in(&open_files(*pid)?).ok().flatten()
+            },
         }
     }
 
@@ -368,7 +410,9 @@ impl LiveSession {
     pub fn source(&self) -> SessionSource {
         match self {
             LiveSession::ClaudeRecord { .. } => SessionSource::Record,
-            LiveSession::CodexRollout { .. } => SessionSource::OpenFile,
+            LiveSession::CodexRollout { .. } | LiveSession::AgyConversation { .. } => {
+                SessionSource::OpenFile
+            },
         }
     }
 }
@@ -418,6 +462,11 @@ pub enum SessionMiss {
     /// None of the processes under the pane holds a codex rollout file open. A codex that has
     /// not been sent a message yet has none: it creates the file on the first one.
     NoOpenRollout { root: u32, searched: usize },
+    /// None of the processes under the pane holds an agy presence lock. A new agy has none until
+    /// its first message.
+    NoOpenConversation { root: u32, searched: usize },
+    /// The nearest agy process holds several presence locks, so none is its own.
+    ManyOpenConversations { pid: u32, count: usize },
     /// This platform cannot list another process's open files.
     OpenFilesUnsupported,
     /// The agent keeps no per-process session handle to read.
@@ -446,6 +495,17 @@ impl std::fmt::Display for SessionMiss {
                  creates it on the first message)",
                 searched, root
             ),
+            SessionMiss::NoOpenConversation { root, searched } => write!(
+                f,
+                "none of the {} processes under pid {} holds a conversation's presence lock \
+                 (agy takes it on the first message)",
+                searched, root
+            ),
+            SessionMiss::ManyOpenConversations { pid, count } => write!(
+                f,
+                "pid {} holds {} conversations' presence locks, so none is the pane's own",
+                pid, count
+            ),
             SessionMiss::OpenFilesUnsupported => {
                 write!(f, "this platform cannot list another process's open files")
             },
@@ -472,6 +532,8 @@ impl ProcessTree {
     /// - **codex**: the `rollout-*-<uuid>.jsonl` a process holds open.
     /// - **opencode, pi**: nothing. Both write their sessions through a shared database or an
     ///   append that closes the file at once, so no process holds a handle that names its session.
+    /// - **agy**: the one `presence/<uuid>.lock` a process holds open. A process that holds
+    ///   several is a miss, not a guess.
     ///
     /// `open_files` and `env_of` are the seams over the platform, so the walk is testable with a
     /// fake process table.
@@ -581,6 +643,34 @@ impl ProcessTree {
             },
             "opencode" => Err(SessionMiss::NoPerProcessHandle("opencode")),
             "pi" => Err(SessionMiss::NoPerProcessHandle("pi")),
+            "agy" => {
+                let mut listed_any = false;
+                for pid in &pids {
+                    let Some(files) = open_files(*pid) else {
+                        continue;
+                    };
+                    listed_any = true;
+                    match agy_conversation_in(&files) {
+                        Ok(Some(id)) => {
+                            return Ok(OwnSession {
+                                id,
+                                live: LiveSession::AgyConversation { pid: *pid },
+                            })
+                        },
+                        Ok(None) => {},
+                        Err(count) => {
+                            return Err(SessionMiss::ManyOpenConversations { pid: *pid, count })
+                        },
+                    }
+                }
+                if !listed_any && !OPEN_FILES_SUPPORTED {
+                    return Err(SessionMiss::OpenFilesUnsupported);
+                }
+                Err(SessionMiss::NoOpenConversation {
+                    root,
+                    searched: pids.len(),
+                })
+            },
             _ => Err(SessionMiss::NoPerProcessHandle("this agent")),
         }
     }
@@ -1322,6 +1412,107 @@ mod tests {
                 root: 10,
                 searched: 2
             })
+        );
+    }
+
+    #[test]
+    fn an_agy_conversation_is_named_by_its_presence_lock() {
+        let id = "a0221949-85c7-4ee9-a2f5-7428ff5cb961";
+        assert_eq!(
+            agy_conversation_from_path(Path::new(&format!(
+                "/h/.gemini/antigravity-cli/presence/{}.lock",
+                id
+            )))
+            .as_deref(),
+            Some(id)
+        );
+        for other in [
+            format!("/h/.gemini/antigravity-cli/conversations/{}.db", id),
+            format!("/h/.gemini/antigravity-cli/conversations/{}.db-wal", id),
+            "/h/.gemini/antigravity-cli/conversation_summaries.db".to_owned(),
+            format!("/h/.gemini/antigravity-cli/brain/{}.lock", id),
+            "/h/.gemini/antigravity-cli/presence/not-a-uuid.lock".to_owned(),
+        ] {
+            assert_eq!(
+                agy_conversation_from_path(Path::new(&other)),
+                None,
+                "{}",
+                other
+            );
+        }
+    }
+
+    /// What agy 1.5.20 holds after a `/resume`: the new conversation's presence lock, and for a
+    /// while both conversations' databases. Only the lock names the conversation it is in.
+    #[test]
+    fn the_agy_session_is_the_one_conversation_its_process_holds() {
+        let tree = tree(&[(10, &[20])]);
+        let dir = "/h/.gemini/antigravity-cli";
+        let holding = |id: &'static str| {
+            move |pid: u32| {
+                Some(match pid {
+                    20 => vec![
+                        PathBuf::from(format!("{}/conversation_summaries.db", dir)),
+                        PathBuf::from(format!(
+                            "{}/conversations/0abf8a6f-3028-45c0-984e-1641702e8660.db",
+                            dir
+                        )),
+                        PathBuf::from(format!("{}/conversations/{}.db", dir, id)),
+                        PathBuf::from(format!("{}/presence/{}.lock", dir, id)),
+                    ],
+                    _ => vec![],
+                })
+            }
+        };
+        let first = "a0221949-85c7-4ee9-a2f5-7428ff5cb961";
+        let found = tree
+            .own_session(10, "agy", None, holding(first), no_env)
+            .unwrap();
+        assert_eq!(found.id, first);
+        assert_eq!(found.live, LiveSession::AgyConversation { pid: 20 });
+        assert_eq!(found.live.source(), SessionSource::OpenFile);
+        let next = "e17e7269-cbc5-48b3-9f4b-a25e7ca52c97";
+        assert_eq!(found.live.reread(holding(next)).as_deref(), Some(next));
+        assert_eq!(found.live.reread(no_files), None);
+    }
+
+    #[test]
+    fn an_agy_with_no_conversation_open_is_a_miss() {
+        let tree = tree(&[(10, &[20])]);
+        assert_eq!(
+            tree.own_session(10, "agy", None, no_files, no_env),
+            Err(SessionMiss::NoOpenConversation {
+                root: 10,
+                searched: 2
+            })
+        );
+    }
+
+    /// A subagent's conversation in the same process would make the lock ambiguous: no guess.
+    #[test]
+    fn an_agy_holding_two_conversations_is_a_miss_not_a_guess() {
+        let tree = tree(&[(10, &[20])]);
+        let open_files = |pid: u32| {
+            Some(match pid {
+                20 => vec![
+                    PathBuf::from(
+                        "/h/.gemini/antigravity-cli/presence/a0221949-85c7-4ee9-a2f5-7428ff5cb961.lock",
+                    ),
+                    PathBuf::from(
+                        "/h/.gemini/antigravity-cli/presence/e17e7269-cbc5-48b3-9f4b-a25e7ca52c97.lock",
+                    ),
+                ],
+                _ => vec![],
+            })
+        };
+        let miss = tree.own_session(10, "agy", None, open_files, no_env);
+        assert_eq!(
+            miss,
+            Err(SessionMiss::ManyOpenConversations { pid: 20, count: 2 })
+        );
+        assert_eq!(
+            LiveSession::AgyConversation { pid: 20 }.reread(open_files),
+            None
         );
     }
 

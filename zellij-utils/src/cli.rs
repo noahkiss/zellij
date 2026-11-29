@@ -3147,7 +3147,7 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
     /// List the panes running a coding agent, and which agent each one is
     ///
     /// A filtered `list-panes`: the panes whose command is a harness this build recognises -
-    /// claude, opencode, codex, pi - with the harness's own session id where it exports one.
+    /// claude, opencode, codex, pi, agy - with the harness's own session id where it exports one.
     /// `SOURCE` says what the row rests on: `command` when only the pane's command matched,
     /// `command+env` when an identity variable was found in the pane's processes as well.
     /// `STATE` is what the agent last reported over OSC 7501 (`state`, `state_msg`, `state_at`

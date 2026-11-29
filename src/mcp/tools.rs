@@ -114,7 +114,7 @@ pub const TOOLS: &[ToolSpec] = &[
         reports: &["action list-panes", "action list-agents", "list-sessions"],
         tips: "Call this before zellij_create: a pane you already own is cheaper than a new one, \
                and its handle is in this answer. scope=agents narrows the same walk to the panes \
-               running claude, opencode, codex or pi, each with a live name (Claude only for now), \
+               running claude, opencode, codex, pi or agy, each with a live name (Claude only for now), \
                a self marker and the harness's own session id where \
                it exports one, the state it reports (state, state_kind, state_msg) and how many \
                seconds ago it last reported (state_age_s) and last drew anything (output_age_s): \
@@ -170,7 +170,7 @@ pub const TOOLS: &[ToolSpec] = &[
                agent's own transcript instead of the screen: the text it wrote after its last \
                prompt or tool call, whole, however long, without the narration between tool \
                calls. It reads claude, codex and pi, from the transcript on this machine; for \
-               opencode, or an agent that has not been sent a message yet, the call misses and \
+               opencode, agy, or an agent that has not been sent a message yet, the call misses and \
                says why - read the screen then. Wait with until=agent_idle first, so the reply \
                is the finished one.",
         params: &[

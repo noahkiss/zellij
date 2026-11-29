@@ -3122,8 +3122,8 @@ impl AgentWatch {
             (None, _) if !quiet_now => Ok(None),
             (None, _) if !self.waiting => Ok(Some(AgentVerdict::Quiet)),
             (None, _) => Err(
-                "it reports no agent state (OSC 7501), so nothing can say it is blocked. claude \
-                 and pi report one; codex reports one through the hooks `zellij setup \
+                "it reports no agent state (OSC 7501), so nothing can say it is blocked. claude, \
+                 pi and agy report one; codex reports one through the hooks `zellij setup \
                  --agent-hooks` prints; opencode does not. Wait with `--for agent-idle`, which \
                  falls back to silence, and read the pane."
                     .to_owned(),

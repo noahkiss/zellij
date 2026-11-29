@@ -48,7 +48,7 @@ pub struct Inventory {
     pub detection_manifests: Vec<DetectionManifest>,
 }
 
-const FACT_FILES: [(&str, &str); 4] = [
+const FACT_FILES: [(&str, &str); 5] = [
     (
         "claude",
         include_str!("../../assets/harness/inventory/claude.toml"),
@@ -62,6 +62,11 @@ const FACT_FILES: [(&str, &str); 4] = [
         include_str!("../../assets/harness/inventory/opencode.toml"),
     ),
     ("pi", include_str!("../../assets/harness/inventory/pi.toml")),
+    // agy reports its own state (OSC 7501) and has no detection manifest
+    (
+        "agy",
+        include_str!("../../assets/harness/inventory/agy.toml"),
+    ),
 ];
 
 const MANIFEST_FILES: [(&str, &str, Option<&str>); 4] = [
@@ -187,7 +192,14 @@ mod tests {
     #[test]
     fn exported_inventory_contains_provenance_and_detectors() {
         let map = inventory().unwrap();
-        assert_eq!(map.harnesses.len(), 4);
+        assert_eq!(map.harnesses.len(), 5);
+        assert_eq!(map.detection_manifests.len(), 4);
+        assert!(map.harnesses.iter().any(|harness| harness.harness == "agy"));
+        assert!(!map
+            .detection_manifests
+            .iter()
+            .any(|manifest| manifest.harness == "agy"));
+        assert!(HarnessDetector::new("agy").unwrap().is_none());
         let json = serde_json::to_value(&map).unwrap();
         assert_eq!(json["schema_version"], 1);
         for (harness, manifest) in map.harnesses.iter().zip(&map.detection_manifests) {

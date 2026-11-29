@@ -3076,6 +3076,7 @@ impl Pty {
         self.refresh_cwds_and_commands();
         self.expire_osc_agent_sessions();
         self.refresh_agent_identities();
+        self.drop_osc_reports_agy_has_left();
         self.report_pane_process_info();
     }
 
@@ -3619,6 +3620,41 @@ impl Pty {
             holds
         });
         self.osc_agent_sessions = sessions;
+    }
+
+    /// agy fires `SessionStart` only for a new conversation: not on `--conversation`, and not on
+    /// an in-app `/resume`. So its `OSC 1337` report can name a conversation it has since left,
+    /// while the presence lock it holds names the one it is in now. A report that differs from
+    /// that lock is dropped, so `list-agents` and serialization read the lock.
+    fn drop_osc_reports_agy_has_left(&mut self) {
+        let left: Vec<u32> = self
+            .osc_agent_sessions
+            .iter()
+            .filter_map(|(terminal_id, report)| {
+                let probe = self.agent_env_probes.get(terminal_id)?;
+                if !matches!(
+                    probe.live_session,
+                    Some(LiveSession::AgyConversation { .. })
+                ) {
+                    return None;
+                }
+                let held = self
+                    .terminal_agent_envs
+                    .get(terminal_id)?
+                    .get(agent_detect::AGENT_SESSION_ID)?;
+                (held != &report.session_id).then_some(*terminal_id)
+            })
+            .collect();
+        for terminal_id in left {
+            if let Some(report) = self.osc_agent_sessions.remove(&terminal_id) {
+                log::debug!(
+                    "agents: terminal {}'s agy left the session it reported ({}); its presence \
+                     lock names the one it holds",
+                    terminal_id,
+                    report.session_id
+                );
+            }
+        }
     }
 
     /// The session the pane's agent reported over `OSC 1337`, if that report still holds.

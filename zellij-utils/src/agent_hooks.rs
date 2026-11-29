@@ -5,7 +5,7 @@
 //! claude `/clear`, a pi `/new` and a resumed session each start a new id in the same process:
 //!
 //! 1. **Always**: export `AGENT_SESSION_ID` (the harness's own native session id) and `AGENT_KIND`
-//!    (`claude`, `codex`, `pi`, `opencode`) to every command the harness runs, where the harness
+//!    (`claude`, `codex`, `pi`, `opencode`, `agy`) to every command the harness runs, where the harness
 //!    has a way to.
 //! 2. **Always**: `agent-sessions register --id <id> --kind <kind>`, guarded by
 //!    `command -v agent-sessions`, and `agent-sessions unregister --id <id>` from an end hook where
@@ -41,7 +41,7 @@ pub struct AgentHook {
     pub caveat: Option<&'static str>,
 }
 
-/// The shared hook script `claude` and `codex` call as `sh <script> <kind> <start|end|osc>`.
+/// The shared hook script `claude`, `codex` and `agy` call as `sh <script> <kind> <start|end|osc>`.
 pub const SESSION_SCRIPT_PATH: &str = "~/.config/zellij/agent-session.sh";
 
 /// [`SESSION_SCRIPT_PATH`] below `HOME`, with no `~`. The hooks name the script by `~`, so it
@@ -58,9 +58,11 @@ const EARLIER_SESSION_SCRIPTS: &[&str] = &[
     "55cc7140a29fb6ba3ed22d70dfe892602ef7026a2f82fb6863650b5cc7ceab2f", // before the state mode
     "6eacd8a12d1a95445db6cc818efc603c5337978d4e8026e46c90caae2a8031d7", // before the context mode
     "969d8d1e183c3510a3b767b83e21088ddedeae922e53f61a44de0727fe148fb7", // before the turn mode
+    "5f05c0797a1d0edad41b0cc75b8a30f2f042fb45a82960f8eb0062d5ab2daba0", // before agy
 ];
 
-/// Both harnesses hand their hook a JSON object on stdin with a `session_id` field. A hook's
+/// claude and codex hand their hook a JSON object on stdin with a `session_id` field; agy names
+/// it `conversationId`. A hook's
 /// stdout is the agent's, not the terminal, and a claude hook has no controlling terminal at all -
 /// verified with Claude Code 2.1: `ps -o tty=` prints `?` for it - so the OSC step walks up its
 /// ancestors to the agent itself, by executable name or argv0, and writes to the agent's terminal
@@ -80,7 +82,7 @@ pub const SESSION_SCRIPT: &str = r#"#!/bin/sh
 #          it itself; claude and pi do.
 #   turn:  only tell zellij the agent's main turn started or ended, whatever its background
 #          work is doing (OSC 1337 SetUserVar=agent_turn)
-# Reads the hook's JSON on stdin for its "session_id".
+# Reads the hook's JSON on stdin for its "session_id" (agy: "conversationId").
 kind=$1
 mode=${2:-start}
 if [ "$mode" = context ]; then
@@ -104,13 +106,22 @@ elif [ "$mode" = state ]; then
   report="state=$3:app=$kind"
   case "$3:$4" in blocked:permission|blocked:question|blocked:auth) report="$report:kind=$4" ;; esac
 else
-  id=$(tr -d '\n' | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  json=$(tr -d '\n')
+  id=$(printf '%s' "$json" | sed -n -e 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    -e 's/.*"conversationId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   [ -n "$id" ] || exit 0
 fi
 case "$mode" in
   start)
     if command -v agent-sessions >/dev/null; then
-      agent-sessions register --id "$id" --kind "$kind" >/dev/null 2>&1
+      # an agy hook runs in the directory that holds hooks.json; its workspace is the JSON's cwd
+      cwd=
+      [ "$kind" = agy ] && cwd=$(printf '%s' "$json" | sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+      if [ -n "$cwd" ]; then
+        agent-sessions register --id "$id" --kind "$kind" --cwd "$cwd" >/dev/null 2>&1
+      else
+        agent-sessions register --id "$id" --kind "$kind" >/dev/null 2>&1
+      fi
     fi
     ;;
   end)
@@ -125,14 +136,17 @@ esac
 # A hook may run with no controlling terminal (claude starts it in a session of its own), so
 # /dev/tty can fail. Walk up to the agent itself - the nearest ancestor whose executable or
 # argv0 is named KIND - and use ITS terminal. Never an ancestor above the agent: a codex run
-# with no terminal of its own would otherwise report into whatever pane started it.
+# with no terminal of its own would otherwise report into whatever pane started it. agy's
+# Homebrew wrapper execs a binary named antigravity.
+alt=$kind
+[ "$kind" = agy ] && alt=antigravity
 p=$$
 t=
 while [ "${p:-1}" -gt 1 ]; do
   c=$(ps -o comm= -p "$p" 2>/dev/null)
   a=$(ps -o args= -p "$p" 2>/dev/null | awk '{print $1}')
   case "${c##*/} ${a##*/}" in
-    "$kind "* | *" $kind") t=$(ps -o tty= -p "$p" 2>/dev/null | tr -d ' '); break ;;
+    "$kind "* | *" $kind" | "$alt "* | *" $alt") t=$(ps -o tty= -p "$p" 2>/dev/null | tr -d ' '); break ;;
   esac
   p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
 done
@@ -562,6 +576,33 @@ export default function agentSession(pi: ExtensionAPI) {
 }"#,
         caveat: None,
     },
+    AgentHook {
+        kind: "agy",
+        file: "~/.gemini/config/hooks.json",
+        how: "merge the named hook into the top-level object; each key there is a hook name, and \
+              SessionStart takes a flat list of handlers",
+        covers: "register on SessionStart and the zellij report, by the hook's `conversationId`. \
+                 SessionStart fires at a new conversation's first message, `/new` included; a \
+                 resumed one fires nothing, so it is not registered, and zellij reads the \
+                 conversation's presence lock instead. agy reports its own state (OSC 7501). It has no \
+                 session-end event, so nothing unregisters, and no env export: a hook cannot set \
+                 the environment of the commands agy runs. The `{}` is the JSON object the hooks \
+                 contract asks for; agy 1.5.20 also accepts an empty stdout",
+        snippet: r#"{
+  "zellij-agent-session": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh ~/.config/zellij/agent-session.sh agy start; echo '{}'",
+        "timeout": 5
+      }
+    ]
+  }
+}"#,
+        caveat: Some(
+            "not proven against a signed-in agy: whether SessionStart fires for a subagent",
+        ),
+    },
 ];
 
 /// Where the shared script lives under `home`.
@@ -694,14 +735,14 @@ pub fn agent_hooks_text() -> String {
          #   2. runs `agent-sessions register` when that command exists (and unregister at the end)\n\
          #   3. inside zellij only: prints OSC 1337 SetUserVar=agent_session=<base64 id> to the pane\n\
          # zellij keeps the step 3 report on the pane and resumes exactly that session.\n\
-         # claude and pi report their own state (OSC 7501) once zellij answers their query; the\n\
+         # claude, pi and agy report their own state (OSC 7501) once zellij answers their query; the\n\
          # codex hook and the opencode TUI plugin report it for theirs, and list-agents --json\n\
          # carries it as `state`.\n\
          # `--write` writes the shared hook script, and `zellij session doctor` keeps it current.\n\
          # Nothing else here is written for you: no harness settings file is touched.\n",
     );
     text.push_str(&format!(
-        "\n## shared hook script (claude, codex)\n# file: {}\n# `zellij setup --agent-hooks --write` writes it; it needs no execute bit\n\n{}",
+        "\n## shared hook script (claude, codex, agy)\n# file: {}\n# `zellij setup --agent-hooks --write` writes it; it needs no execute bit\n\n{}",
         SESSION_SCRIPT_PATH, SESSION_SCRIPT
     ));
     for hook in AGENT_HOOKS {
@@ -937,7 +978,7 @@ mod tests {
     fn the_session_script_hash_is_pinned() {
         let current = sha256_hex(SESSION_SCRIPT.as_bytes());
         assert_eq!(
-            current, "5f05c0797a1d0edad41b0cc75b8a30f2f042fb45a82960f8eb0062d5ab2daba0",
+            current, "f010e34dbf918843783eba6b8249b1601335e8c23e3ec66efac5a3cd8bd4db9a",
             "SESSION_SCRIPT changed: append the old hash to EARLIER_SESSION_SCRIPTS, then pin the \
              new one here"
         );
@@ -1187,6 +1228,87 @@ mod tests {
         let state_mode = SESSION_SCRIPT.find(r#"if [ "$mode" = state ]"#).unwrap();
         let id_required = SESSION_SCRIPT.find(r#"[ -n "$id" ] || exit 0"#).unwrap();
         assert!(state_mode < id_required);
+    }
+
+    /// agy's hooks.json is keyed by hook name, its SessionStart is a flat list of handlers, and
+    /// a handler must print a JSON object.
+    #[test]
+    fn the_agy_hook_starts_on_session_start_and_prints_a_json_object() {
+        let agy = hook("agy");
+        let value: serde_json::Value = serde_json::from_str(agy.snippet).unwrap();
+        let named = value.as_object().unwrap();
+        assert_eq!(named.len(), 1);
+        let events = named.values().next().unwrap().as_object().unwrap();
+        assert_eq!(events.keys().collect::<Vec<_>>(), ["SessionStart"]);
+        let handlers = events["SessionStart"].as_array().unwrap();
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0]["type"], "command");
+        assert_eq!(
+            handlers[0]["command"],
+            "sh ~/.config/zellij/agent-session.sh agy start; echo '{}'"
+        );
+        assert!(agy.file.starts_with("~/.gemini/config/hooks.json"));
+        assert!(agy.covers.contains("no env export"));
+    }
+
+    /// agy's hook JSON names the session `conversationId`; `start` registers that id, with the
+    /// JSON's `cwd`, because agy runs a hook in the directory that holds its hooks.json.
+    #[cfg(unix)]
+    #[test]
+    fn agy_start_registers_the_conversation_id() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent-session.sh");
+        std::fs::write(&script, SESSION_SCRIPT).unwrap();
+        let log = dir.path().join("calls");
+        let registry = dir.path().join("agent-sessions");
+        std::fs::write(
+            &registry,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new("sh")
+            .arg(&script)
+            .args(["agy", "start"])
+            .env_remove("ZELLIJ")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"{
+  "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+  "workspacePaths": ["/w"],
+  "transcriptPath": "/h/.gemini/antigravity-cli/brain/ec33ebf9/transcript.jsonl",
+  "modelName": "auto",
+  "hookEventName": "SessionStart",
+  "cwd": "/w"
+}"#,
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "register --id ec33ebf9-0cba-4100-8142-c61503f6c587 --kind agy --cwd /w\n"
+        );
+    }
+
+    /// The terminal walk stops at agy's Homebrew binary too, which is named antigravity.
+    #[test]
+    fn the_terminal_walk_accepts_agys_executable_name() {
+        assert!(SESSION_SCRIPT.contains(r#"[ "$kind" = agy ] && alt=antigravity"#));
+        assert!(SESSION_SCRIPT.contains(r#""$alt "* | *" $alt")"#));
     }
 
     #[test]

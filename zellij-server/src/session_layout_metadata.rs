@@ -409,7 +409,8 @@ impl SessionLayoutMetadata {
             .find(|pane| pane.id == PaneId::Terminal(terminal_id))
             .and_then(|pane| pane.run.as_ref())
     }
-    /// Whether any terminal pane runs a harness this build knows: claude, codex, opencode or pi.
+    /// Whether any terminal pane runs a harness this build knows: claude, codex, opencode, pi or
+    /// agy.
     pub fn runs_a_known_agent(&self) -> bool {
         self.tabs
             .iter()
@@ -757,7 +758,7 @@ impl SessionLayoutMetadata {
     }
     /// Records every agent pane with the bare resume of the session its agent process holds NOW,
     /// in place of its whole observed argv: `claude --resume <id>`, `codex resume <id>`,
-    /// `opencode --session <id>`, `pi --session <id>`. Launch flags and a launch prompt are
+    /// `opencode --session <id>`, `pi --session <id>`, `agy --conversation <id>`. Launch flags and a launch prompt are
     /// dropped; a kept prompt is sent again as a new turn when Enter re-runs the pane.
     ///
     /// `live_session_id` is the seam over the platform: handed a terminal id, the harness kind and
@@ -814,7 +815,7 @@ impl SessionLayoutMetadata {
     /// coding agent and drops
     /// every other one, so a restored session offers to resume its agents and nothing else.
     ///
-    /// An agent is a harness this build knows - `claude`, `codex`, `opencode`, `pi` - or a command
+    /// An agent is a harness this build knows - `claude`, `codex`, `opencode`, `pi`, `agy` - or a command
     /// one of `hints` names. A known harness is recorded as its bare resume: the id its arguments
     /// name, or its picker. A hinted command keeps its argv. Any other terminal pane loses its `run` and comes back as a
     /// plain shell in its directory: a long-lived tool, an editor, and a short-lived process that
@@ -2301,6 +2302,7 @@ mod tests {
             make_command_pane(3, "opencode", vec!["--continue"]),
             make_command_pane(4, "pi", vec![]),
             make_command_pane(5, "htop", vec![]),
+            make_command_pane(6, "agy", vec!["-c"]),
         ]);
         let mut asked = Vec::new();
         meta.pin_live_agent_sessions(|terminal_id, kind, _command| {
@@ -2308,7 +2310,7 @@ mod tests {
             Some(Some(format!("{}-{}", kind, terminal_id)))
         });
         meta.keep_only_agent_commands(None);
-        assert_eq!(asked, owned(&["claude", "codex", "opencode", "pi"]));
+        assert_eq!(asked, owned(&["claude", "codex", "opencode", "pi", "agy"]));
         assert_eq!(
             command_line(&meta, 0).unwrap().1,
             owned(&["--resume", "claude-1"])
@@ -2326,6 +2328,10 @@ mod tests {
             owned(&["--session", "pi-4"])
         );
         assert_eq!(command_line(&meta, 4), None);
+        assert_eq!(
+            command_line(&meta, 5).unwrap().1,
+            owned(&["--conversation", "agy-6"])
+        );
     }
 
     /// With no session found, no agent pane is recorded with a "newest session" flag: it gets
