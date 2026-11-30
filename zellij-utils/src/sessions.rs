@@ -333,30 +333,78 @@ fn assert_socket(name: &str) -> bool {
     use crate::consts::ipc_connect;
     let path = &*ZELLIJ_SOCK_DIR.join(name);
     match ipc_connect(path) {
-        Ok(stream) => {
-            // a wedged server accepts connections but never replies; without a
-            // read timeout `zellij ls` would block forever on recv below
-            {
-                use interprocess::local_socket::prelude::*;
-                let _ = stream.set_recv_timeout(Some(std::time::Duration::from_secs(5)));
-            }
-            let mut sender: IpcSenderWithContext<ClientToServerMsg> =
-                IpcSenderWithContext::new(stream);
-            let _ = sender.send_client_msg(ClientToServerMsg::ConnStatus);
-            let mut receiver: IpcReceiverWithContext<ServerToClientMsg> = sender.get_receiver();
-            match receiver.recv_server_msg() {
-                Some((ServerToClientMsg::Connected, _)) => true,
-                None | Some((_, _)) => false,
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-            drop(fs::remove_file(path));
-            false
-        },
-        Err(_) => false,
-    }
+/// How long the liveness probe gives one server to answer before calling it unresponsive.
+///
+/// A server that accepts the connection and then never replies is the case this exists for. The
+/// probe used to block in `recv` with no deadline, so a single session whose teardown had wedged
+/// hung every command that enumerates sessions -- `zellij ls`, `attach`, `delete-session`,
+/// `kill-session`, `session up` -- for every session in the socket directory, not just its own.
+/// One bad tab close took session enumeration out machine-wide until the pid was killed by hand.
+///
+/// The scan is serial and the wait is per socket, so this is short enough that a directory holding
+/// several dead sockets still answers, and long enough that a merely busy server is not mistaken
+/// for a dead one.
+///
+/// A probe that gives up costs a session its row in a listing and nothing more. The *destructive*
+/// paths do not ask this question: [`socket_is_occupied`] asks whether anything is listening and
+/// waits for no reply at all, which is what keeps a slow server from being replaced out from under
+/// its own panes.
+#[cfg(unix)]
+const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a server is bound to this session's socket, without asking it anything.
+///
+/// [`assert_socket`] is the listing question: it wants a server that answers, and a server that
+/// accepts the connection but does not reply is reported as absent. That is the right answer for a
+/// listing and the wrong one for a *destructive* decision, because creating a session of the same
+/// name unlinks that socket and takes the name -- orphaning a server whose panes are still running,
+/// with nothing left that can reach it.
+///
+/// So this asks the smaller question that cannot go wrong: is the accept queue there. A successful
+/// connect means a live process is listening, whatever it goes on to say.
+#[cfg(unix)]
+pub fn socket_is_occupied(name: &str) -> bool {
+    socket_path_is_occupied(&ZELLIJ_SOCK_DIR.join(session_id_for(name)))
 }
 
+/// [`socket_is_occupied`] for a path, so the answer can be tested without a global socket
+/// directory.
+#[cfg(unix)]
+pub fn socket_path_is_occupied(path: &std::path::Path) -> bool {
+    crate::consts::ipc_connect(path).is_ok()
+}
+
+/// Windows has no socket file to bind over; the marker file plus a pid check is the whole answer.
+#[cfg(not(unix))]
+pub fn socket_is_occupied(name: &str) -> bool {
+    assert_socket(&session_id_for(name))
+}
+
+/// Refuse, loudly, to do something that would take the name of a session a server still holds.
+///
+/// Says what it found and what to do about it, and never falls through: the caller's next move
+/// would destroy the session it is describing.
+pub fn refuse_to_replace_live_session(name: &str, what: &str) -> ! {
+    eprintln!(
+        "{}: a server is already listening for session '{}'.",
+        what, name
+    );
+    eprintln!(
+        "  socket: {}",
+        ZELLIJ_SOCK_DIR.join(session_id_for(name)).display()
+    );
+    eprintln!(
+        "  It did not answer the liveness probe, so it is not in `zellij ls` -- but it is there,"
+    );
+    eprintln!("  and creating a session by this name would unlink its socket and orphan it: its");
+    eprintln!("  panes would keep running with nothing able to reach them.");
+    eprintln!(
+        "  Try `zellij attach {}` to reach it, or `zellij session restart {}` to replace it",
+        name, name
+    );
+    eprintln!("  deliberately. Pick another name to start something new.");
+    process::exit(1);
+}
 /// On Windows, reads the server PID from the marker file and checks whether
 /// the process is still alive via `OpenProcess`. Cleans up stale marker files.
 #[cfg(windows)]
@@ -574,6 +622,55 @@ pub fn send_kill_session(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+    /// Whether moving this session onto the build running this command needs a restart. It is the
+    /// same decision `session restart --dry-run` prints, so a newer build that declares the same
+    /// server reads `false`. Anything not known reads `true`. Absent for a dead session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_needed: Option<bool>,
+    /// Why, in the words of the `session restart --dry-run` line. Present with `restart_needed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_reason: Option<String>,
+        // nothing is known about the server, but the session is live: a restart reads as needed,
+        // as `session restart --dry-run` says
+        let (restart_needed, restart_reason) =
+            restart_fields(None, crate::session_lifecycle::BuildMatch::Unknown);
+        return ServerIdentityFields {
+            restart_needed,
+            restart_reason,
+            ..Default::default()
+        };
+        let version = server_version(
+            crate::session_lifecycle::BuildMatch::Unknown,
+            stamp.as_deref(),
+            server.pid,
+        );
+        let (restart_needed, restart_reason) = restart_fields(
+            version.as_deref(),
+            crate::session_lifecycle::BuildMatch::Unknown,
+        );
+            server_version: version,
+            restart_needed,
+            restart_reason,
+    let version = server_version(verdict, stamp.as_deref(), server.pid);
+    let (restart_needed, restart_reason) = restart_fields(version.as_deref(), verdict);
+        server_version: version,
+        restart_needed,
+        restart_reason,
+    }
+}
+
+/// `restart_needed` and `restart_reason` for a server running `version` whose build compares with
+/// this one as `build`.
+fn restart_fields(
+    version: Option<&str>,
+    build: crate::session_lifecycle::BuildMatch,
+) -> (Option<bool>, Option<String>) {
+    use crate::session_lifecycle::{restart_need, RestartNeed, SERVER_UNCHANGED};
+    match restart_need(VERSION, &SERVER_UNCHANGED, version, build) {
+        RestartNeed::Needed(why) => (Some(true), Some(why)),
+        RestartNeed::NotNeeded(why) => (Some(false), Some(why)),
+    restart_needed: Option<bool>,
+    restart_reason: Option<String>,
 /// Build the `ls --json` listing from the session names and the metadata each live session wrote.
 pub fn session_list_entries(
     sessions: Vec<(String, Duration, bool)>,
@@ -610,6 +707,8 @@ pub fn session_list_entries(
                 server_build: server.server_build,
                 server_exe_replaced: server.server_exe_replaced,
                 server_version: server.server_version,
+                restart_needed: server.restart_needed,
+                restart_reason: server.restart_reason,
                 name,
             }
         })
@@ -872,6 +971,13 @@ pub fn assert_session_ne(name: &str) {
     if let Err(e) = validate_session_name(name) {
         eprintln!("{}", e);
         process::exit(1);
+    }
+
+    // `session_exists` is a listing question and a listing can be wrong in the one direction that
+    // costs a session here: a server that is bound but does not answer reads as absent, and the
+    // create that follows would unlink its socket. Ask the smaller question first.
+    if socket_is_occupied(name) && !session_exists(name).unwrap_or(false) {
+        refuse_to_replace_live_session(name, "session create");
     }
 
     match session_exists(name) {
@@ -1515,6 +1621,7 @@ mod tests {
         let rendered = serde_json::to_string(&entries[0]).expect("TEST");
         assert!(!rendered.contains("connected_clients"), "{}", rendered);
         assert!(!rendered.contains("server_"), "{}", rendered);
+        assert!(!rendered.contains("restart_"), "{}", rendered);
     }
 
     /// A live session nothing is actually serving - which is every session in these tests, and any
@@ -1540,6 +1647,13 @@ mod tests {
         assert_eq!(entries[0].connected_clients, Some(1));
         let rendered = serde_json::to_string(&entries[0]).expect("TEST");
         assert!(!rendered.contains("server_"), "{}", rendered);
+        // a live session nothing is known about needs a restart, as the dry-run says
+        assert_eq!(entries[0].restart_needed, Some(true));
+        assert!(entries[0]
+            .restart_reason
+            .as_deref()
+            .expect("TEST")
+            .contains("not known"));
     }
 
     /// The three verdicts are the strings a consumer matches on, and `unknown` is one of them - it
@@ -1561,6 +1675,8 @@ mod tests {
             server_build: Some("unknown".to_owned()),
             server_exe_replaced: None,
             server_version: None,
+            restart_needed: None,
+            restart_reason: None,
         };
         let rendered = serde_json::to_string(&entry).expect("TEST");
         assert!(
@@ -1599,6 +1715,8 @@ mod tests {
             server_build: None,
             server_exe_replaced: None,
             server_version: Some("0.45.1-nkmk.36".to_owned()),
+            restart_needed: None,
+            restart_reason: None,
         };
         let rendered = serde_json::to_string(&entry).expect("TEST");
         assert!(
@@ -1609,6 +1727,67 @@ mod tests {
         entry.server_version = None;
         let rendered = serde_json::to_string(&entry).expect("TEST");
         assert!(!rendered.contains("server_version"), "{}", rendered);
+    }
+
+    /// `restart_needed` is the dry-run's decision: the same build, or a server this build declares
+    /// the same, needs none; a version it does not list, or none known, needs one.
+    #[test]
+    fn restart_fields_follow_the_restart_decision() {
+        use crate::session_lifecycle::{BuildMatch, SERVER_UNCHANGED};
+        let (needed, why) = restart_fields(Some(VERSION), BuildMatch::Same);
+        assert_eq!(needed, Some(false));
+        assert!(why.expect("TEST").contains("already runs this build"));
+
+        let (needed, _) = restart_fields(None, BuildMatch::Unknown);
+        assert_eq!(needed, Some(true));
+
+        let (needed, _) = restart_fields(Some("0.0.1-unlisted"), BuildMatch::Different);
+        assert_eq!(needed, Some(true));
+
+        if SERVER_UNCHANGED.declared_for == VERSION {
+            if let Some(listed) = SERVER_UNCHANGED.same_server_as.first() {
+                let (needed, why) = restart_fields(Some(listed), BuildMatch::Different);
+                assert_eq!(needed, Some(false));
+                assert!(why.expect("TEST").contains("declares the same server"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_restart_fields_are_in_the_json_only_when_known() {
+        let mut entry = SessionListEntry {
+            name: "s".to_owned(),
+            created_seconds_ago: 1,
+            is_current: false,
+            is_dead: false,
+            connected_clients: None,
+            web_client_count: None,
+            web_clients_allowed: None,
+            tab_count: None,
+            pane_count: None,
+            server_exe: None,
+            server_build_id: None,
+            server_build: None,
+            server_exe_replaced: None,
+            server_version: None,
+            restart_needed: Some(false),
+            restart_reason: Some("the session already runs this build".to_owned()),
+        };
+        let rendered = serde_json::to_string(&entry).expect("TEST");
+        assert!(
+            rendered.contains(r#""restart_needed":false"#),
+            "{}",
+            rendered
+        );
+        assert!(
+            rendered.contains(r#""restart_reason":"the session already runs this build""#),
+            "{}",
+            rendered
+        );
+        entry.restart_needed = None;
+        entry.restart_reason = None;
+        let rendered = serde_json::to_string(&entry).expect("TEST");
+        assert!(!rendered.contains("restart_"), "{}", rendered);
     }
 
     #[test]
