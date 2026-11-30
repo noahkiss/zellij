@@ -613,6 +613,15 @@ context_menu {
 //
 // osc8_hyperlinks false
 
+// How long a pane must be looked at, without a break, before its notifications clear, in
+// milliseconds. It covers the bell's [!] (cleared by focusing the pane) and the attention
+// markers: done, failed, new output and notifications (seen once the pane has been on screen
+// for the delay, acknowledged on its frame once it has been focused for it)
+// The bell's dwell restarts if the pane rings again while it is focused
+// Default: 1000. 0 restores the upstream behaviour: a look clears them at once
+//
+// bell_clear_delay_ms 0
+
 // Watch the .wasm file of every loaded plugin and reload the plugin when the file changes
 // Written for plugin development: rebuild the plugin and the running pane picks it up, with no
 // session restart and no re-adding the pane

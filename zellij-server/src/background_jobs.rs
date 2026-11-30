@@ -112,6 +112,9 @@ pub enum BackgroundJob {
     },
     AttentionIdleCheck(PaneId, u64),
     ReportHostProgramStatus(Option<zellij_utils::attention::HostProgramStatus>),
+    // u64 - the dwell in milliseconds. Also sent when a look at a pane starts, so the
+    // attention markers are re-synced once the look has lasted the dwell.
+    ClearPaneBellAfterDwell(PaneId, u64),
     Exit,
 }
 
@@ -799,16 +802,13 @@ pub(crate) fn background_jobs_main(
                 let should_spawn = {
                     let mut pending = pending_attention_idle_checks.lock().unwrap();
                     let deadline = Instant::now() + Duration::from_millis(delay_ms);
-                    let should_spawn = !pending.contains_key(&pane_id);
-                    pending.insert(pane_id, deadline);
-                    should_spawn
+                    arm_attention_idle_check(&mut pending, pane_id, deadline)
                 };
                 if should_spawn {
                     runtime.spawn({
                         let senders = bus.senders.clone();
                         let pending = pending_attention_idle_checks.clone();
                         async move {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                             loop {
                                 let next_sleep_duration = {
                                     let mut pending = pending.lock().unwrap();
@@ -965,6 +965,16 @@ pub(crate) fn background_jobs_main(
                                 ScreenInstruction::ClearPaneFrameColorOverride(pane_ids_clone),
                             );
                         }
+                    }
+                });
+            },
+            BackgroundJob::ClearPaneBellAfterDwell(pane_id, delay_ms) => {
+                runtime.spawn({
+                    let senders = bus.senders.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let _ =
+                            senders.send_to_screen(ScreenInstruction::ClearBellAfterDwell(pane_id));
                     }
                 });
             },
@@ -1151,9 +1161,21 @@ pub(crate) fn background_jobs_main(
                 if !session_id.is_empty() {
                     let _ = std::fs::remove_file(session_info_cache_file_name(&session_id));
                 }
-                return Ok(());
-            },
-        }
+/// Records an attention idle check for `pane_id` due at `deadline`, and says whether a timer
+/// task has to be spawned for it. The earliest pending deadline wins: a later request never
+/// postpones an earlier one (a command check behind an idle check), and an earlier one gets a
+/// timer of its own. Firing early is safe - `idle_check` re-arms whatever is not yet due.
+fn arm_attention_idle_check(
+    pending: &mut HashMap<PaneId, Instant>,
+    pane_id: PaneId,
+    deadline: Instant,
+) -> bool {
+    match pending.get(&pane_id) {
+        Some(existing) if *existing <= deadline => false,
+        _ => {
+            pending.insert(pane_id, deadline);
+            true
+        },
     }
 }
 
@@ -1768,4 +1790,40 @@ pub fn run_background_command_blocking(
     command: BackgroundCommand,
 ) -> std::result::Result<BackgroundCommandOutput, BackgroundCommandError> {
     crate::global_async_runtime::get_tokio_runtime().block_on(run_background_command(command))
+}
+
+#[cfg(test)]
+mod attention_idle_check_tests {
+    use super::*;
+
+    const PANE: PaneId = PaneId::Terminal(1);
+
+    #[test]
+    fn a_later_idle_check_never_postpones_an_earlier_one() {
+        let mut pending = HashMap::new();
+        let now = Instant::now();
+        let command_check = now + Duration::from_millis(1_000);
+        assert!(arm_attention_idle_check(&mut pending, PANE, command_check));
+        arm_attention_idle_check(&mut pending, PANE, now + Duration::from_millis(5_000));
+        assert_eq!(pending[&PANE], command_check);
+    }
+
+    #[test]
+    fn an_earlier_idle_check_gets_a_timer_of_its_own() {
+        let mut pending = HashMap::new();
+        let now = Instant::now();
+        assert!(arm_attention_idle_check(
+            &mut pending,
+            PANE,
+            now + Duration::from_millis(5_000)
+        ));
+        let sooner = now + Duration::from_millis(500);
+        assert!(arm_attention_idle_check(&mut pending, PANE, sooner));
+        assert_eq!(pending[&PANE], sooner);
+        assert!(!arm_attention_idle_check(
+            &mut pending,
+            PANE,
+            now + Duration::from_millis(800)
+        ));
+    }
 }

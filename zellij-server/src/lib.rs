@@ -1333,15 +1333,14 @@ impl SessionMetaData {
                             .or_else(|| env_value(&pane_env, "VISUAL"))
                             .map(PathBuf::from)
                     }),
-                    advanced_mouse_actions: new_config
-                        .options
-                        .advanced_mouse_actions
-                        .unwrap_or(true),
-                    mouse_scroll_resize: new_config.options.mouse_scroll_resize.unwrap_or(true),
                     scroll_mode_sync: new_config.options.scroll_mode_sync.unwrap_or(true),
                     mouse_hover_effects: new_config.options.mouse_hover_effects.unwrap_or(true),
                     mouse_hover_tips: new_config.options.mouse_hover_tips.unwrap_or(true),
                     visual_bell: new_config.options.visual_bell.unwrap_or(true),
+                    bell_clear_delay_ms: new_config
+                        .options
+                        .bell_clear_delay_ms
+                        .unwrap_or(crate::bell_dwell::DEFAULT_BELL_CLEAR_DELAY_MS),
                     focus_follows_mouse: new_config.options.focus_follows_mouse.unwrap_or(false),
                     mouse_click_through: new_config.options.mouse_click_through.unwrap_or(false),
                     context_menu_enabled: new_config.options.context_menu_enabled.unwrap_or(true),
@@ -3806,10 +3805,13 @@ pub fn start_server_impl(
     let session_was_resurrected = !session_id.is_empty()
         && zellij_utils::consts::session_layout_cache_file_name(&session_id).exists();
 
-    let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
-    let to_server = SenderWithContext::new(to_server);
-    let session_data: Arc<RwLock<Option<SessionMetaData>>> = Arc::new(RwLock::new(None));
-    let session_state = Arc::new(RwLock::new(SessionState::new()));
+    // Settle macOS's file-access decisions about THIS executable, so the upgrade that lost the
+    // grants is what asks for them back. A launcher-created session has no terminal emulator to
+    // inherit grants from, and they are keyed to the executable's versioned path, so each upgrade
+    // starts with none. Returns at once - it must never block startup on a consent dialog.
+    // No-op off macOS.
+    zellij_utils::session_lifecycle::probe_protected_locations();
+
 
     if install_panic_hook {
         std::panic::set_hook({
