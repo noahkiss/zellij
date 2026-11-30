@@ -2410,41 +2410,14 @@ fn test_client_messages() {
         terminal_id: Some(1),
         client_id: Some(100),
         is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::NoOp,
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::GoToNextTab,
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::GoToPreviousTab,
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::CloseTab,
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::GoToTab { index: 0 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::GoToTabName {
             name: "tab_name".to_owned(),
             create: false,
+            no_focus: false,
+        },
+        terminal_id: Some(1),
+            name: "tab_name".to_owned(),
+            create: true,
+            no_focus: false,
         },
         terminal_id: Some(1),
         client_id: Some(100),
@@ -2454,38 +2427,9 @@ fn test_client_messages() {
         action: Action::GoToTabName {
             name: "tab_name".to_owned(),
             create: true,
+            no_focus: true,
         },
         terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ToggleTab,
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::TabNameInput {
-            input: "my cool tab_name".as_bytes().to_vec(),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::UndoRenameTab,
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::MoveTab {
-            direction: Direction::Right,
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
     });
     test_client_roundtrip!(ClientToServerMsg::Action {
         action: Action::Run {
@@ -3316,30 +3260,16 @@ fn test_client_messages() {
         terminal_id: Some(1),
         client_id: Some(100),
         is_cli_client: true,
-    });
     test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ListClients,
+        action: Action::ListClients { output_json: false },
         terminal_id: Some(1),
         client_id: Some(100),
         is_cli_client: true,
     });
     test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::TogglePanePinned,
+        action: Action::ListClients { output_json: true },
         terminal_id: Some(1),
         client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ToggleMirrorResize,
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::StackPanes { pane_ids: vec![] },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
     });
     test_client_roundtrip!(ClientToServerMsg::Action {
         action: Action::StackPanes {
@@ -4066,204 +3996,11 @@ fn test_client_messages() {
         terminal_id: Some(1),
         client_id: Some(100),
         is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::EditScrollback { ansi: true },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::EditScrollbackByPaneId {
-            pane_id: PaneId::Terminal(1),
-            ansi: true,
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ToggleFocusFullscreenByPaneId {
-            pane_id: PaneId::Terminal(1),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ToggleFocusNoUiFullscreenByPaneId {
-            pane_id: PaneId::Terminal(1),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::TogglePaneEmbedOrFloatingByPaneId {
-            pane_id: PaneId::Terminal(1),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::CloseFocusByPaneId {
-            pane_id: PaneId::Terminal(1),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::RenamePaneByPaneId {
-            pane_id: Some(PaneId::Terminal(1)),
-            name: "test-name".as_bytes().to_vec(),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::UndoRenamePaneByPaneId {
-            pane_id: PaneId::Terminal(1),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::TogglePanePinnedByPaneId {
-            pane_id: PaneId::Terminal(1),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::TogglePaneInGroupByPaneId {
-            pane_id: PaneId::Plugin(2),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::StartRenamePaneByPaneId {
-            pane_id: PaneId::Terminal(3),
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::StartRenameTabByTabId { id: 4 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::CloseTabById { id: 5 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
         action: Action::FocusPaneByPaneId {
             pane_id: PaneId::Terminal(1),
+            no_focus: false,
         },
         terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::UndoRenameTabByTabId { id: 5 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ToggleActiveSyncTabByTabId { id: 2 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ToggleFloatingPanesByTabId { id: 0 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::PreviousSwapLayoutByTabId { id: 1 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ApplyTiledSwapLayoutByTabId {
-            id: 1,
-            name: "vertical".to_owned()
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::ApplyFloatingSwapLayoutByTabId {
-            id: 3,
-            name: "staggered".to_owned()
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::NextSwapLayoutByTabId { id: 3 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::MoveTabByTabId {
-            id: 1,
-            direction: Direction::Left,
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::MoveTabToPosition { id: 2, position: 0 },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::MoveTabToPosition {
-            id: 2,
-            position: u64::MAX,
-        },
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::SetPaneFrameStyle(PaneFrameStyle::Full),
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::SetPaneFrameStyle(PaneFrameStyle::Titles),
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::SetPaneFrameStyle(PaneFrameStyle::None),
-        terminal_id: Some(1),
-        client_id: Some(100),
-        is_cli_client: true,
     });
     test_client_roundtrip!(ClientToServerMsg::ForwardedReplyFromHost {
         token: 0,

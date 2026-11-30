@@ -160,13 +160,18 @@ fn main() {
                 block_until_exit_failure: false,
                 block_until_exit: false,
                 unblock_condition,
+                new_tab: None,
+                in_tab: None,
+                near: None,
+                ready,
                 near_current_pane,
                 no_focus,
+                focus,
                 borderless,
                 border_style,
                 tab_id,
             };
-            commands::send_action_to_session(command_cli_action, opts.session, config);
+            commands::send_action_to_session(command_cli_action, opts.session, config, false);
             std::process::exit(0);
         }
         if let Some(Command::Sessions(Sessions::Plugin {
@@ -182,11 +187,7 @@ fn main() {
             height,
             pinned,
             no_focus,
-            borderless,
-            border_style,
-            tab_id,
-        })) = opts.command
-        {
+            focus,
             let cwd = None;
             let stacked = false;
             let blocking = false;
@@ -217,13 +218,18 @@ fn main() {
                 block_until_exit_failure: false,
                 block_until_exit: false,
                 unblock_condition,
+                new_tab: None,
+                in_tab: None,
+                near: None,
                 near_current_pane: false,
                 no_focus,
+                focus,
+                ready: Default::default(),
                 borderless,
                 border_style,
                 tab_id,
             };
-            commands::send_action_to_session(command_cli_action, opts.session, config);
+            commands::send_action_to_session(command_cli_action, opts.session, config, false);
             std::process::exit(0);
         }
         if let Some(Command::Sessions(Sessions::Edit {
@@ -244,6 +250,7 @@ fn main() {
             borderless,
             border_style,
             tab_id,
+            ready,
         })) = opts.command
         {
             let mut file = file;
@@ -271,8 +278,9 @@ fn main() {
                 borderless,
                 border_style,
                 tab_id,
+                ready,
             };
-            commands::send_action_to_session(command_cli_action, opts.session, config);
+            commands::send_action_to_session(command_cli_action, opts.session, config, false);
             std::process::exit(0);
         }
         if let Some(Command::Sessions(Sessions::Pipe {
@@ -281,6 +289,7 @@ fn main() {
             args,
             plugin,
             plugin_configuration,
+            timeout,
         })) = opts.command
         {
             let command_cli_action = CliAction::Pipe {
@@ -289,6 +298,7 @@ fn main() {
                 args,
                 plugin,
                 plugin_configuration,
+                timeout,
 
                 force_launch_plugin: false,
                 skip_plugin_cache: false,
@@ -358,8 +368,15 @@ fn main() {
                 block_until_exit_failure: false,
                 block_until_exit: false,
                 no_focus: false,
+                focus: false,
+                ready: Default::default(),
             };
-            commands::send_action_to_session(new_layout_cli_action, Some(session_name), config);
+            commands::send_action_to_session(
+                new_layout_cli_action,
+                Some(session_name),
+                config,
+                false,
+            );
         } else {
             commands::start_client(opts);
         }

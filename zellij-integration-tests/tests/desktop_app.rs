@@ -1313,10 +1313,9 @@ impl Desktop {
     fn clients_of(&self, session: &str) -> Option<Vec<(u32, String)>> {
         let mut link = SessionLink::open_path(&self.socket_of(session)).ok()?;
         link.send(ClientToServerMsg::Action {
-            action: Action::ListClients,
+            action: Action::ListClients { output_json: false },
             terminal_id: None,
             client_id: None,
-            is_cli_client: true,
         })
         .ok()?;
         loop {
@@ -1654,10 +1653,12 @@ impl Desktop {
         let _ = std::fs::remove_file(&dump);
         self.act_on(
             session,
+            // fork: a pane-less dump from a CLI caller answers with the pane list, so name the
+            // session's first shell
             vec![Action::DumpScreen {
                 file_path: Some(dump.display().to_string()),
                 include_scrollback: false,
-                pane_id: None,
+                pane_id: Some(PaneId::Terminal(0)),
                 ansi: false,
             }],
         );

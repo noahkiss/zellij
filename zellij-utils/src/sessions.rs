@@ -107,18 +107,56 @@ pub fn this_panes_session() -> PaneSession {
     let Some(id) = envs::get_session_id() else {
         return PaneSession::Unknown;
     };
-    let running: Vec<String> = get_sessions()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    pane_session_from(
-        Some(id),
+    pane_session_in(
+        &ZELLIJ_SOCK_DIR,
+        id,
         envs::get_session_name().ok(),
         session_index::session_name_for_id,
         session_index::session_id_for_name,
-        &running,
     )
+}
+
+/// fork: a pane's session runs while a server holds its socket. The listing probe
+/// (`get_sessions`) drops a server that is slow to answer, and a pane told its busy session
+/// "has ended" exits 2 with a false message, so this asks only whether the socket is occupied.
+pub fn pane_session_in(
+    sock_dir: &Path,
+    id: String,
+    name: Option<String>,
+    name_for_id: impl Fn(&str) -> Option<String>,
+    id_for_name: impl Fn(&str) -> Option<String>,
+) -> PaneSession {
+    let running = if id.is_empty() || !pane_socket_is_occupied(sock_dir, &id) {
+        vec![]
+    } else {
+        vec![name_for_id(&id).unwrap_or_else(|| id.clone())]
+    };
+    pane_session_from(Some(id), name, name_for_id, id_for_name, &running)
+}
+
+#[cfg(unix)]
+fn pane_socket_is_occupied(sock_dir: &Path, id: &str) -> bool {
+    socket_path_is_occupied(&sock_dir.join(id))
+}
+
+#[cfg(not(unix))]
+fn pane_socket_is_occupied(_sock_dir: &Path, id: &str) -> bool {
+    assert_socket(id)
+}
+
+/// fork: the session the caller runs in, by its current name. A pane's id follows a
+/// `rename-session`; `ZELLIJ_SESSION_NAME` keeps the old name. Every fork check of "is this my
+/// session" asks here, so routing and self-recognition agree.
+pub fn own_session_name() -> Option<String> {
+    own_session_name_from(this_panes_session(), envs::get_session_name().ok())
+}
+
+/// [`own_session_name`] without the environment, for tests.
+pub fn own_session_name_from(pane_session: PaneSession, ambient: Option<String>) -> Option<String> {
+    match pane_session {
+        PaneSession::Running(name) => Some(name),
+        PaneSession::Ended(_) | PaneSession::Unknown => ambient,
+    }
 }
 
 pub fn pane_session_from(
@@ -363,59 +401,130 @@ fn assert_socket(_name: &str) -> bool {
     true
 }
 
-pub fn print_sessions(
+/// One row of the `zellij ls` table, already stringified.
+///
+/// `CREATED` is last and is the only column that can hold spaces: a duration reads as "2days 3h"
+/// to a human, and putting it last keeps every other column reachable with a field split.
+pub struct SessionListRow {
+    pub name: String,
+    pub status: &'static str,
+    pub is_current: bool,
+    pub clients: String,
+    pub created: String,
+}
+
+pub const SESSION_LIST_HEADER: [&str; 5] = ["NAME", "STATUS", "CURRENT", "CLIENTS", "CREATED"];
+
+/// Build the table `zellij ls` prints, in the order it prints it.
+pub fn session_list_rows(
     mut sessions: Vec<(String, Duration, bool)>,
-    no_formatting: bool,
-    short: bool,
+    current_session: &str,
+    live_session_states: &BTreeMap<String, SessionInfo>,
     reverse: bool,
-) {
-    // (session_name, timestamp, is_dead)
-    let curr_session = envs::get_session_name().unwrap_or_else(|_| "".into());
+) -> Vec<SessionListRow> {
     sessions.sort_by(|a, b| {
+        // the age is truncated to whole seconds, so sessions made in the same second tie. Break
+        // the tie on the name, or the listing reorders itself between two runs
         if reverse {
             // sort by `Duration` ascending (newest would be first)
-            a.1.cmp(&b.1)
+            a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
         } else {
-            b.1.cmp(&a.1)
+            b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         }
     });
     sessions
-        .iter()
-        .for_each(|(session_name, timestamp, is_dead)| {
-            if short {
-                println!("{}", session_name);
-                return;
-            }
-            if no_formatting {
-                let suffix = if curr_session == *session_name {
-                    format!("(current)")
-                } else if *is_dead {
-                    format!("(EXITED - attach to resurrect)")
-                } else {
-                    String::new()
-                };
-                let timestamp = format!("[Created {} ago]", format_duration(*timestamp));
-                println!("{} {} {}", session_name, timestamp, suffix);
-            } else {
-                let formatted_session_name = format!("\u{1b}[32;1m{}\u{1b}[m", session_name);
-                let suffix = if curr_session == *session_name {
-                    format!("(current)")
-                } else if *is_dead {
-                    format!("(\u{1b}[31;1mEXITED\u{1b}[m - attach to resurrect)")
-                } else {
-                    String::new()
-                };
-                let timestamp = format!(
-                    "[Created \u{1b}[35;1m{}\u{1b}[m ago]",
-                    format_duration(*timestamp)
-                );
-                println!("{} {} {}", formatted_session_name, timestamp, suffix);
-            }
+        .into_iter()
+        .map(|(name, timestamp, is_dead)| SessionListRow {
+            status: if is_dead { "exited" } else { "live" },
+            is_current: name == current_session,
+            clients: live_session_states
+                .get(&name)
+                .map(|info| info.connected_clients.to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            created: format_duration(timestamp).to_string(),
+            name,
         })
+        .collect()
+}
+
+pub fn print_sessions(
+    sessions: Vec<(String, Duration, bool)>,
+    no_formatting: bool,
+    short: bool,
+    reverse: bool,
+    live_session_states: &BTreeMap<String, SessionInfo>,
+) {
+    let curr_session = own_session_name().unwrap_or_default();
+    let rows = session_list_rows(sessions, &curr_session, live_session_states, reverse);
+    if short {
+        // the name stays the first whitespace-separated field so `zellij ls -s` remains
+        // cut/awk-parseable, but a resurrectable session is no longer indistinguishable
+        // from a running one
+        for row in &rows {
+            if row.status == "exited" {
+                println!("{} (EXITED)", row.name);
+            } else {
+                println!("{}", row.name);
+            }
+        }
+        return;
+    }
+    let mut widths: Vec<usize> = SESSION_LIST_HEADER.iter().map(|h| h.len()).collect();
+    let cells: Vec<[String; 5]> = rows
+        .iter()
+        .map(|row| {
+            [
+                row.name.clone(),
+                row.status.to_owned(),
+                row.is_current.to_string(),
+                row.clients.clone(),
+                row.created.clone(),
+            ]
+        })
+        .collect();
+    for cell_row in &cells {
+        for (i, cell) in cell_row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    // the columns are padded from the plain text and coloured afterwards, so a colour escape never
+    // counts toward a width. The last column is never padded, so no line ends in whitespace
+    let last = SESSION_LIST_HEADER.len() - 1;
+    let pad = move |text: &str, i: usize, widths: &[usize]| {
+        if i == last {
+            text.to_owned()
+        } else {
+            format!("{:width$}", text, width = widths[i])
+        }
+    };
+    println!(
+        "{}",
+        SESSION_LIST_HEADER
+            .iter()
+            .enumerate()
+            .map(|(i, header)| pad(header, i, &widths))
+            .collect::<Vec<_>>()
+            .join("  ")
+    );
+    for (row, cell_row) in rows.iter().zip(cells.iter()) {
+        let mut printed: Vec<String> = cell_row
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| pad(cell, i, &widths))
+            .collect();
+        if !no_formatting {
+            printed[0] = format!("\u{1b}[32;1m{}\u{1b}[m", printed[0]);
+            if row.status == "exited" {
+                printed[1] = format!("\u{1b}[31;1m{}\u{1b}[m", printed[1]);
+            }
+            printed[4] = format!("\u{1b}[35;1m{}\u{1b}[m", printed[4]);
+        }
+        println!("{}", printed.join("  "));
+    }
 }
 
 pub fn print_sessions_with_index(sessions: Vec<String>) {
-    let curr_session = envs::get_session_name().unwrap_or_else(|_| "".into());
+    let curr_session = own_session_name().unwrap_or_default();
     for (i, session) in sessions.iter().enumerate() {
         let suffix = if curr_session == *session {
             " (current)"
@@ -444,14 +553,6 @@ pub fn get_active_session() -> ActiveSession {
     }
 }
 
-pub fn kill_session(name: &str) {
-    let path = &*resolve_session_socket_path(name).unwrap_or_else(|| ZELLIJ_SOCK_DIR.join(name));
-    if let Err(e) = send_kill_session(path) {
-        eprintln!("Error occurred: {:?}", e);
-        process::exit(1);
-    }
-}
-
 /// On Windows the server answers on the connection's reply pipe, and waiting for that answer
 /// keeps the request from being dropped before the server has read it.
 #[cfg(windows)]
@@ -473,41 +574,49 @@ pub fn send_kill_session(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn delete_session(name: &str, force: bool) {
-    // The socket and the cache folder are named by the session id; the index row by the name.
-    let session_id = match resolve_session_id(name) {
-        Some(id) => id,
-        None => {
-            if display_name_for_session_id(name) != name {
-                eprintln!("Session: {:?} not found.", name);
-                process::exit(2);
-            }
-            name.to_owned()
-        },
-    };
-    if let Err(e) = validate_session_folder_name(&session_id) {
-        eprintln!("{}", e);
-        process::exit(1);
-    }
-    if force {
-        let _ = send_kill_session(&ZELLIJ_SOCK_DIR.join(&session_id));
-    }
-    if let Ok(index) = crate::session_index::SessionIndex::open_default() {
-        let _ = index.delete(name);
-    }
-    if let Err(e) = std::fs::remove_dir_all(session_info_folder_for_session(&session_id)) {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            eprintln!("Session: {:?} not found.", name);
-            process::exit(2);
+/// Build the `ls --json` listing from the session names and the metadata each live session wrote.
+pub fn session_list_entries(
+    sessions: Vec<(String, Duration, bool)>,
+    current_session: &str,
+    live_session_states: &BTreeMap<String, SessionInfo>,
+    reverse: bool,
+) -> Vec<SessionListEntry> {
+    let mut sessions = sessions;
+    sessions.sort_by(|a, b| {
+        // same tie-break as the human listing: the age is whole seconds, and the names arrive out
+        // of a HashMap, so without this two same-second sessions swap places between runs
+        if reverse {
+            a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
         } else {
-            log::error!("Failed to remove session {:?}: {:?}", name, e);
+            b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         }
-    } else {
-        println!("Session: {:?} successfully deleted.", name);
-    }
+    });
+    sessions
+        .into_iter()
+        .map(|(name, timestamp, is_dead)| {
+            let info = live_session_states.get(&name);
+            let server = server_identity_fields(&name, is_dead);
+            SessionListEntry {
+                created_seconds_ago: timestamp.as_secs(),
+                is_current: name == current_session,
+                is_dead,
+                connected_clients: info.map(|i| i.connected_clients),
+                web_client_count: info.map(|i| i.web_client_count),
+                web_clients_allowed: info.map(|i| i.web_clients_allowed),
+                tab_count: info.map(|i| i.tabs.len()),
+                pane_count: info.map(|i| i.panes.panes.values().map(|p| p.len()).sum()),
+                server_exe: server.server_exe,
+                server_build_id: server.server_build_id,
+                server_build: server.server_build,
+                server_exe_replaced: server.server_exe_replaced,
+                server_version: server.server_version,
+                name,
+            }
+        })
+        .collect()
 }
 
-pub fn list_sessions(no_formatting: bool, short: bool, reverse: bool) {
+pub fn list_sessions(no_formatting: bool, short: bool, reverse: bool, json: bool) {
     let exit_code = match get_sessions() {
         Ok(running_sessions) => {
             let resurrectable_sessions = get_resurrectable_sessions();
@@ -518,21 +627,48 @@ pub fn list_sessions(no_formatting: bool, short: bool, reverse: bool) {
             for (session_name, duration) in running_sessions {
                 all_sessions.insert(session_name.clone(), (duration, false));
             }
-            if all_sessions.is_empty() {
+            let sessions: Vec<(String, Duration, bool)> = all_sessions
+                .iter()
+                .map(|(name, (timestamp, is_dead))| (name.clone(), timestamp.clone(), *is_dead))
+                .collect();
+            if sessions.is_empty() {
+                // an empty listing is still a listing: a JSON consumer gets an empty array on
+                // stdout, and the human note stays on stderr where it always was
+                if json {
+                    println!("[]");
+                }
                 eprintln!("No active zellij sessions found.");
+                print_searched_socket_dirs();
+                print_other_socket_dir_warning();
                 1
             } else {
-                print_sessions(
-                    all_sessions
-                        .iter()
-                        .map(|(name, (timestamp, is_dead))| {
-                            (name.clone(), timestamp.clone(), *is_dead)
-                        })
-                        .collect(),
-                    no_formatting,
-                    short,
-                    reverse,
-                );
+                if json {
+                    let current_session = own_session_name().unwrap_or_default();
+                    let live_session_states =
+                        read_live_session_states_default_dirs(&current_session);
+                    let entries = session_list_entries(
+                        sessions,
+                        &current_session,
+                        &live_session_states,
+                        reverse,
+                    );
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string())
+                    );
+                } else {
+                    let current_session = own_session_name().unwrap_or_default();
+                    let live_session_states =
+                        read_live_session_states_default_dirs(&current_session);
+                    print_sessions(
+                        sessions,
+                        no_formatting,
+                        short,
+                        reverse,
+                        &live_session_states,
+                    );
+                }
+                print_other_socket_dir_warning();
                 0
             }
         },
@@ -1109,6 +1245,86 @@ mod session_id_tests {
             PaneSession::Unknown
         );
     }
+
+    /// The renamed-session index of these tests, as `pane_session_in` reads it.
+    fn in_sock_dir(
+        sock_dir: &Path,
+        id: &str,
+        name: &str,
+        names_by_id: &HashMap<String, String>,
+    ) -> PaneSession {
+        pane_session_in(
+            sock_dir,
+            id.to_owned(),
+            Some(name.to_owned()),
+            |id| names_by_id.get(id).cloned(),
+            |name| {
+                names_by_id
+                    .iter()
+                    .find(|(_, known)| known.as_str() == name)
+                    .map(|(id, _)| id.clone())
+            },
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_busy_server_that_holds_the_socket_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = index(&[("a1", "work")]);
+        // bound and never accepted or answered: the liveness probe would give up on it
+        let _listener = crate::consts::ipc_bind(&dir.path().join("a1")).unwrap();
+        assert_eq!(
+            in_sock_dir(dir.path(), "a1", "work", &names),
+            PaneSession::Running("work".to_owned())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_socket_nothing_holds_is_an_ended_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = index(&[("a1", "work")]);
+        assert_eq!(
+            in_sock_dir(dir.path(), "a1", "work", &names),
+            PaneSession::Ended("work".to_owned())
+        );
+        std::fs::write(dir.path().join("a1"), b"stale").unwrap();
+        assert_eq!(
+            in_sock_dir(dir.path(), "a1", "work", &names),
+            PaneSession::Ended("work".to_owned())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn own_session_name_follows_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        // renamed from "work": the id names "renamed", ZELLIJ_SESSION_NAME still says "work"
+        let names = index(&[("a1", "renamed")]);
+        let _listener = crate::consts::ipc_bind(&dir.path().join("a1")).unwrap();
+        let session = in_sock_dir(dir.path(), "a1", "work", &names);
+        assert_eq!(
+            own_session_name_from(session, Some("work".to_owned())),
+            Some("renamed".to_owned())
+        );
+    }
+
+    #[test]
+    fn own_session_name_falls_back_to_the_name_the_pane_carries() {
+        assert_eq!(
+            own_session_name_from(PaneSession::Unknown, Some("work".to_owned())),
+            Some("work".to_owned())
+        );
+        assert_eq!(
+            own_session_name_from(
+                PaneSession::Ended("work".to_owned()),
+                Some("work".to_owned())
+            ),
+            Some("work".to_owned())
+        );
+        assert_eq!(own_session_name_from(PaneSession::Unknown, None), None);
+    }
 }
 
 #[cfg(test)]
@@ -1205,5 +1421,317 @@ mod session_folder_name_tests {
                 name
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(unix)]
+    fn socket_path_is_occupied_sees_a_bound_listener() {
+        use crate::consts::ipc_bind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live");
+        let _listener = ipc_bind(&path).unwrap();
+        assert!(
+            super::socket_path_is_occupied(&path),
+            "a bound listener must read as occupied even before it answers anything"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn socket_path_is_occupied_is_false_without_a_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !super::socket_path_is_occupied(&dir.path().join("absent")),
+            "a path with no socket is not occupied"
+        );
+        let stale = dir.path().join("stale");
+        std::fs::write(&stale, b"not a socket").unwrap();
+        assert!(
+            !super::socket_path_is_occupied(&stale),
+            "a regular file left at the socket path is not a live server"
+        );
+    }
+
+    use super::*;
+    use crate::data::{PaneInfo, PaneManifest, TabInfo};
+
+    fn live(connected_clients: usize, tabs: usize, panes_per_tab: usize) -> SessionInfo {
+        let mut panes = PaneManifest::default();
+        for tab in 0..tabs {
+            panes
+                .panes
+                .insert(tab, vec![PaneInfo::default(); panes_per_tab]);
+        }
+        SessionInfo {
+            tabs: vec![TabInfo::default(); tabs],
+            panes,
+            connected_clients,
+            web_client_count: 1,
+            web_clients_allowed: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_live_session_carries_what_its_metadata_knows() {
+        let mut states = BTreeMap::new();
+        states.insert("alive".to_string(), live(2, 3, 2));
+        let entries = session_list_entries(
+            vec![("alive".to_string(), Duration::from_secs(90), false)],
+            "alive",
+            &states,
+            false,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "alive");
+        assert_eq!(entries[0].created_seconds_ago, 90);
+        assert!(entries[0].is_current);
+        assert!(!entries[0].is_dead);
+        assert_eq!(entries[0].connected_clients, Some(2));
+        assert_eq!(entries[0].tab_count, Some(3));
+        assert_eq!(entries[0].pane_count, Some(6));
+        assert_eq!(entries[0].web_clients_allowed, Some(true));
+    }
+
+    #[test]
+    fn a_dead_session_carries_only_what_the_socket_scan_knows() {
+        let entries = session_list_entries(
+            vec![("gone".to_string(), Duration::from_secs(5), true)],
+            "other",
+            &BTreeMap::new(),
+            false,
+        );
+        assert!(entries[0].is_dead);
+        assert!(!entries[0].is_current);
+        assert_eq!(entries[0].connected_clients, None);
+        assert_eq!(entries[0].tab_count, None);
+        // a dead session has no server, so it is never asked about one - and the server fields go
+        // the way of the metadata fields: absent from the JSON rather than null
+        assert_eq!(entries[0].server_exe, None);
+        assert_eq!(entries[0].server_build, None);
+        let rendered = serde_json::to_string(&entries[0]).expect("TEST");
+        assert!(!rendered.contains("connected_clients"), "{}", rendered);
+        assert!(!rendered.contains("server_"), "{}", rendered);
+    }
+
+    /// A live session nothing is actually serving - which is every session in these tests, and any
+    /// session on a platform that will not answer about a pid. The fields are omitted rather than
+    /// filled with a guess, so a consumer that sees `server_exe` can trust it.
+    #[test]
+    fn a_session_whose_server_cannot_be_identified_carries_no_server_fields() {
+        let mut states = BTreeMap::new();
+        states.insert("unserved".to_string(), live(1, 1, 1));
+        let entries = session_list_entries(
+            vec![("unserved".to_string(), Duration::from_secs(10), false)],
+            "",
+            &states,
+            false,
+        );
+        assert_eq!(entries[0].server_exe, None);
+        assert_eq!(entries[0].server_build_id, None);
+        assert_eq!(entries[0].server_build, None);
+        assert_eq!(entries[0].server_exe_replaced, None);
+        assert_eq!(entries[0].server_version, None);
+        // the metadata fields are still there, so this is the server lookup coming back empty and
+        // not the whole entry being empty
+        assert_eq!(entries[0].connected_clients, Some(1));
+        let rendered = serde_json::to_string(&entries[0]).expect("TEST");
+        assert!(!rendered.contains("server_"), "{}", rendered);
+    }
+
+    /// The three verdicts are the strings a consumer matches on, and `unknown` is one of them - it
+    /// is what `compare_builds` reports rather than guess, so it must not read as a missing field.
+    #[test]
+    fn the_server_build_verdict_serializes_as_a_word() {
+        let entry = SessionListEntry {
+            name: "s".to_owned(),
+            created_seconds_ago: 1,
+            is_current: false,
+            is_dead: false,
+            connected_clients: None,
+            web_client_count: None,
+            web_clients_allowed: None,
+            tab_count: None,
+            pane_count: None,
+            server_exe: Some("/opt/zellij/bin/zellij".to_owned()),
+            server_build_id: Some("aabbcc".to_owned()),
+            server_build: Some("unknown".to_owned()),
+            server_exe_replaced: None,
+            server_version: None,
+        };
+        let rendered = serde_json::to_string(&entry).expect("TEST");
+        assert!(
+            rendered.contains(r#""server_exe":"/opt/zellij/bin/zellij""#),
+            "{}",
+            rendered
+        );
+        assert!(
+            rendered.contains(r#""server_build_id":"aabbcc""#),
+            "{}",
+            rendered
+        );
+        assert!(
+            rendered.contains(r#""server_build":"unknown""#),
+            "{}",
+            rendered
+        );
+        // not replaced means the field is not there at all, rather than `false`
+        assert!(!rendered.contains("server_exe_replaced"), "{}", rendered);
+    }
+
+    #[test]
+    fn the_server_version_is_in_the_json_only_when_known() {
+        let mut entry = SessionListEntry {
+            name: "s".to_owned(),
+            created_seconds_ago: 1,
+            is_current: false,
+            is_dead: false,
+            connected_clients: None,
+            web_client_count: None,
+            web_clients_allowed: None,
+            tab_count: None,
+            pane_count: None,
+            server_exe: None,
+            server_build_id: None,
+            server_build: None,
+            server_exe_replaced: None,
+            server_version: Some("0.45.1-nkmk.36".to_owned()),
+        };
+        let rendered = serde_json::to_string(&entry).expect("TEST");
+        assert!(
+            rendered.contains(r#""server_version":"0.45.1-nkmk.36""#),
+            "{}",
+            rendered
+        );
+        entry.server_version = None;
+        let rendered = serde_json::to_string(&entry).expect("TEST");
+        assert!(!rendered.contains("server_version"), "{}", rendered);
+    }
+
+    #[test]
+    fn a_same_build_server_runs_our_version_whatever_the_stamp_says() {
+        use crate::session_lifecycle::BuildMatch;
+        assert_eq!(
+            server_version(BuildMatch::Same, None, 42),
+            Some(VERSION.to_owned())
+        );
+        assert_eq!(
+            server_version(BuildMatch::Same, Some("7\n0.1.0\n"), 42),
+            Some(VERSION.to_owned())
+        );
+    }
+
+    #[test]
+    fn another_build_takes_its_version_from_a_stamp_its_own_pid_wrote() {
+        use crate::session_lifecycle::BuildMatch;
+        let stamp = server_version_stamp_contents(42, "0.45.1-nkmk.35");
+        for verdict in [BuildMatch::Different, BuildMatch::Unknown] {
+            assert_eq!(
+                server_version(verdict, Some(&stamp), 42),
+                Some("0.45.1-nkmk.35".to_owned())
+            );
+            // an earlier server under the same name wrote this one
+            assert_eq!(server_version(verdict, Some(&stamp), 43), None);
+            assert_eq!(server_version(verdict, None, 42), None);
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_truncated_stamp_names_no_version() {
+        for stamp in [
+            "",
+            "42",
+            "42\n",
+            "42\n0.45.1",
+            "42\n\n",
+            "42\n0.45 .1\n",
+            "x\n0.45.1\n",
+            "42\n0.45.1\nextra\n",
+        ] {
+            assert_eq!(version_from_stamp(stamp, 42), None, "{:?}", stamp);
+        }
+        assert_eq!(
+            version_from_stamp("42\n0.45.1\n", 42),
+            Some("0.45.1".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_listing_is_ordered_by_age_and_reversible() {
+        let sessions = vec![
+            ("old".to_string(), Duration::from_secs(500), false),
+            ("new".to_string(), Duration::from_secs(5), false),
+        ];
+        let names = |reverse| {
+            session_list_entries(sessions.clone(), "", &BTreeMap::new(), reverse)
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), vec!["old", "new"]);
+        assert_eq!(names(true), vec!["new", "old"]);
+    }
+
+    #[test]
+    fn the_session_table_says_which_are_live_and_who_is_on_them() {
+        let mut states = BTreeMap::new();
+        states.insert("alive".to_string(), live(2, 3, 2));
+        let rows = session_list_rows(
+            vec![
+                ("alive".to_string(), Duration::from_secs(90), false),
+                ("gone".to_string(), Duration::from_secs(5), true),
+            ],
+            "alive",
+            &states,
+            false,
+        );
+        assert_eq!(rows[0].name, "alive");
+        assert_eq!(rows[0].status, "live");
+        assert!(rows[0].is_current);
+        assert_eq!(rows[0].clients, "2");
+        assert_eq!(rows[1].name, "gone");
+        assert_eq!(rows[1].status, "exited");
+        assert!(!rows[1].is_current);
+        // a dead session has no metadata to read, so the count is absent rather than zero
+        assert_eq!(rows[1].clients, "-");
+    }
+
+    #[test]
+    fn the_session_table_is_ordered_like_the_json_listing() {
+        let sessions = vec![
+            ("old".to_string(), Duration::from_secs(500), false),
+            ("new".to_string(), Duration::from_secs(5), false),
+        ];
+        let names = |reverse| {
+            session_list_rows(sessions.clone(), "", &BTreeMap::new(), reverse)
+                .into_iter()
+                .map(|row| row.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), vec!["old", "new"]);
+        assert_eq!(names(true), vec!["new", "old"]);
+    }
+
+    #[test]
+    fn sessions_of_the_same_age_are_ordered_by_name() {
+        // the age is whole seconds, so sessions made in the same second tie. The names arrive out
+        // of a HashMap, so without a tie-break the listing reorders itself between runs
+        let same_second = Duration::from_secs(42);
+        let sessions = vec![
+            ("charlie".to_string(), same_second, false),
+            ("alpha".to_string(), same_second, false),
+            ("bravo".to_string(), same_second, false),
+        ];
+        let names = |reverse| {
+            session_list_entries(sessions.clone(), "", &BTreeMap::new(), reverse)
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(false), vec!["alpha", "bravo", "charlie"]);
+        assert_eq!(names(true), vec!["alpha", "bravo", "charlie"]);
     }
 }

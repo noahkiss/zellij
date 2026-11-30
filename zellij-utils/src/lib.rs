@@ -1,42 +1,10 @@
-pub mod attention;
-pub mod cli;
-pub mod client_server_contract;
-pub mod consts;
-pub mod data;
-pub mod desktop_integration;
-pub mod distribution;
-pub mod envs;
-pub mod errors;
-pub mod graphemes;
-pub mod home;
-#[cfg(not(windows))]
-mod home_unix;
-#[cfg(windows)]
-mod home_windows;
-pub mod input;
-pub mod kdl;
-pub mod nested_session_contract;
-pub mod pane_size;
-pub mod plugin_api;
-pub mod position;
-pub mod prompt;
-pub mod session_events;
-pub mod session_history;
-pub mod session_serialization;
-pub mod setup;
 pub mod shared;
 pub mod structured_render;
 
-// The following modules can't be used when targeting wasm
-#[cfg(not(target_family = "wasm"))]
-pub mod app_control;
-#[cfg(not(target_family = "wasm"))]
-pub mod channels; // Requires tokio
-#[cfg(not(target_family = "wasm"))]
-pub mod common_path;
-#[cfg(not(target_family = "wasm"))]
-pub mod downloader; // Requires tokio
-#[cfg(not(target_family = "wasm"))]
+// golden JSON key sets from a released build, for the tests
+#[cfg(test)]
+mod golden_json_keys;
+
 pub mod ipc; // Requires interprocess
 #[cfg(not(target_family = "wasm"))]
 pub mod logging; // Requires log4rs

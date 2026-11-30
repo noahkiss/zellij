@@ -2,14 +2,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use zellij_utils::cli::{AttachArgs, SessionCommand};
-use zellij_utils::consts::session_layout_cache_file_name;
-use zellij_utils::envs;
-use zellij_utils::input::options::Options;
-use zellij_utils::sessions::{
-    assert_session_ne, generate_unique_session_name, get_active_session,
-    get_sessions_sorted_by_mtime, match_session_name, print_sessions, print_sessions_with_index,
-    resurrection_layout, session_exists, session_listing_error_message, ActiveSession,
-    SessionNameMatch,
+    own_session_name, print_sessions, print_sessions_with_index, refuse_to_replace_live_session,
+    resurrection_layout, session_exists, session_in_other_contract_versions,
+    session_listing_error_message, socket_is_occupied, ActiveSession, SessionNameMatch,
 };
 
 use crate::ClientInfo;
@@ -329,8 +324,9 @@ pub fn resolve_watch(
 }
 
 pub fn refuse_self_attach(client: &ClientInfo) -> Result<(), ResolutionFailure> {
-    match std::env::var(envs::SESSION_NAME_ENV_KEY) {
-        Ok(val) if val == *client.get_session_name() => Err(ResolutionFailure::to_stderr(
+    // fork: the pane's own session by its current name, so a renamed session still refuses
+    match own_session_name() {
+        Some(val) if val == *client.get_session_name() => Err(ResolutionFailure::to_stderr(
             format!(
                 "You are trying to attach to the current session (\"{}\"). This is not supported.",
                 val
