@@ -99,7 +99,9 @@ pub const CAPABILITIES: &[&str] = &[
     // the watchdog refreshes the pin from the installed build and restarts a clientless, idle
     // session onto it; session_service { upgrade_restarts }
     "session-upgrade-restarts",
+    // action send-message / message-status, zellij_message_agent: guarded, queued agent messages
     "agent-send-message",
+    // a long message goes in as a stub; action message-show / message-cancel, zellij_message_agent cancel
     "agent-message-show-cancel",
     // send-message starts the config's default_harness in a target tab or pane with no agent
     "send-default-harness",
@@ -107,14 +109,24 @@ pub const CAPABILITIES: &[&str] = &[
     "agent-message-expire",
     // session_service { upgrade_restart_clientless_for }: the upgrade restart waits for a dwell
     "upgrade-restart-clientless-for",
+    // remote_hosts { connect_timeout fleet_timeout }, and the bounds derived from them
+    "remote-hosts-timeouts",
     // agent_startup_grace and agent_message_quiet: the agent-message guard's two windows
     "agent-message-timings",
+    // mcp_wait_timeout: zellij_wait_for's default wait, in its description and its command line
+    "mcp-wait-timeout",
     "pane-frame-handle", // pane_frame_handle false: no handle on the frame
+    // send-message --receipt, zellij_message_agent receipt: a notice when a held message is delivered
     "agent-message-receipt",
     // input_guard_ms, input_guard_typing: an agent's focus change holds the person's input
     "input-guard",
     // focus_wait_idle, focus_wait_max, action --now: an agent's focus change waits for a pause
     "focus-wait",
+    // zellij_message_agent, with zellij_send kept as its old name; anthropic/alwaysLoad on it
+    // and zellij_overview; the routing rule on line 1 of the MCP instructions
+    "mcp-message-agent",
+    // zellij_overview scope=tabs: per tab its main pane and project, about ten fields per pane
+    "mcp-tab-summaries",
     // send-message matches in tiers (handle, then name or tab, then project); project_markers;
     // a project's several agents are a pick that names the others; a waiting resume blocks a launch
     "agent-project-tiers",

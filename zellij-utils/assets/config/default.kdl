@@ -769,6 +769,7 @@ context_menu {
 // pane_env_drop "FPATH"
 
 // How long a message to a busy coding agent waits before it expires, when its sender gives no
+// expiry (`send-message --expire-s`, `zellij_message_agent expire_s`)
 // Read on the receiving machine. Seconds, a number with s, m, h or d, or "never"
 // Default: 30 minutes
 //
@@ -787,6 +788,25 @@ context_menu {
 // Default: 5 seconds
 //
 // agent_message_quiet "10s"
+
+// How long zellij_wait_for (zellij mcp) waits when its caller gives no timeout_s. Lower it for an
+// MCP client that cuts a request off sooner. Read when zellij mcp starts
+// Whole seconds, or a number with s, m or h, from 1s to 24h
+// Default: 300 seconds
+//
+// mcp_wait_timeout "50s"
+
+// How long a call to another machine waits (zellij mcp, send-message --host), inside the
+// remote_hosts block: ssh's connection timeout, and how long zellij_overview scope=fleet waits for
+// one host. Whole seconds, or a number with s, m or h, from 1s to 120s. fleet_timeout must exceed
+// connect_timeout; one that does not is raised to connect_timeout plus 5s
+// Default: connect_timeout "5s", fleet_timeout "10s"
+//
+// remote_hosts {
+//     connect_timeout "8s"
+//     fleet_timeout "20s"
+//     host "boxa"
+// }
 
 // Extra directives for the init-system unit `zellij session enable` writes
 // A generated unit cannot know the local facts - that this session must start after some other

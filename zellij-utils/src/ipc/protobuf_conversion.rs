@@ -1379,8 +1379,10 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
             // read by the sending CLI from its own config; the server never needs it
             person_name: None,
             agent_message_expire: None,
+            remote_timeouts: None,
             agent_startup_grace: None,
             agent_message_quiet: None,
+            mcp_wait_timeout: None,
             pane_frame_handle: None,
             input_guard_ms: None,
             input_guard_typing: None,

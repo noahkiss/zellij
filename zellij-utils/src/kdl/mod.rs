@@ -3561,6 +3561,7 @@ const KNOWN_TOP_LEVEL_NODES: &[&str] = &[
     "keybinds_dir",
     "layout_dir",
     "live_view_release_key",
+    "mcp_wait_timeout",
     "mirror_resizes_source_pane",
     "mirror_session",
     "mode_hints_when_bars_hidden",
@@ -4068,6 +4069,15 @@ impl Options {
             |value| crate::agent_mail::parse_expire(value).map(|_| value.trim().to_owned()),
             "seconds, a number with s, m, h or d (\"4h\"), or never",
         );
+        // fork addition: the timeouts inside `remote_hosts`, which the MCP server reads too; read
+        // here for the session server and for `setup --check`
+        let remote_timeouts = kdl_options.get("remote_hosts").and_then(|block| {
+            let (timeouts, warnings) = crate::remote_timeouts::from_block(block.children()?);
+            for warning in warnings {
+                note_unknown(block.span().offset(), warning);
+            }
+            timeouts
+        });
         let agent_startup_grace = span_or_note(
             "agent_startup_grace",
             kdl_property_first_arg_as_string_or_error!(kdl_options, "agent_startup_grace"),
@@ -4079,6 +4089,19 @@ impl Options {
             kdl_property_first_arg_as_string_or_error!(kdl_options, "agent_message_quiet"),
             crate::agent_mail::QUIET_BOUNDS,
             "0, or a span up to 60s, such as \"10s\"",
+        );
+        // the MCP server's own key: the bounds are its, and it reads the value as `wait --timeout`
+        // takes it, whole seconds
+        let mcp_wait_timeout = span_or_note(
+            "mcp_wait_timeout",
+            kdl_property_first_arg_as_string_or_error!(kdl_options, "mcp_wait_timeout"),
+            crate::config_span::SpanBounds {
+                min: std::time::Duration::from_secs(1),
+                max: std::time::Duration::from_secs(24 * 60 * 60),
+                zero: false,
+                whole_seconds: true,
+            },
+            "whole seconds from 1s to 24h, such as \"50s\"",
         );
         let host_notification_protocol = known_value_or_note(
             "host_notification_protocol",
@@ -4228,8 +4251,10 @@ impl Options {
             command_pane_on_clean_exit,
             person_name,
             agent_message_expire,
+            remote_timeouts,
             agent_startup_grace,
             agent_message_quiet,
+            mcp_wait_timeout,
             pane_frame_handle,
             input_guard_ms,
             input_guard_typing,
@@ -7482,6 +7507,15 @@ impl Options {
              // Unset, 5 seconds",
         ) {
             nodes.push(quiet);
+        }
+        if let Some(wait) = Self::span_option_to_kdl(
+            "mcp_wait_timeout",
+            self.mcp_wait_timeout.as_ref(),
+            add_comments,
+            "// How long zellij_wait_for waits when its caller gives no timeout_s: 1s to 24h.\n\
+             // Unset, 300 seconds",
+        ) {
+            nodes.push(wait);
         }
         if let Some(host_notification_protocol) =
             self.host_notification_protocol_to_kdl(add_comments)
@@ -12824,6 +12858,40 @@ fn agent_message_expire_config_parsing_and_round_trip() {
 }
 
 #[test]
+fn remote_hosts_timeouts_are_read_for_the_server_and_warn_on_a_bad_value() {
+    use crate::remote_timeouts::RemoteTimeouts;
+    assert_eq!(
+        Config::from_kdl("", None).unwrap().options.remote_timeouts,
+        None
+    );
+    let config = Config::from_kdl(
+        "remote_hosts {\n    connect_timeout \"8s\"\n    host \"boxa\"\n}",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        config.options.remote_timeouts,
+        Some(RemoteTimeouts {
+            connect_s: 8,
+            fleet_s: 13
+        })
+    );
+    assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    // a block of hosts alone sets nothing
+    let hosts_only = Config::from_kdl("remote_hosts {\n    host \"boxa\"\n}", None).unwrap();
+    assert_eq!(hosts_only.options.remote_timeouts, None);
+    // a bad value warns, keeps the default, and the config still loads
+    let bad = Config::from_kdl("remote_hosts {\n    connect_timeout \"0s\"\n}", None).unwrap();
+    assert_eq!(bad.options.remote_timeouts, Some(RemoteTimeouts::default()));
+    assert_eq!(bad.warnings.len(), 1, "{:?}", bad.warnings);
+    assert!(
+        bad.warnings[0].contains("connect_timeout"),
+        "{}",
+        bad.warnings[0]
+    );
+}
+
+#[test]
 fn focus_wait_idle_and_focus_wait_max_parse_cap_warn_and_round_trip() {
     let read = |kdl: &str| Config::from_kdl(kdl, None).unwrap();
     for (kdl, idle, max) in [
@@ -12937,6 +13005,33 @@ fn agent_startup_grace_and_agent_message_quiet_parse_cap_warn_and_round_trip() {
     assert_eq!(capped.options.agent_message_quiet.as_deref(), Some("60s"));
     assert_eq!(capped.warnings.len(), 2, "{:?}", capped.warnings);
     assert!(Config::from_kdl("agent_startup_grace 60", None).is_err());
+}
+
+#[test]
+fn mcp_wait_timeout_parses_refuses_zero_and_round_trips() {
+    let read = |kdl: &str| Config::from_kdl(kdl, None).unwrap();
+    assert_eq!(read("").options.mcp_wait_timeout, None);
+    let config = read("mcp_wait_timeout \"50s\"");
+    assert_eq!(config.options.mcp_wait_timeout.as_deref(), Some("50s"));
+    assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    assert_eq!(read(&config.to_string(false)).options, config.options);
+    // zero means no bound to `wait`, and a fraction is no whole second: both keep the default
+    for kdl in [
+        "mcp_wait_timeout \"0\"",
+        "mcp_wait_timeout \"1500ms\"",
+        "mcp_wait_timeout \"x\"",
+    ] {
+        let config = read(kdl);
+        assert_eq!(config.options.mcp_wait_timeout, None, "{}", kdl);
+        assert_eq!(config.warnings.len(), 1, "{} {:?}", kdl, config.warnings);
+    }
+    assert_eq!(
+        read("mcp_wait_timeout \"48h\"")
+            .options
+            .mcp_wait_timeout
+            .as_deref(),
+        Some("86400s")
+    );
 }
 
 #[test]

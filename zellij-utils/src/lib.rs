@@ -29,6 +29,13 @@ pub mod nested_session_contract;
 pub mod pane_handle;
 pub mod pane_size;
 pub mod plugin_api;
+pub mod position;
+pub mod prompt;
+pub mod remote_timeouts;
+pub mod session_events;
+pub mod session_history;
+pub mod session_serialization;
+pub mod setup;
 pub mod shared;
 pub mod structured_render;
 

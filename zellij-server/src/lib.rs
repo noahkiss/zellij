@@ -1280,6 +1280,9 @@ impl SessionMetaData {
                 zellij_utils::harness_config::install(
                     new_config.options.harnesses.as_deref().unwrap_or_default(),
                 );
+                crate::agent_mail::set_remote_timeouts(
+                    new_config.options.remote_timeouts.unwrap_or_default(),
+                );
             }
 
             self.default_shell = new_config.options.default_shell.as_ref().map(|shell| {
@@ -4641,6 +4644,9 @@ pub fn start_server_impl(
                         .harnesses
                         .as_deref()
                         .unwrap_or_default(),
+                );
+                crate::agent_mail::set_remote_timeouts(
+                    runtime_config_options.remote_timeouts.unwrap_or_default(),
                 );
                 info!("FirstClientConnected: initializing session");
                 let mut session = init_session(

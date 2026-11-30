@@ -2273,6 +2273,7 @@ fn default_expire_s(config: Option<&Config>) -> u64 {
 }
 
 /// fork addition: `send-message --host <host>`: the same command line, run by that machine's
+/// zellij over ssh, as `zellij_message_agent` reaches another machine. Only a host in `remote_hosts` is
 /// tried, and only once; ssh never asks for a password or a host key.
 fn send_message_on_host(
     cli_action: &zellij_utils::cli::CliAction,
@@ -2307,6 +2308,9 @@ fn send_message_on_host(
         zellij_utils::cli::CliAction::SendMessage { wait, .. } => wait.unwrap_or(0),
         _ => 0,
     };
+    // ssh's connect timeout plus 15 s for that machine's `send-message`, which answers at once
+    // unless `--wait` asks it to wait: 20 s at the defaults (`remote_hosts { connect_timeout }`)
+    let timeout_s = hosts.timeouts.send_on_host_s().saturating_add(wait_s);
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2455,6 +2459,7 @@ fn search_the_fleet(
 
 /// The command line `send-message --host` runs on the other machine: the same flags, without
 /// `--host`. A `--to` with no `--session` looks for the target in every session there, as
+/// `zellij_message_agent` does. `text` replaces a `-` that was read from stdin here.
 fn send_message_argv_for_host(
     cli_action: &zellij_utils::cli::CliAction,
     session: Option<&str>,

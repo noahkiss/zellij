@@ -935,10 +935,18 @@ pub struct Options {
     pub person_name: Option<String>,
     /// How long `send-message` holds a message that does not pass `--expire-s`: `"never"`, a
     /// whole number of seconds, or a number with `s`, `m`, `h` or `d` (`"4h"`). Read by the CLI
+    /// on the receiving machine, where `zellij_message_agent` runs it; the session never reads it. Unset
     /// means 30 minutes
     #[clap(skip)]
     #[serde(default)]
     pub agent_message_expire: Option<String>,
+    /// `remote_hosts { connect_timeout fleet_timeout }`, when the block sets either: how long a call to
+    /// another machine waits. Read from inside the `remote_hosts` block, which the MCP server and
+    /// `send-message --host` read themselves; kept here for the session server, whose notice deadline
+    /// derives from it, and for `setup --check`. Never written back: a config dump has no `remote_hosts`
+    #[clap(skip)]
+    #[serde(default)]
+    pub remote_timeouts: Option<crate::remote_timeouts::RemoteTimeouts>,
     /// How long a new coding agent has to report its first state before a message to it is refused as
     /// `no_state` rather than held as `starting`: a span from 5 s to 10 min. Read by the session server,
     /// at start and on reload. Unset means 60 s (`agent_mail::STARTUP_MS`)
@@ -951,6 +959,12 @@ pub struct Options {
     #[clap(skip)]
     #[serde(default)]
     pub agent_message_quiet: Option<String>,
+    /// How long `zellij_wait_for` waits when its caller gives no `timeout_s`: whole seconds, or a
+    /// number with `s`, `m` or `h`, from 1 s to a day. Read by `zellij mcp` when it starts, which builds
+    /// the tool's description from it. Unset means 300 s
+    #[clap(skip)]
+    #[serde(default)]
+    pub mcp_wait_timeout: Option<String>,
     /// Whether the pane frame shows the pane's handle at the right of its title row. Unset means true.
     /// `false` hides it on the frame only: `list-panes` and every other surface still name the handle.
     /// Read by the session server, at start and on reload
@@ -1239,12 +1253,16 @@ impl Options {
         let agent_message_expire = other
             .agent_message_expire
             .or_else(|| self.agent_message_expire.clone());
+        let remote_timeouts = other.remote_timeouts.or(self.remote_timeouts);
         let agent_startup_grace = other
             .agent_startup_grace
             .or_else(|| self.agent_startup_grace.clone());
         let agent_message_quiet = other
             .agent_message_quiet
             .or_else(|| self.agent_message_quiet.clone());
+        let mcp_wait_timeout = other
+            .mcp_wait_timeout
+            .or_else(|| self.mcp_wait_timeout.clone());
         let pane_frame_handle = other.pane_frame_handle.or(self.pane_frame_handle);
         let input_guard_ms = other.input_guard_ms.or(self.input_guard_ms);
         let input_guard_typing = other
@@ -1355,8 +1373,10 @@ impl Options {
             command_pane_on_clean_exit,
             person_name,
             agent_message_expire,
+            remote_timeouts,
             agent_startup_grace,
             agent_message_quiet,
+            mcp_wait_timeout,
             pane_frame_handle,
             input_guard_ms,
             input_guard_typing,
@@ -1559,12 +1579,16 @@ impl Options {
         let agent_message_expire = other
             .agent_message_expire
             .or_else(|| self.agent_message_expire.clone());
+        let remote_timeouts = other.remote_timeouts.or(self.remote_timeouts);
         let agent_startup_grace = other
             .agent_startup_grace
             .or_else(|| self.agent_startup_grace.clone());
         let agent_message_quiet = other
             .agent_message_quiet
             .or_else(|| self.agent_message_quiet.clone());
+        let mcp_wait_timeout = other
+            .mcp_wait_timeout
+            .or_else(|| self.mcp_wait_timeout.clone());
         let pane_frame_handle = other.pane_frame_handle.or(self.pane_frame_handle);
         let input_guard_ms = other.input_guard_ms.or(self.input_guard_ms);
         let input_guard_typing = other
@@ -1675,8 +1699,10 @@ impl Options {
             command_pane_on_clean_exit,
             person_name,
             agent_message_expire,
+            remote_timeouts,
             agent_startup_grace,
             agent_message_quiet,
+            mcp_wait_timeout,
             pane_frame_handle,
             input_guard_ms,
             input_guard_typing,
