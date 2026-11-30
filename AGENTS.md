@@ -1,6 +1,6 @@
 # Working on this fork
 
-Notes for anyone — human or agent — who changes code here. [FORK.md](FORK.md) says *what* the fork
+Notes for anyone who changes code here. [FORK.md](FORK.md) says *what* the fork
 changes and how to install and release it. This file says *how to work in it*.
 
 ## What this repo is
@@ -101,9 +101,9 @@ cargo check -p session-manager --target wasm32-wasip1   # after any zellij-utils
   so local builds stay green while CI's `cargo xtask build` fails.
 - **A release needs three green surfaces:** the nextest suites, `cargo xtask integration-test`
   (the `Rust` workflow), and the Docker e2e and plugin-system suites (`End to End tests`).
-  Check the runs with `gh run list` after you push.
+  Check them with `gh run list` after you push.
 - **To refresh the checked-in plugin assets** run `cargo xtask build --plugins-only --release`.
-- Windows is not a shipped target. Do not spend effort on a Windows-only failure.
+- Windows is not a shipped target; skip a Windows-only failure.
 
 ## Testing against a running zellij
 
@@ -122,8 +122,9 @@ export XDG_DATA_HOME=/tmp/zj-test/data
   deletes the real user's sessions. Delete scratch sessions by name.
 - The pin lives under `XDG_DATA_HOME` on Linux; `session up` and `session restart` write it. On
   macOS it ignores `XDG_DATA_HOME`: give the scratch config no `pin_exe`, or a scratch path.
-- From inside an agent, start the scratch server with the agent variables unset
-  (`env -u AGENT_SESSION_ID -u AGENT_KIND -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID`).
+- From an agent, start the scratch server with these unset: `env -u ZELLIJ_SESSION_ID
+  -u AGENT_SESSION_ID -u AGENT_KIND -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID
+  -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_PID`.
 - `docs/testing-live-sessions.md` has the reasons and the detached-session pitfalls.
 
 ## Adding a field, and which contract it crosses

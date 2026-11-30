@@ -54,12 +54,16 @@ Then kill the sessions and confirm the servers are gone when you finish.
 
 **Clear the agent's own identity before you start a scratch server from inside an agent.** A
 server hands its environment to every pane it creates, and an agent's shell carries
-`AGENT_SESSION_ID`, `AGENT_KIND` and the harness's own variables (`CLAUDE_CODE_*`,
-`CLAUDECODE`, and the like). Started from there, the scratch server reports the calling agent's
-session on every pane, and a test of agent detection passes or fails for the wrong reason:
+`AGENT_SESSION_ID`, `AGENT_KIND` and the harness's own variables (`CLAUDE_CODE_*`, `CLAUDECODE`,
+`CLAUDE_PID`, and the like). Started from there, the scratch server reports the calling agent's
+session on every pane, and a test of agent detection passes or fails for the wrong reason. `env -u`
+takes names, not patterns, so the recipe names each variable that identifies the agent or the
+calling pane:
 
 ```sh
-env -u AGENT_SESSION_ID -u AGENT_KIND -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID \
+env -u ZELLIJ_SESSION_ID -u ZELLIJ_SESSION_NAME -u ZELLIJ -u ZELLIJ_PANE_ID \
+  -u AGENT_SESSION_ID -u AGENT_KIND -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID \
+  -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_PID \
   zellij --session <throwaway-name>
 ```
 
