@@ -3980,7 +3980,8 @@ pub struct PaneProgramStatus {
     pub at: u64,
     /// How many of the pane's records say `working`, the one above included. Claude Code reports
     /// each background subagent as a record of its own, so a count above zero under a `done` or
-    /// `idle` state is work still running after the turn ended. Absent when zero.
+    /// `idle` state is work still running after the turn ended. An id'd record with no update for
+    /// 6 hours is not counted. Absent when zero.
     #[serde(
         rename = "state_working",
         default,

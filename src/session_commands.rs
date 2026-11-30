@@ -2486,9 +2486,10 @@ fn working_agents(name: &str) -> Option<usize> {
 
 /// Whether Claude Code's own record says the claude in `agent`'s pane is mid-turn or has background
 /// work running. Its `OSC 7501` report counts background subagents but not background shells, and
-/// a turn that ended with one running reports `done`; the record says `shell`.
+/// a turn that ended with one running reports `done`; the record says `shell`. See
+/// [`claude_record_counts`] for when `shell` is not believed.
 fn claude_record_is_working(agent: &AgentListEntry) -> bool {
-    use zellij_utils::session_lifecycle::{claude_record_says_working, claude_sessions_dir};
+    use zellij_utils::session_lifecycle::claude_sessions_dir;
     if agent.agent.kind != "claude" {
         return false;
     }
@@ -2510,12 +2511,161 @@ fn claude_record_is_working(agent: &AgentListEntry) -> bool {
         else {
             return false;
         };
-        claude_record_says_working(&record, session_id)
-            && record
-                .get("pid")
-                .and_then(|pid| pid.as_u64())
-                .map_or(false, |pid| process_is_alive(pid as u32))
+        claude_record_counts(&record, session_id, process_is_alive, claude_shell_is_live)
     })
+}
+
+/// fork: whether one of Claude Code's per-process records counts as work: it says `busy` or
+/// `shell` for this session, and its process is alive. `busy` always counts. `shell` counts only
+/// while `shell_is_live` says the process still runs a background shell that is real work: a
+/// poller left behind by a subagent (`until ...; do sleep N; done`) keeps the record at `shell`
+/// for days.
+fn claude_record_counts(
+    record: &serde_json::Value,
+    session_id: &str,
+    is_alive: impl Fn(u32) -> bool,
+    shell_is_live: impl Fn(u32) -> bool,
+) -> bool {
+    use zellij_utils::session_lifecycle::claude_record_says_working;
+    if !claude_record_says_working(record, session_id) {
+        return false;
+    }
+    let Some(pid) = record
+        .get("pid")
+        .and_then(|pid| pid.as_u64())
+        .map(|pid| pid as u32)
+    else {
+        return false;
+    };
+    if !is_alive(pid) {
+        return false;
+    }
+    record.get("status").and_then(|status| status.as_str()) != Some("shell") || shell_is_live(pid)
+}
+
+/// The `ps` argv for [`claude_shell_is_live`]. procps and BSD `ps` both accept it; a test runs it.
+const CLAUDE_SHELL_SCAN_ARGS: &[&str] = &["-ww", "-eo", "pid=,ppid=,etime=,args="];
+
+/// fork: whether the claude at `pid` runs a background shell that is not a stale poller, by one
+/// `ps` scan.
+/// A scan that fails counts as live: the guard holds rather than tear down real work.
+fn claude_shell_is_live(pid: u32) -> bool {
+    let output = match std::process::Command::new(zellij_utils::session_lifecycle::PS)
+        .args(CLAUDE_SHELL_SCAN_ARGS)
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return true,
+    };
+    shell_children_say_working(
+        &parse_process_rows(&String::from_utf8_lossy(&output.stdout)),
+        pid,
+        zellij_server::program_status::STALE_WORKING_AFTER,
+    )
+}
+
+/// One `ps` row: pid, parent, age (`None` when `etime` did not parse) and argv.
+#[derive(Debug, PartialEq, Eq)]
+struct ProcessRow {
+    pid: u32,
+    ppid: u32,
+    age: Option<Duration>,
+    command: String,
+}
+
+/// Reads `ps -eo pid=,ppid=,etime=,args=`. A row without a numeric pid and parent is skipped.
+fn parse_process_rows(text: &str) -> Vec<ProcessRow> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
+            let age = fields.next().and_then(parse_etime);
+            Some(ProcessRow {
+                pid,
+                ppid,
+                age,
+                command: fields.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+/// `ps`'s `etime`, `[[dd-]hh:]mm:ss`, which procps and BSD `ps` both print.
+fn parse_etime(etime: &str) -> Option<Duration> {
+    let (days, clock) = match etime.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, etime),
+    };
+    let parts = clock
+        .split(':')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (0, *minutes, *seconds),
+        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
+        _ => return None,
+    };
+    Some(Duration::from_secs(
+        ((days * 24 + hours) * 60 + minutes) * 60 + seconds,
+    ))
+}
+
+/// fork: whether the claude at `pid` still runs real background work, by its direct children
+/// that are shells: claude runs each Bash command, a background one included, in a shell of its
+/// own. A shell younger than `stale_after` is work. An older one is work too, unless it is only
+/// a poller: every program under it, shells aside, is `sleep`. A poller (`until ...; do sleep N;
+/// done`) caught running its condition counts for that look. The age is the shell's, never a
+/// descendant's: a poller's `sleep N` child is always seconds old. Work also counts for a shell
+/// whose age did not parse, and when claude has no shell child at all, a shape this does not
+/// know. Its MCP servers and other non-shell children are ignored.
+fn shell_children_say_working(rows: &[ProcessRow], pid: u32, stale_after: Duration) -> bool {
+    let mut shells = rows
+        .iter()
+        .filter(|row| row.ppid == pid && row.pid != pid && is_shell_command(&row.command))
+        .peekable();
+    if shells.peek().is_none() {
+        return true;
+    }
+    shells.any(|shell| {
+        shell.age.map_or(true, |age| age < stale_after) || !only_sleeps_under(rows, shell.pid)
+    })
+}
+
+/// Whether every process under `root`, shells aside, is `sleep`. A tree with nothing under it
+/// qualifies: a poller between two sleeps.
+fn only_sleeps_under(rows: &[ProcessRow], root: u32) -> bool {
+    let mut parents = vec![root];
+    let mut seen = std::collections::HashSet::from([root]);
+    while let Some(parent) = parents.pop() {
+        for row in rows.iter().filter(|row| row.ppid == parent) {
+            if !seen.insert(row.pid) {
+                continue;
+            }
+            if !is_shell_command(&row.command) && !is_program(&row.command, "sleep") {
+                return false;
+            }
+            parents.push(row.pid);
+        }
+    }
+    true
+}
+
+/// Whether an argv's first word names `name`, by its basename.
+fn is_program(command: &str, name: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or("");
+    program.rsplit('/').next().unwrap_or(program) == name
+}
+
+/// Whether an argv starts with a POSIX-style shell, by the basename of its first word. A login
+/// shell's leading `-` is dropped.
+fn is_shell_command(command: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or("");
+    let name = program.rsplit('/').next().unwrap_or(program);
+    matches!(
+        name.trim_start_matches('-'),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+    )
 }
 
 /// Whether a process with this pid exists. A record left by a claude that has exited says nothing.
@@ -3956,5 +4106,154 @@ mod tests {
             other => panic!("expected `session down`, got {:?}", other),
         }
         assert!(parse(&["zellij", "session", "restart", "work", "--yes"]).is_err());
+    }
+
+    fn claude_record(status: &str) -> serde_json::Value {
+        serde_json::json!({"pid": 4100, "sessionId": "sess-a", "status": status})
+    }
+
+    /// A `ps -eo pid=,ppid=,etime=,args=` table for a claude at 4100: its MCP server, plus the
+    /// background shells given as (pid, etime), each running a poller with a fresh `sleep`.
+    fn claude_tree(shells: &[(u32, &str)]) -> Vec<ProcessRow> {
+        let mut table = String::from(
+            " 4100  4000  9-02:00:00 claude\n 4101  4100  9-02:00:00 node mcp-server.js\n",
+        );
+        for (pid, etime) in shells {
+            table.push_str(&format!(
+                " {pid}  4100  {etime} /bin/zsh -c until test -f done.log; do sleep 30; done\n                  {sleep}  {pid}  00:04 sleep 30\n",
+                sleep = pid + 1000,
+            ));
+        }
+        parse_process_rows(&table)
+    }
+
+    #[test]
+    fn a_busy_claude_record_always_counts_and_a_shell_one_only_while_its_shell_is_live() {
+        let alive = |_| true;
+        // busy counts even where every shell is stale
+        assert!(claude_record_counts(
+            &claude_record("busy"),
+            "sess-a",
+            alive,
+            |_| false
+        ));
+        assert!(claude_record_counts(
+            &claude_record("shell"),
+            "sess-a",
+            alive,
+            |_| true
+        ));
+        assert!(!claude_record_counts(
+            &claude_record("shell"),
+            "sess-a",
+            alive,
+            |_| false
+        ));
+        // the rest is the record's own word: another session, an idle claude, a dead process
+        assert!(!claude_record_counts(
+            &claude_record("busy"),
+            "sess-b",
+            alive,
+            |_| true
+        ));
+        assert!(!claude_record_counts(
+            &claude_record("idle"),
+            "sess-a",
+            alive,
+            |_| true
+        ));
+        assert!(!claude_record_counts(
+            &claude_record("busy"),
+            "sess-a",
+            |_| false,
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn a_shell_record_counts_for_a_young_shell_and_not_for_stale_pollers_alone() {
+        let six_hours = zellij_server::program_status::STALE_WORKING_AFTER;
+        // a background shell started 20 minutes ago is real work
+        assert!(shell_children_say_working(
+            &claude_tree(&[(4200, "20:00")]),
+            4100,
+            six_hours
+        ));
+        // pollers 7 hours and 2 days old are not, though each runs a `sleep` seconds old
+        assert!(!shell_children_say_working(
+            &claude_tree(&[(4200, "07:00:00"), (4300, "2-01:00:00")]),
+            4100,
+            six_hours
+        ));
+        // an old shell that runs something other than `sleep` is real work: a dev server, a build
+        let mut tree = claude_tree(&[(4200, "08:00:00")]);
+        tree.extend(parse_process_rows(
+            " 4210  4200  08:00:00 cargo build --release\n",
+        ));
+        assert!(shell_children_say_working(&tree, 4100, six_hours));
+        // and so is one with a non-sleep program under a nested shell
+        let mut tree = claude_tree(&[(4200, "08:00:00")]);
+        tree.extend(parse_process_rows(
+            " 4210  4200  08:00:00 bash -c serve\n 4211  4210  08:00:00 node server.js\n",
+        ));
+        assert!(shell_children_say_working(&tree, 4100, six_hours));
+        // an old poller between two sleeps has nothing under it: still stale
+        let tree = parse_process_rows(
+            " 4100  4000  9-02:00:00 claude\n 4200  4100  08:00:00 /bin/zsh -c until x; do sleep 30; done\n",
+        );
+        assert!(!shell_children_say_working(&tree, 4100, six_hours));
+        // one young shell beside stale pollers still counts
+        assert!(shell_children_say_working(
+            &claude_tree(&[(4200, "07:00:00"), (4300, "05:59:59")]),
+            4100,
+            six_hours
+        ));
+        // no shell child at all is a shape this does not know: it counts
+        assert!(shell_children_say_working(
+            &claude_tree(&[]),
+            4100,
+            six_hours
+        ));
+        // an age that did not parse counts
+        assert!(shell_children_say_working(
+            &claude_tree(&[(4200, "soon")]),
+            4100,
+            six_hours
+        ));
+    }
+
+    #[test]
+    fn etime_reads_in_both_ps_formats_and_a_login_shell_is_a_shell() {
+        assert_eq!(parse_etime("00:04"), Some(Duration::from_secs(4)));
+        assert_eq!(parse_etime("06:00:00"), Some(Duration::from_secs(6 * 3600)));
+        assert_eq!(
+            parse_etime("2-01:00:05"),
+            Some(Duration::from_secs(49 * 3600 + 5))
+        );
+        assert_eq!(parse_etime("x"), None);
+        assert_eq!(parse_etime("1:2:3:4"), None);
+        assert!(is_shell_command("-zsh"));
+        assert!(is_shell_command("/usr/local/bin/bash -c sleep 1"));
+        assert!(!is_shell_command("node mcp-server.js"));
+        assert!(!is_shell_command("/opt/zshrc-tool run"));
+    }
+
+    /// The scan's argv has to be one both `ps` implementations accept.
+    #[test]
+    fn the_shell_scan_argv_runs_on_this_ps() {
+        let output = std::process::Command::new(zellij_utils::session_lifecycle::PS)
+            .args(CLAUDE_SHELL_SCAN_ARGS)
+            .output()
+            .expect("ps is on every unix this builds for");
+        assert!(output.status.success());
+        let rows = parse_process_rows(&String::from_utf8_lossy(&output.stdout));
+        let me = rows
+            .iter()
+            .find(|row| row.pid == std::process::id())
+            .expect("the scan lists this test process");
+        assert!(
+            me.age.is_some(),
+            "this ps printed an etime that did not parse"
+        );
     }
 }

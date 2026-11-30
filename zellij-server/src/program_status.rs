@@ -34,6 +34,13 @@ use zellij_utils::data::PaneProgramStatus;
 /// A terminal must keep at least 64 records, and evicts the least recently updated past its cap.
 pub const MAX_RECORDS: usize = 64;
 
+/// fork addition: how long an id'd `working` record may go without an update before it stops
+/// counting as work. Claude Code reports each background task as one `working` record and clears
+/// it when the task ends, but a task still running when its subagent ends is never cleared, and
+/// nothing else removes it while claude runs. Claude sends no heartbeat, so a real task that runs
+/// longer than this is hidden too: 6 hours sits well above the longest real background task.
+pub const STALE_WORKING_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -190,7 +197,7 @@ impl ProgramStatusRecords {
                 // counts: a harness that reports `working` again mid-turn (codex after every
                 // tool call) took nothing up, and text typed meanwhile still waits in its prompt
                 let was_working = self
-                    .summary()
+                    .summary_at(now_ms)
                     .is_some_and(|summary| summary.state == State::Working.as_str());
                 if report.state == State::Working && !was_working {
                     self.draft.taken_up();
@@ -355,10 +362,19 @@ impl ProgramStatusRecords {
 
     /// The record that speaks for the pane: the most urgent, then the newest.
     pub fn summary(&self) -> Option<PaneProgramStatus> {
-        let (id, record) = self
-            .records
-            .iter()
-            .max_by_key(|(_, record)| (record.state.urgency(), record.seq))?;
+        self.summary_at(now_ms())
+    }
+
+    /// fork: [`Self::summary`] as of `now_ms`. A stale record (see [`is_stale`]) neither speaks
+    /// for the pane nor counts in `working`, so the summary changes when one ages out, and the
+    /// event stream, which compares summaries on every look, reports that as a change.
+    pub fn summary_at(&self, now_ms: u64) -> Option<PaneProgramStatus> {
+        let live = || {
+            self.records
+                .iter()
+                .filter(move |(id, record)| !is_stale(id, record, now_ms))
+        };
+        let (id, record) = live().max_by_key(|(_, record)| (record.state.urgency(), record.seq))?;
         Some(PaneProgramStatus {
             state: record.state.as_str().to_owned(),
             kind: record.kind.clone(),
@@ -367,10 +383,8 @@ impl ProgramStatusRecords {
             msg: record.msg.clone(),
             progress: record.progress,
             at: record.at,
-            working: self
-                .records
-                .values()
-                .filter(|record| record.state == State::Working)
+            working: live()
+                .filter(|(_, record)| record.state == State::Working)
                 .count() as u32,
         })
     }
@@ -389,6 +403,15 @@ impl ProgramStatusRecords {
         }
         self.records.get("").and_then(|root| root.app.clone())
     }
+}
+
+/// fork addition: an id'd `working` record with no update for [`STALE_WORKING_AFTER`]. The root
+/// record (no id) never goes stale: it is the program's own state, and a new prompt or the program
+/// exiting removes it.
+fn is_stale(id: &str, record: &Record, now_ms: u64) -> bool {
+    !id.is_empty()
+        && record.state == State::Working
+        && now_ms.saturating_sub(record.at) >= STALE_WORKING_AFTER.as_millis() as u64
 }
 
 /// Milliseconds since the Unix epoch, now.
@@ -558,9 +581,9 @@ mod tests {
         assert_eq!(summary.at, 10);
         records.apply(osc("state=working:id=tests:progress=5").unwrap(), 11);
         // two working records: the newer speaks
-        assert_eq!(records.summary().unwrap().progress, Some(5));
+        assert_eq!(records.summary_at(11).unwrap().progress, Some(5));
         assert_eq!(
-            records.summary().unwrap().app.as_deref(),
+            records.summary_at(11).unwrap().app.as_deref(),
             Some("claude-code"),
             "a child takes the root's app"
         );
@@ -593,12 +616,59 @@ mod tests {
         records.apply(osc("state=working:app=claude-code:id=a1").unwrap(), 2);
         records.apply(osc("state=working:app=claude-code:id=a2").unwrap(), 3);
         records.apply(osc("state=done:app=claude-code").unwrap(), 4);
-        let summary = records.summary().unwrap();
+        let summary = records.summary_at(4).unwrap();
         assert_eq!(summary.state, "done");
         assert_eq!(summary.working, 2);
         records.apply(osc("state=clear:id=a1").unwrap(), 5);
         records.apply(osc("state=clear:id=a2").unwrap(), 6);
         assert_eq!(records.summary().unwrap().working, 0);
+    }
+
+    /// fork: a background-task record that nothing cleared stops counting once it has had no
+    /// update for `STALE_WORKING_AFTER`, and the summary changes then, which is the update.
+    #[test]
+    fn a_working_record_with_no_update_for_six_hours_stops_counting() {
+        let stale_ms = STALE_WORKING_AFTER.as_millis() as u64;
+        let start = 1_000_000;
+        let mut records = ProgramStatusRecords::default();
+        records.apply(osc("state=working:app=claude-code").unwrap(), start);
+        records.apply(osc("state=working:id=bg1").unwrap(), start + 1);
+        records.apply(osc("state=done:app=claude-code").unwrap(), start + 2);
+        // fresh: the background task counts under the `done` root
+        let fresh = records.summary_at(start + 3).unwrap();
+        assert_eq!((fresh.state.as_str(), fresh.working), ("done", 1));
+        // still counts a moment before the bound
+        let before = records.summary_at(start + stale_ms).unwrap();
+        assert_eq!(before.working, 1);
+        // past it, it does not, and the summary differs: the event stream reports the change
+        let after = records.summary_at(start + 1 + stale_ms).unwrap();
+        assert_eq!((after.state.as_str(), after.working), ("done", 0));
+        assert_ne!(before, after);
+        // an update makes it fresh again
+        records.apply(osc("state=working:id=bg1").unwrap(), start + 2 * stale_ms);
+        assert_eq!(records.summary_at(start + 2 * stale_ms).unwrap().working, 1);
+    }
+
+    /// fork: a stale record does not speak for the pane over a less urgent live one, and the root
+    /// record is the program's own state, which never goes stale.
+    #[test]
+    fn a_stale_record_does_not_speak_for_the_pane_and_the_root_never_goes_stale() {
+        let stale_ms = STALE_WORKING_AFTER.as_millis() as u64;
+        let mut records = ProgramStatusRecords::default();
+        records.apply(osc("state=working:id=bg1").unwrap(), 1);
+        records.apply(osc("state=idle:app=pi").unwrap(), 2);
+        assert_eq!(records.summary_at(3).unwrap().state, "working");
+        let later = records.summary_at(2 + stale_ms).unwrap();
+        assert_eq!((later.state.as_str(), later.working), ("idle", 0));
+        // only stale records left: nothing speaks for the pane
+        records.clear("");
+        records.apply(osc("state=working:id=bg1").unwrap(), 1);
+        assert_eq!(records.summary_at(1 + stale_ms), None);
+        // a root `working` record keeps counting however old it is
+        records.clear("");
+        records.apply(osc("state=working:app=claude-code").unwrap(), 1);
+        let root = records.summary_at(1 + 10 * stale_ms).unwrap();
+        assert_eq!((root.state.as_str(), root.working), ("working", 1));
     }
 
     #[test]

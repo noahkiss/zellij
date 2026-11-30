@@ -6187,13 +6187,26 @@ still run reports `done` (or `idle`). Claude Code already reports each running b
 its summary shows only the most urgent one, and `done` outranks `working`. So the summary now also
 carries `state_working`: how many of the pane's records say `working`, the reported one included.
 It is on `list-panes --json` and `list-agents --json`, and absent when zero. The table is
-unchanged, and `action watch` does not compare it.
+unchanged. `action watch` reports a change in it on a `pane_changed` line; its `agent` line does
+not compare it.
+
+**A record nothing clears stops counting after 6 hours.** Claude Code clears a background task's
+record when the task ends or is stopped. A task still running when its subagent ends gets neither,
+and nothing else removes its record while claude runs, so the pane read as working for days. An
+id'd `working` record with no update for 6 hours (`STALE_WORKING_AFTER`,
+`zellij-server/src/program_status.rs`) now drops out of the summary: it neither counts in
+`state_working` nor speaks for the pane. The record itself stays, and a new report for its id makes
+it count again. The root record, the program's own state, never goes stale. The summary is worked
+out at each look, so the look after the bound shows the lower count, and `action watch` writes a
+`pane_changed` line for it. Claude sends no heartbeat, so a real task that runs longer than 6
+hours stops counting too; the bound sits well above the longest real background task.
 
 No hook was needed and none was added. The count is server-side and rides the existing JSON:
 no new `OSC` key, no protobuf tag, no client/server contract. Against an older server the field
 is absent and reads as 0. Two limits:
 
-- Claude reports agents, not shells. A background Bash task has no record and is not counted.
+- Claude reports background Bash tasks as well as subagents, and never clears a record whose
+  task outlives its subagent. Such a record stops counting once it is 6 h without an update.
 - A new prompt (`OSC 133;A`) drops `working` records, and Claude resends only the records that
   changed. So a subagent still running when the next turn starts drops out of the count. The
   case this guard is for, a turn that ended with subagents running and nobody typing, is counted.
@@ -6334,7 +6347,7 @@ gate, in order:
 | the server answers that 0 clients are attached (`ListClients`, asked live) | asked again next tick |
 | the session has been clientless for `upgrade_restart_clientless_for` (`<state-dir>/clientless-since/<session>`) | asked again next tick |
 | the server answers, and no agent is working by the teardown guard's rule | asked again next tick |
-| no Claude agent's own record (`~/.claude/sessions/<pid>.json`) says `busy` or `shell` | asked again next tick |
+| no Claude agent's own record (`~/.claude/sessions/<pid>.json`) says `busy`, or `shell` with a background shell that is not a stale poller | asked again next tick |
 | no pane runs a command that has not exited: a command pane neither exited nor held, or a shell whose OSC 133 marks or foreground tracker say `running` (agents are left to the rows above) | asked again next tick; the reason is printed once per change (`<state-dir>/upgrade-waiting/<session>`) |
 | the pin passes the restart pre-flight (`--version`, `setup --check`) | a warning, once per pin build |
 | still 0 clients, and still no command running, after the pre-flight | asked again next tick |
@@ -6363,7 +6376,14 @@ gate, in order:
 - **`shell` counts as working here.** A Claude turn that ends while a background shell runs reports
   `done`, and its `OSC 7501` records count subagents, not shells. Its per-process record says
   `shell`, and a teardown would kill that shell. The record is matched by the agent's session id,
-  and a record whose process has exited says nothing.
+  and a record whose process has exited says nothing. `busy` always counts. `shell` counts unless
+  every direct child shell of claude is a stale poller, by one `ps -eo pid=,ppid=,etime=,args=`
+  scan. A stale poller is a shell older than 6 hours (`STALE_WORKING_AFTER`) with nothing under it
+  but `sleep` and other shells. A poller a subagent left behind (`until ...; do sleep N; done`)
+  keeps the record at `shell` for days, and its age is the loop shell's, not its `sleep` child's.
+  An old shell that runs anything else, a dev server or a build, still counts. MCP servers and
+  other non-shell children are ignored. A failed scan, an age that does not parse, and a claude
+  with no shell child at all still count as working.
 - **It cannot loop.** The attempt is recorded before the teardown, once per pin build, so a restart
   that does not land on the pin is not tried again every 15 seconds. The restart's own `up` creates
   the session, so it never reaches the healthy path, and a flag fences it besides. The up-lock is
