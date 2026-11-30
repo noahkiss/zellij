@@ -4390,7 +4390,8 @@ with it (`forget_mouse_gestures_held_by`). The fork carries the other half:
   see one. The flags are per tab, so with two clients in one tab, one client's press now ends the
   other's drag. Before, that press was swallowed. A gesture that press starts belongs to the
   pressing client, so it still ends when that client leaves the tab.
-- A client leaving a tab also drops its press owner in `Tab::drain_single_client`.
+- A client leaving a tab also drops its press owner, in `Tab::drain_single_client` and
+  `Tab::remove_client`.
 
 Tests: `tab_integration_tests.rs`, beside the unselectable-plugin drag test.
 

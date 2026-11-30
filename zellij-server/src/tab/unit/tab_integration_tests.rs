@@ -19947,6 +19947,21 @@ fn leaving_the_tab_forgets_a_plugin_press_whose_release_landed_elsewhere() {
 }
 
 #[test]
+fn a_removed_client_takes_its_press_owner_with_it() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 1;
+    let (mut tab, _plugin_receiver) = tab_with_unselectable_plugin_pane(size, client_id);
+    // a press whose release never came: the client leaves before it
+    tab.mouse_press_owner
+        .insert(client_id, super::mouse_handler::MousePressOwner::Swallow);
+    tab.remove_client(client_id);
+    assert!(!tab.mouse_press_owner.contains_key(&client_id));
+}
+
+#[test]
 fn a_new_press_ends_a_held_plugin_press_whose_release_was_lost() {
     let size = Size {
         cols: 121,

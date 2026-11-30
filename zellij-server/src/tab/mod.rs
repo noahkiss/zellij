@@ -3290,6 +3290,8 @@ impl Tab {
         self.last_mouse_activity_time.remove(&client_id);
         self.pane_drawings.remove(&client_id);
         self.mouse_click_tracker.remove(&client_id);
+        // fork addition: a client that leaves takes its press with it, as in `drain_single_client`
+        self.mouse_press_owner.remove(&client_id);
         if is_connected_to_this_tab || was_dimmed {
             self.set_client_dimmed(client_id, false);
             self.set_force_render();
