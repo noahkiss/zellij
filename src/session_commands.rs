@@ -2795,7 +2795,7 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
     // Held for the rest of this function, which is what makes `up` idempotent under concurrency:
     // the check and the creation are one step, so a `restart` overlapping the watchdog's minute
     // tick waits here and then finds the session already up. See `session_lifecycle::lock_up`.
-    let _up_lock = lock_up(name);
+    let up_lock = lock_up(name);
 
     let facts = SessionFacts::collect(name);
     let healthy = facts.assert_up().is_ok();
@@ -2969,6 +2969,21 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
         PendingShape::Nothing => shape,
     };
 
+    // A graceful shutdown (a reboot, a logout, a unit stop) left the agents it ended to be
+    // relaunched. Taken before the server starts, because a server that starts with the request
+    // still in place discards it. A `--fresh` session restores no agent, so it leaves the request
+    // for that server to discard.
+    let shutdown_request = match shape {
+        UpShape::Fresh => None,
+        UpShape::Resume | UpShape::Snapshot(_) => {
+            crate::session_relaunch::take_shutdown_request(name)
+        },
+    };
+    let relaunch_wanted = zellij_utils::agent_relaunch::relaunch_wanted(
+        None,
+        session_service::configured_restart_resume_agents(configured_extras(opts).as_ref()),
+    );
+
     // Which shape this session is built from, decided once, here. `attach` resurrects from the
     // in-place cache by itself, so `Resume` only has work to do when that file is gone.
     let derived = match &shape {
@@ -3015,7 +3030,33 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
         (None, Some(id)) => println!("      restored from snapshot {}", id),
         (None, None) => {},
     }
+    if let Some(request) = shutdown_request {
+        relaunch_after_a_shutdown(name, request, up_lock, relaunch_wanted);
+    }
     Ok(())
+}
+
+/// The `up` that restored a session a graceful shutdown ended: relaunch the agents it ended, as a
+/// restart does, unless `session_service { restart_resume_agents false }` says not to. Run with
+/// the up lock given up: a relaunch takes a minute or more, and the watchdog's next tick and the
+/// operator's own commands must not wait behind it.
+fn relaunch_after_a_shutdown(
+    name: &str,
+    request: crate::session_relaunch::RelaunchRequest,
+    up_lock: Option<zellij_utils::session_lifecycle::UpLock>,
+    wanted: bool,
+) {
+    let log_file = zellij_utils::consts::ZELLIJ_STATE_DIR.join("restart.log");
+    if !wanted {
+        crate::session_relaunch::report_off(
+            name,
+            "session_service { restart_resume_agents false }",
+            Some(&log_file),
+        );
+        return;
+    }
+    drop(up_lock);
+    crate::session_relaunch::drive_request(name, request, Some(&log_file));
 }
 
 /// The context `up` creates a session with. The creating client asks for no startup card, the

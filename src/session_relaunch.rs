@@ -15,21 +15,32 @@
 //!    starts at most two agents at a time across the whole machine (two lock files in the state
 //!    directory), and starts the next once one reports idle, or after 10 s.
 //!
-//! A crash respawn's `session up`, the watchdog's healthy tick and an `attach` never take the file,
-//! so they never relaunch anything. A request left by a restart that died is ignored once it is
-//! older than [`REQUEST_TTL`], and the next restart overwrites it.
+//! A graceful shutdown writes the file too: a server that a SIGTERM ends (a reboot, a logout, a
+//! unit stop) writes it with the origin `shutdown`, and the `session up` that next creates the
+//! session takes it and relaunches ([`take_shutdown_request`], [`drive_request`]). A crash writes
+//! none, so the `up` after a crash restores the agents prefilled and relaunches nothing.
+//!
+//! The watchdog's healthy tick and an `attach` never take the file, so they never relaunch
+//! anything. A request left by a restart that died is ignored once it is older than
+//! [`REQUEST_TTL`], and the next restart overwrites it.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use zellij_utils::agent_detect::{harness_for_command, harness_of_kind};
+use zellij_utils::agent_detect::harness_of_kind;
 use zellij_utils::agent_relaunch::{
-    bypass_reason, is_headless, judge_resume_words, plain_words, read_config_default, NotRun,
-    ResumeLine,
+    bypass_reason, judge_resume_words, plain_words, read_config_default, NotRun, ResumeLine,
 };
 use zellij_utils::data::{AgentListEntry, PaneListEntry};
+#[cfg(test)]
+pub(crate) use zellij_utils::relaunch_request::HEADLESS_TTL;
+pub(crate) use zellij_utils::relaunch_request::{
+    expected_panes, headless_ids_path, now_s, read_headless_ids_at, relaunch_dir,
+    remember_headless_ids_at, request_path, write_request_at, ExpectedPane, RelaunchRequest,
+    ORIGIN_SHUTDOWN, SHUTDOWN_REQUEST_TTL,
+};
 
 /// How old a request may be when the restart that wrote it comes to drive it. A teardown waits
 /// `--wait-timeout` and a restore up to 30 s, so a request older than this is a restart that died.
@@ -44,159 +55,6 @@ const SLOTS: usize = 2;
 /// The longest the whole relaunch may take; what is not started by then is reported and left.
 const DRIVE_DEADLINE: Duration = Duration::from_secs(10 * 60);
 const POLL: Duration = Duration::from_millis(500);
-const REQUEST_VERSION: u64 = 1;
-
-/// One agent pane the session held when the restart was asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ExpectedPane {
-    pub handle: String,
-    pub kind: String,
-    pub agent_id: Option<String>,
-    pub headless: bool,
-}
-
-/// What a restart asks of the relaunch that follows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RelaunchRequest {
-    pub session: String,
-    pub written_at_s: u64,
-    /// `restart` for a restart someone ran, `upgrade` for the watchdog's.
-    pub origin: String,
-    pub panes: Vec<ExpectedPane>,
-}
-
-impl RelaunchRequest {
-    fn to_json(&self) -> String {
-        let panes: Vec<serde_json::Value> = self
-            .panes
-            .iter()
-            .map(|pane| {
-                serde_json::json!({
-                    "handle": pane.handle,
-                    "kind": pane.kind,
-                    "agent_id": pane.agent_id,
-                    "headless": pane.headless,
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "version": REQUEST_VERSION,
-            "session": self.session,
-            "written_at_s": self.written_at_s,
-            "origin": self.origin,
-            "panes": panes,
-        })
-        .to_string()
-    }
-
-    fn from_json(text: &str) -> Option<Self> {
-        let value: serde_json::Value = serde_json::from_str(text).ok()?;
-        if value.get("version")?.as_u64()? != REQUEST_VERSION {
-            return None;
-        }
-        let string = |value: &serde_json::Value, key: &str| {
-            value.get(key).and_then(|v| v.as_str()).map(str::to_owned)
-        };
-        let panes = value
-            .get("panes")?
-            .as_array()?
-            .iter()
-            .map(|pane| {
-                Some(ExpectedPane {
-                    handle: string(pane, "handle")?,
-                    kind: string(pane, "kind")?,
-                    agent_id: string(pane, "agent_id"),
-                    headless: pane
-                        .get("headless")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(RelaunchRequest {
-            session: string(&value, "session")?,
-            written_at_s: value.get("written_at_s")?.as_u64()?,
-            origin: string(&value, "origin")?,
-            panes,
-        })
-    }
-}
-
-fn relaunch_dir() -> PathBuf {
-    zellij_utils::consts::ZELLIJ_STATE_DIR.join("relaunch")
-}
-
-/// The request file for `session`.
-pub(crate) fn request_path(session: &str) -> PathBuf {
-    relaunch_dir().join(format!("{}.json", session))
-}
-
-fn now_s() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// Where the session ids of agents seen running headless are kept, so the mark outlives the pane:
-/// once restored, a `claude -p` pane holds a plain `claude --resume <id>` line, and only this
-/// remembers that the id was headless.
-fn headless_ids_path() -> PathBuf {
-    relaunch_dir().join("headless.json")
-}
-
-/// How long a headless id is remembered.
-const HEADLESS_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-
-/// The headless ids in the file at `path` that are younger than the TTL, by when each was seen.
-pub(crate) fn read_headless_ids_at(path: &Path, now_s: u64) -> HashMap<String, u64> {
-    let Some(value) = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    else {
-        return HashMap::new();
-    };
-    value
-        .as_object()
-        .map(|ids| {
-            ids.iter()
-                .filter_map(|(id, seen)| Some((id.clone(), seen.as_u64()?)))
-                .filter(|(_, seen)| now_s.saturating_sub(*seen) <= HEADLESS_TTL.as_secs())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Add `ids`, seen now, to the file at `path`, dropping the ones past the TTL.
-pub(crate) fn remember_headless_ids_at(path: &Path, ids: &[String], now_s: u64) {
-    if ids.is_empty() {
-        return;
-    }
-    let mut known = read_headless_ids_at(path, now_s);
-    for id in ids {
-        known.insert(id.clone(), now_s);
-    }
-    let object: serde_json::Map<String, serde_json::Value> = known
-        .into_iter()
-        .map(|(id, seen)| (id, serde_json::Value::from(seen)))
-        .collect();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let partial = path.with_extension("json.partial");
-    if std::fs::write(&partial, serde_json::Value::Object(object).to_string()).is_ok() {
-        let _ = std::fs::rename(&partial, path);
-    }
-}
-
-/// Write `request` to `path`, whole or not at all.
-pub(crate) fn write_request_at(path: &Path, request: &RelaunchRequest) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let partial = path.with_extension("json.partial");
-    std::fs::write(&partial, request.to_json())?;
-    std::fs::rename(&partial, path)
-}
 
 /// What [`take_request_at`] found.
 #[derive(Debug, PartialEq, Eq)]
@@ -227,62 +85,6 @@ pub(crate) fn take_request_at(path: &Path, session: &str, now_s: u64, ttl: Durat
         return Taken::Stale(age);
     }
     Taken::Request(request)
-}
-
-fn harness_words(line: &str) -> Vec<String> {
-    line.split_whitespace().map(str::to_owned).collect()
-}
-
-/// The agent panes of a session about to be torn down: a running agent, a resume line still
-/// prefilled from the last restore, and an agent command pane still waiting to run. Each comes
-/// back as an agent pane.
-pub(crate) fn expected_panes(panes: &[PaneListEntry]) -> Vec<ExpectedPane> {
-    let mut expected = Vec::new();
-    for pane in panes {
-        let info = &pane.pane_info;
-        if info.is_plugin || info.handle.is_empty() {
-            continue;
-        }
-        let live = pane
-            .agent
-            .as_ref()
-            .filter(|_| !info.exited && !info.is_held);
-        if let Some(agent) = live {
-            let words = info
-                .pane_command
-                .as_deref()
-                .or(info.terminal_command.as_deref())
-                .map(harness_words)
-                .unwrap_or_default();
-            let headless = harness_of_kind(&agent.kind).map_or(false, |harness| {
-                is_headless(harness, words.get(1..).unwrap_or_default())
-            });
-            expected.push(ExpectedPane {
-                handle: info.handle.clone(),
-                kind: agent.kind.clone(),
-                agent_id: agent.agent_id.clone(),
-                headless,
-            });
-            continue;
-        }
-        let waiting = pane.prefilled_command.clone().or_else(|| {
-            info.terminal_command
-                .clone()
-                .filter(|_| info.is_held && !info.exited)
-        });
-        if let Some(line) = waiting {
-            let words = harness_words(&line);
-            if let Some(harness) = words.first().and_then(|w| harness_for_command(w)) {
-                expected.push(ExpectedPane {
-                    handle: info.handle.clone(),
-                    kind: harness.kind.to_owned(),
-                    agent_id: None,
-                    headless: false,
-                });
-            }
-        }
-    }
-    expected
 }
 
 /// How a pane came back from the restore.
@@ -675,6 +477,35 @@ pub(crate) fn drive(session: &str, log_file: Option<&Path>) {
             return;
         },
     };
+    drive_request(session, request, log_file);
+}
+
+/// Before an `up` creates the session: take a request a graceful shutdown left for it. A
+/// restart's own request is left for the restart's [`drive`]: on macOS a restart hands creation
+/// to the launch agent's bare `up`, and that `up` must not race the restart for the file.
+pub(crate) fn take_shutdown_request(session: &str) -> Option<RelaunchRequest> {
+    let path = request_path(session);
+    if zellij_utils::relaunch_request::request_origin_at(&path).as_deref() != Some(ORIGIN_SHUTDOWN)
+    {
+        return None;
+    }
+    match take_request_at(&path, session, now_s(), SHUTDOWN_REQUEST_TTL) {
+        Taken::Request(request) => Some(request),
+        Taken::Stale(age) => {
+            println!(
+                "relaunch: ignoring a request a shutdown left {}s ago; restored agents stay as \
+                 they come back",
+                age
+            );
+            None
+        },
+        Taken::Nothing | Taken::Unusable => None,
+    }
+}
+
+/// Relaunch the agents `request` names, in the session just restored.
+pub(crate) fn drive_request(session: &str, request: RelaunchRequest, log_file: Option<&Path>) {
+    let mut report = Report::new(log_file);
     let started_at = Instant::now();
     // the restored panes, once every expected one shows how it came back
     let settled = loop {

@@ -70,6 +70,8 @@ pub mod pipe_pairs;
 pub mod project;
 #[cfg(not(target_family = "wasm"))]
 pub mod project_usage;
+#[cfg(not(target_family = "wasm"))]
+pub mod relaunch_request;
 #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]
 pub mod remote_session_tokens;
 pub mod resurrect_command_hints;

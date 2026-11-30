@@ -6499,8 +6499,23 @@ zellij session restart --quit-agents       # ask each agent to exit first, so it
 From nkmk.51. A restart restored each agent pane with its resume line, typed at the prompt under
 `resurrect_commands "prefill"` or as a command pane waiting to run otherwise, and somebody pressed
 Enter in each pane. Now the restart presses it, in every pane whose line passes the rules below,
-and the watchdog's upgrade restart does the same. Only a restart does it: a crash respawn's
-`session up`, the watchdog's ordinary tick and an `attach` never relaunch anything.
+and the watchdog's upgrade restart does the same. From nkmk.52 a graceful shutdown does it too
+(below). A crash respawn's `session up`, the watchdog's ordinary tick and an `attach` never
+relaunch anything.
+
+**After a graceful shutdown.** A SIGTERM ends a server on a reboot, a logout and a unit stop. The
+server then writes the same request file, with the origin `shutdown`, before it serializes and
+exits. The next `session up` that creates the session takes the file before it starts the server,
+restores, and relaunches as a restart does, reporting to its own output and `restart.log`.
+`restart_resume_agents false` still wins: that `up` says the relaunch is off and leaves the agents
+prefilled. A crash (`kill -9`, an OOM kill) writes nothing, so the `up` after it relaunches nothing.
+`kill-session`, `delete-session` and `session down` write nothing either. Only the request's origin
+tells the two apart: an `up` never takes a restart's own request, and a server that starts while a
+`shutdown` request is still in place (an `attach --create` came first) discards it, so a later
+crash cannot relaunch from it. A `shutdown` request stays good for 7 days, since a machine can stay
+off for a weekend; `up --fresh` restores no agent and leaves the request for its server to discard.
+The pane list is asked of the screen at the signal, while agents the same signal reached are most
+likely still listed; an agent pane that exited first is not in the request and stays prefilled.
 
 **How.** Before the teardown, the restart lists the session's agent panes (a running agent, a
 resume line still prefilled, an agent pane still waiting to run) and writes them to a request
@@ -6571,8 +6586,10 @@ file that does not parse drops nothing.
 Files: `zellij-utils/src/agent_detect.rs` (the harness rows: id shape, kept flags, config default,
 headless words, quit command), `zellij-utils/src/agent_relaunch.rs` (the rules),
 `zellij-utils/src/resurrect_command_hints.rs` and `zellij-server/src/session_layout_metadata.rs`
-(kept flags at serialization), `src/session_relaunch.rs` (the request, the slots, the relaunch and
-`--quit-agents`), `src/session_commands.rs` (where a restart calls them). Capability:
+(kept flags at serialization), `zellij-utils/src/relaunch_request.rs` (the request file, written
+by the command line and by the server), `zellij-server/src/lib.rs` (the SIGTERM request),
+`src/session_relaunch.rs` (the slots, the relaunch and `--quit-agents`), `src/session_commands.rs`
+(where a restart and an `up` call them). Capability:
 `restart-resume-agents`.
 
 ### A pin the launcher does not run is inert everywhere, not only in the message
