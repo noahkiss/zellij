@@ -5956,8 +5956,9 @@ message names the session through `display_name_for_session_id`. The bound lives
 `connect_to_running_server`, which gives up at once when the socket file is missing; the fork keeps
 that and raises its 2 s limit to the same five seconds. The CLI verbs print the sentence as it is.
 The paths that go through upstream's `connect_error_message` (an interactive attach, `prompt`,
-`events`) print upstream's "Error: the session is not running" for a missing socket, and "Error:
-cannot connect to the session: " before the sentence otherwise.
+`events`) print "Error: " before the sentence for a missing socket, so the session's name survives
+where upstream prints "Error: the session is not running". Otherwise they print "Error: cannot
+connect to the session: " before the sentence.
 
 Each of the CLI entry points reports that message on stderr and exits non-zero —
 `start_cli_client` returns `1` (a server that failed to answer is the narrower failure class, not a

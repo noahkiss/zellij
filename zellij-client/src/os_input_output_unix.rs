@@ -154,6 +154,17 @@ mod tests {
             .expect("there is nothing to connect to");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(started.elapsed() < Duration::from_secs(5));
+        let message = crate::connect_error_message(error);
+        assert!(
+            message.starts_with("Error: session 'gone' is not running"),
+            "the message names the session: {:?}",
+            message
+        );
+    }
+
+    #[test]
+    fn a_missing_socket_with_no_session_name_keeps_the_plain_sentence() {
+        let error = io::Error::from(io::ErrorKind::NotFound);
         assert_eq!(
             crate::connect_error_message(error),
             "Error: the session is not running"

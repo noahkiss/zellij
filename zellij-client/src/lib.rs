@@ -469,7 +469,11 @@ fn ipc_pipe_length_error(ipc_pipe: &Path) -> Option<String> {
 
 pub(crate) fn connect_error_message(error: io::Error) -> String {
     if error.kind() == io::ErrorKind::NotFound {
-        return "Error: the session is not running".to_owned();
+        // fork: the connect error names the session (`connect_ipc`); keep the name
+        return match error.get_ref() {
+            Some(named) => format!("Error: {}", named),
+            None => "Error: the session is not running".to_owned(),
+        };
     }
     let mut message = format!("Error: cannot connect to the session: {}", error);
     if cfg!(windows) {
