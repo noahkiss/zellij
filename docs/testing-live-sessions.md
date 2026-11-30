@@ -31,6 +31,7 @@ run from a dev build that reaches the real pin puts that build under the real se
 comes from the `directories` crate (`canonical_pinned_exe` in `zellij-utils/src/session_service.rs`):
 
 - On Linux it is `$XDG_DATA_HOME/zellij/bin/zellij`, so the `XDG_DATA_HOME` export above moves it.
+  Keep that directory outside the account's home: a pin anywhere under home is refused (below).
 - On macOS it is `~/Library/Application Support/zellij/bin/zellij`, and `XDG_DATA_HOME` does not
   move it. Use a scratch config with no `pin_exe`, or with `pin_exe "<scratch path>"`.
 
