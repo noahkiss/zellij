@@ -10902,7 +10902,8 @@ zellij_restart_agent {"pane": "sunny-otter", "mode": "fresh",
 - **The steps.** With `--before`, wait until the agent may be typed into, paste the text and an
   Enter, then wait until the agent reported again after the paste and the guard would type into
   it again. With `--expect-file`, that file must also be written after the restart began. Then
-  paste the harness's exit command (`/exit`; `/quit` for pi). Then wait for the pane's agent row
+  paste the harness's quit command, the one `session restart --quit-agents` types (`/exit` for
+  claude, opencode and agy; `/quit` for codex and pi). Then wait for the pane's agent row
   to go and its shell to draw a fresh OSC 133 prompt, and paste the new command line and an Enter.
   Then wait for the same harness in the pane and, up to a minute, for its session id (a fresh
   agent's must differ from the old one's).
@@ -10919,8 +10920,8 @@ zellij_restart_agent {"pane": "sunny-otter", "mode": "fresh",
   `opencode --session <id>`, `pi --session <id>`). `--seed` adds the first prompt (`claude
   "<p>"`, `codex "<p>"`, `pi "<p>"`, `opencode --prompt "<p>"`, `agy -i "<p>"`). Each added word is
   quoted for a POSIX shell.
-- **Refused before anything is typed, exit 2:** a pane with no agent, a harness whose exit this
-  build does not know (agy), an agent that is the pane's own command (its pane would close or hold
+- **Refused before anything is typed, exit 2:** a pane with no agent, a harness whose quit command
+  the harness table does not set, an agent that is the pane's own command (its pane would close or hold
   at the exit), a shell that writes no OSC 133 markers (the exit cannot be seen), and `--resume`
   with no session id known.
 - **Exit codes** after that: 4, the agent never became idle or `--expect-file` never came, and it

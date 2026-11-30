@@ -49,14 +49,11 @@ impl Mode {
     }
 }
 
-/// The command a harness exits on, typed at its prompt. `None` for a harness whose exit this
-/// build does not know: it is refused rather than guessed at.
+/// The command a harness exits on, typed at its prompt: the harness table's `quit_input`, the
+/// same one `session restart --quit-agents` types. `None` for a harness whose exit this build does
+/// not know: it is refused rather than guessed at.
 pub fn exit_command(kind: &str) -> Option<&'static str> {
-    match kind {
-        "claude" | "codex" | "opencode" => Some("/exit"),
-        "pi" => Some("/quit"),
-        _ => None,
-    }
+    zellij_utils::agent_detect::harness_of_kind(kind).and_then(|harness| harness.quit_input)
 }
 
 /// The arguments that start `kind` with `seed` as its first prompt, interactive.
@@ -496,10 +493,13 @@ mod tests {
     #[test]
     fn an_exit_this_build_does_not_know_is_refused() {
         assert_eq!(exit_command("claude"), Some("/exit"));
+        assert_eq!(exit_command("codex"), Some("/quit"));
+        assert_eq!(exit_command("opencode"), Some("/exit"));
         assert_eq!(exit_command("pi"), Some("/quit"));
-        assert_eq!(exit_command("agy"), None);
-        let agy = row(Some("agy"), Some(("idle", 1)));
-        assert!(refusal(&agy).unwrap().contains("agy exits"));
+        assert_eq!(exit_command("agy"), Some("/exit"));
+        assert_eq!(exit_command("quill"), None);
+        let quill = row(Some("quill"), Some(("idle", 1)));
+        assert!(refusal(&quill).unwrap().contains("quill exits"));
         assert!(refusal(&row(None, None)).unwrap().contains("not running"));
         let mut command_pane = row(Some("claude"), Some(("idle", 1)));
         command_pane.pane_info.terminal_command = Some("claude".to_owned());
