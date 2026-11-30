@@ -3194,6 +3194,85 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
         #[clap(short, long, value_parser)]
         json: bool,
     },
+    /// Restart the coding agent in a pane: exit it, then start it again in the same pane
+    ///
+    /// --fresh starts a new session of the same harness. Before the exit it can type --before
+    /// into the agent (a hand-off request) and wait for --expect-file to be written, and after
+    /// it the new agent gets --seed as its first prompt. --resume starts the same session again
+    /// with the harness's resume form (`claude --resume <id>`, `codex resume <id>`).
+    ///
+    /// Every write goes in as one bracketed paste and an Enter, and only while the agent is idle
+    /// (it reported idle, done or error) and nothing is typed into its prompt. The exit is the
+    /// harness's own command (`/exit`, `/quit` for pi). The exit is seen when the pane's agent
+    /// row is gone and its shell draws a fresh OSC 133 prompt; the new command is typed there.
+    /// The command is --launch, else the program the pane ran, with no flags carried over.
+    ///
+    /// The agent's own pane, and --detach, run the restart in a floating pane that closes when
+    /// it succeeds, and answer at once with that pane and the log it writes. While a restart
+    /// runs, a marker in the state directory keeps the watchdog from restarting the session.
+    ///
+    ///   zellij action agent-restart --pane sunny-otter --resume
+    ///   zellij action agent-restart --pane sunny-otter --fresh --seed 'Read NOTES.md first.'
+    ///
+    /// Returns: a record of pane, handle, kind, mode, agent_id (the new agent's, when it
+    /// reported one) and command; with --detach, a record of pane, runner and log. Exit 2 when
+    /// nothing was done (no agent, a command pane, no session id for --resume), 4 when the agent
+    /// never became idle or the --expect-file never came (it still runs), 5 when it did not exit,
+    /// 6 when it exited and the relaunch failed (stderr names the command to type).
+    #[clap(group(
+        clap::ArgGroup::new("agent_restart_mode")
+            .required(true)
+            .args(&["fresh", "resume"]),
+    ))]
+    AgentRestart {
+        /// The pane: a handle like sunny-otter, terminal_1, a bare integer or a pane uuid
+        #[clap(long, value_parser)]
+        pane: String,
+
+        /// Start a new session of the same harness
+        #[clap(long, value_parser)]
+        fresh: bool,
+
+        /// Start the same session again
+        #[clap(long, value_parser)]
+        resume: bool,
+
+        /// Text to type into the agent before it exits, such as a request to write a hand-off
+        #[clap(long, value_parser)]
+        before: Option<String>,
+
+        /// A file that must be written after the restart began before the agent is told to exit
+        #[clap(long, value_parser)]
+        expect_file: Option<PathBuf>,
+
+        /// The new agent's first prompt. With --fresh only
+        #[clap(long, value_parser, conflicts_with = "resume")]
+        seed: Option<String>,
+
+        /// The command line to start the agent with, typed as given: `claude --model opus`.
+        /// Default: the program the pane ran, with none of its flags
+        #[clap(long, value_parser)]
+        launch: Option<String>,
+
+        /// How long each wait may take: for idle, for the file, for the exit, for the new agent.
+        /// A span such as 90s or 10m
+        #[clap(long, value_parser, default_value = "10m")]
+        timeout: String,
+
+        /// Run the restart in a floating pane that closes when it succeeds, and answer at once.
+        /// Implied when the pane is the caller's own
+        #[clap(long, value_parser)]
+        detach: bool,
+
+        /// Set by --detach on the floating pane it starts: this run is that pane's, so a failure
+        /// holds the pane open
+        #[clap(long, value_parser, hide = true, conflicts_with = "detach")]
+        runner: bool,
+
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
     /// Send the coding agent in another pane a message, typed in only when it is safe
     ///
     /// The target is one word, matched against `list-agents` in tiers: a pane handle, then an
@@ -3724,6 +3803,7 @@ impl CliAction {
             | CliAction::ListAgents { json, .. }
             | CliAction::Whoami { json, .. }
             | CliAction::LastReply { json, .. }
+            | CliAction::AgentRestart { json, .. }
             | CliAction::SendMessage { json, .. }
             | CliAction::FindAgent { json, .. }
             | CliAction::MessageStatus { json, .. }

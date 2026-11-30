@@ -99,6 +99,8 @@ pub const ACTION_GROUPS: &[ActionGroup] = &[
         name: "mutate",
         blurb: "change a pane or a tab, or what runs in one",
         commands: &[
+            // exits the agent in a pane and starts the same harness again there
+            "agent-restart",
             "apply-floating-swap-layout",
             "apply-tiled-swap-layout",
             "change-floating-pane-coordinates",
@@ -229,6 +231,12 @@ const OUTPUTS: &[OutputSpec] = &[
         command: "action last-reply",
         shape: "payload",
         keys: "",
+    },
+    // the restart once it is done; with `--detach`, `runner` and `log` name where it runs
+    OutputSpec {
+        command: "action agent-restart",
+        shape: "record",
+        keys: "pane handle kind mode command agent_id runner log",
     },
     // `--json` makes it a record of word tier agents project pane folder lines usage
     OutputSpec {
