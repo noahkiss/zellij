@@ -2267,16 +2267,13 @@ fn test_client_messages() {
         terminal_id: Some(1),
         client_id: Some(100),
         is_cli_client: true,
-    });
-    test_client_roundtrip!(ClientToServerMsg::Action {
-        action: Action::NewTab {
-            tiled_layout: None,
-            floating_layouts: vec![
                 FloatingPaneLayout {
                     name: Some("first floating layout".to_owned()),
                     ..Default::default()
                 },
                 FloatingPaneLayout {
+                    restored_from: None,
+                    pane_handle: None,
                     name: Some("third floating layout".to_owned()),
                     height: Some(PercentOrFixed::Percent(10)),
                     width: Some(PercentOrFixed::Fixed(20)),
