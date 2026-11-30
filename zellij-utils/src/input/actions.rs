@@ -5110,7 +5110,7 @@ mod tests {
                 Action::NewBlockingPane {
                     command: Some(command),
                     ..
-                } => {
+                } if blocking => {
                     assert!(command.requests_default_shell());
                     assert_eq!(command.cwd, Some(PathBuf::from("/tmp").join("project")));
                 },
@@ -5126,7 +5126,7 @@ mod tests {
     fn new_pane_without_a_cwd_or_command_leaves_the_folder_to_the_server() {
         for (floating, blocking) in [(false, false), (true, false), (false, true)] {
             match new_pane_command(None, floating, blocking) {
-                Action::NewBlockingPane { command, .. } => assert_eq!(command, None),
+                Action::NewBlockingPane { command, .. } if blocking => assert_eq!(command, None),
                 Action::NewShellPane { cwd, .. } if !blocking => assert_eq!(cwd, None),
                 other => panic!("Expected a new pane action, got {:?}", other),
             }
