@@ -1259,12 +1259,15 @@ pub enum ScreenInstruction {
     MuteSession(ClientId, Option<NotificationEnd>),
     AttentionCommandPaneStarted(PaneId, Option<String>),
     SetAttentionConfig(zellij_utils::input::attention::AttentionConfig),
+    ClearBellAfterDwell(PaneId),
 }
 
 impl From<&ScreenInstruction> for ScreenContext {
     fn from(screen_instruction: &ScreenInstruction) -> Self {
         match *screen_instruction {
             ScreenInstruction::PtyBytes(..) => ScreenContext::HandlePtyBytes,
+            ScreenInstruction::PrefillPane(..) => ScreenContext::PrefillPane,
+            ScreenInstruction::UpdatePaneProcessInfo { .. } => ScreenContext::UpdatePaneProcessInfo,
             ScreenInstruction::PluginBytes(..) => ScreenContext::PluginBytes,
             ScreenInstruction::Render => ScreenContext::Render,
             ScreenInstruction::RenderToClients => ScreenContext::RenderToClients,
@@ -1796,6 +1799,7 @@ impl From<&ScreenInstruction> for ScreenContext {
                 ScreenContext::AttentionCommandPaneStarted
             },
             ScreenInstruction::SetAttentionConfig(..) => ScreenContext::SetAttentionConfig,
+            ScreenInstruction::ClearBellAfterDwell(..) => ScreenContext::ClearBellAfterDwell,
         }
     }
 }
@@ -17652,9 +17656,19 @@ pub(crate) fn screen_thread_main(
             ScreenInstruction::SetAttentionConfig(config) => {
                 screen.reconfigure_attention(config);
             },
+            ScreenInstruction::ClearBellAfterDwell(pane_id) => {
                 // one dwell has passed since a look at this pane started: the bell decides for
                 // itself, and a re-sync lets the attention tracker clear what the look has earned
+                screen.clear_bell_after_dwell(pane_id);
                 screen.sync_attention_visibility();
+                screen.render(None)?;
+            },
+        }
+        screen.process_attention();
+    }
+    Ok(())
+}
+
 #[path = "./unit/screen_tests.rs"]
 #[cfg(test)]
 mod screen_tests;
