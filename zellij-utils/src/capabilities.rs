@@ -91,6 +91,7 @@ pub const CAPABILITIES: &[&str] = &[
     // session down|restart refuse with exit 4 while an agent is working; --force overrides
     "session-agent-guard",
     "agent-send-message",
+    "pane-frame-handle", // pane_frame_handle false: no handle on the frame
 ];
 
 /// The version, split into the parts that can actually be compared.

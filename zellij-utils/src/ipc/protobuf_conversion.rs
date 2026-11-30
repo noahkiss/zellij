@@ -1321,6 +1321,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
         };
 
         Ok(Self {
+            pane_frame_handle: None,
             simplified_ui: options.simplified_ui,
             theme: options.theme,
             theme_dark: options.theme_dark,
@@ -1568,8 +1569,9 @@ impl From<crate::input::actions::Action>
             ListClientsAction,
             ListPanesAction,
             ListTabsAction,
+            ListTreeAction,
             MarkAllSeenAction,
-            MarkPaneSeenAction,
+            MessageStatusAction,
             MouseEventAction,
             MoveFocusAction,
             MoveFocusOrTabAction,
@@ -1591,6 +1593,7 @@ impl From<crate::input::actions::Action>
             NewInPlacePaneAction,
             NewInPlacePluginPaneAction,
             NewPaneAction,
+            NewShellPaneAction,
             NewStackedPaneAction,
             NewTabAction,
             NewTiledPaneAction,

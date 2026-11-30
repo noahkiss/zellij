@@ -10,6 +10,23 @@ use zellij_utils::data::{client_slot_to_colors, BorderStyle, InputMode, PaletteC
 use zellij_utils::errors::prelude::*;
 use zellij_utils::pane_size::PaneGeom;
 
+thread_local! {
+    /// fork addition: the config's `pane_frame_handle`. Frames are drawn on the screen thread,
+    /// and the screen sets this there at its start and at every reload, so no tab, pane list or
+    /// frame needs a field of its own for it.
+    static FRAME_HANDLE_SHOWN: std::cell::Cell<bool> = std::cell::Cell::new(true);
+}
+
+/// fork addition: whether frames drawn on this thread show the pane's handle
+/// (`pane_frame_handle`, default true).
+pub fn set_frame_handle_shown(shown: bool) {
+    FRAME_HANDLE_SHOWN.with(|cell| cell.set(shown));
+}
+
+pub fn frame_handle_shown() -> bool {
+    FRAME_HANDLE_SHOWN.with(|cell| cell.get())
+}
+
 pub fn dim_character_chunks(character_chunks: &mut Vec<CharacterChunk>) {
     for chunk in character_chunks.iter_mut() {
         for terminal_character in chunk.terminal_characters.iter_mut() {
@@ -46,6 +63,8 @@ pub struct PaneContentsAndUi<'a> {
     mouse_hover_tips: bool,
     dimmed_for_clients: HashSet<ClientId>,
     live_views: Option<crate::pane_mirror::SharedLiveViews>,
+    // fork addition: `pane_frame_style top_only`
+    top_only_frames: bool,
 }
 
 impl<'a> PaneContentsAndUi<'a> {
@@ -111,6 +130,7 @@ impl<'a> PaneContentsAndUi<'a> {
             mouse_hover_tips,
             dimmed_for_clients,
             live_views: None,
+            top_only_frames: false,
         }
     }
     pub fn set_stacked_render_override(&mut self, stacked: bool) {
@@ -163,6 +183,10 @@ impl<'a> PaneContentsAndUi<'a> {
     }
     pub fn set_frame_geom_override(&mut self, frame_geom_override: Option<PaneGeom>) {
         self.frame_geom_override = frame_geom_override;
+    }
+    // fork addition: `top_only` rules the title line and drops the separators between panes
+    pub fn set_top_only_frames(&mut self, top_only_frames: bool) {
+        self.top_only_frames = top_only_frames;
     }
     pub fn set_blank_title(&mut self, blank_title: bool) {
         self.blank_title = blank_title;
@@ -420,6 +444,13 @@ impl<'a> PaneContentsAndUi<'a> {
         let frame_is_dimmed = self.frame_is_dimmed_for_client(client_id);
         let guest_choice_indicator = self.pane.guest_choice_indicator(client_id);
         let border_style = self.border_style(pane_is_floating);
+        // fork addition: the frame draws the handle the pane is addressed by, unless the config's
+        // `pane_frame_handle` is false; an empty handle draws nothing
+        let pane_handle = if frame_handle_shown() {
+            self.pane.pane_handle()
+        } else {
+            String::new()
+        };
         let frame_params = if session_is_mirrored {
             FrameParams {
                 focused_client,
@@ -446,6 +477,9 @@ impl<'a> PaneContentsAndUi<'a> {
                 frame_geom_override: self.frame_geom_override,
                 stack_list_entry: stack_list_entry.clone(),
                 blank_title: self.blank_title,
+                pane_handle: pane_handle.clone(),
+                pane_note: pane_note.clone(),
+                top_only_frames: self.top_only_frames,
                 mouse_scroll_resize: self.mouse_scroll_resize,
                 mouse_hover_tips: self.mouse_hover_tips,
                 dimmed: frame_is_dimmed,
@@ -480,6 +514,9 @@ impl<'a> PaneContentsAndUi<'a> {
                 frame_geom_override: self.frame_geom_override,
                 stack_list_entry,
                 blank_title: self.blank_title,
+                pane_handle,
+                pane_note,
+                top_only_frames: self.top_only_frames,
                 mouse_scroll_resize: self.mouse_scroll_resize,
                 mouse_hover_tips: self.mouse_hover_tips,
                 dimmed: frame_is_dimmed,
@@ -523,6 +560,9 @@ impl<'a> PaneContentsAndUi<'a> {
         pane_is_on_top_of_stack: bool,
         pane_is_on_bottom_of_stack: bool,
     ) {
+        if self.top_only_frames {
+            return;
+        }
         let color = self.frame_color(client_id, client_mode, session_is_mirrored);
         let pane_is_floating = false;
         boundaries.add_rect(

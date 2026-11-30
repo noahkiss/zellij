@@ -1401,6 +1401,11 @@ impl SessionMetaData {
                 ));
             let _ = self
                 .senders
+                .send_to_screen(ScreenInstruction::SetPaneFrameHandle(
+                    new_config.options.pane_frame_handle.unwrap_or(true),
+                ));
+            let _ = self
+                .senders
                 .send_to_screen(ScreenInstruction::SetModeHintsWhenBarsHidden(
                     new_config
                         .options

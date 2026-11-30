@@ -473,6 +473,7 @@ pub enum ScreenContext {
     ShowBars,
     HideBarByPaneId,
     SetHiddenBarsNotification,
+    SetPaneFrameHandle,
     SetModeHintsWhenBarsHidden,
     SetGraphemeClusters,
     GetSessionPreview,

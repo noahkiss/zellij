@@ -39,6 +39,7 @@ fn pane_frame_style_text(style: &PaneFrameStyle) -> String {
         PaneFrameStyle::Full => "full",
         PaneFrameStyle::Titles => "titles",
         PaneFrameStyle::None => "none",
+        PaneFrameStyle::TopOnly => "top_only",
     }
     .to_owned()
 }
@@ -180,6 +181,7 @@ fn option_values(options: &Options, values: &mut BTreeMap<SettingKey, Option<Str
         bars_hidden_on_start,
         hidden_bars_notification,
         mode_hints_when_bars_hidden,
+        pane_frame_handle: _,
     } = options;
     let entries = [
         (SettingKey::SimplifiedUi, display_text(simplified_ui)),

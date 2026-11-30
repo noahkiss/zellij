@@ -3263,96 +3263,7 @@ macro_rules! kdl_get_int_entry {
     };
 }
 
-impl Options {
-    pub fn from_kdl(kdl_options: &KdlDocument) -> Result<Self, ConfigError> {
-        let on_force_close =
-            match kdl_property_first_arg_as_string_or_error!(kdl_options, "on_force_close") {
-                Some((string, entry)) => Some(OnForceClose::from_str(string).map_err(|_| {
-                    kdl_parsing_error!(
-                        format!("Invalid value for on_force_close: '{}'", string),
-                        entry
-                    )
-                })?),
-                None => None,
-            };
-        let simplified_ui =
-            kdl_property_first_arg_as_bool_or_error!(kdl_options, "simplified_ui").map(|(v, _)| v);
-        let default_shell =
-            kdl_property_first_arg_as_string_or_error!(kdl_options, "default_shell")
-                .map(|(string, _entry)| PathBuf::from(string));
-        let default_cwd = kdl_property_first_arg_as_string_or_error!(kdl_options, "default_cwd")
-            .map(|(string, _entry)| PathBuf::from(string));
-        let pane_frames =
-            kdl_property_first_arg_as_bool_or_error!(kdl_options, "pane_frames").map(|(v, _)| v);
-        let pane_frame_style =
-            match kdl_property_first_arg_as_string_or_error!(kdl_options, "pane_frame_style") {
-                Some((string, entry)) => Some(PaneFrameStyle::from_str(string).map_err(|_| {
-                    kdl_parsing_error!(
-                        format!("Invalid value for pane_frame_style: '{}'", string),
-                        entry
-                    )
-                })?),
-                None => None,
-            };
-        let auto_layout =
-            kdl_property_first_arg_as_bool_or_error!(kdl_options, "auto_layout").map(|(v, _)| v);
-        let theme = kdl_property_first_arg_as_string_or_error!(kdl_options, "theme")
-            .map(|(theme, _entry)| theme.to_string());
-        let theme_dark = kdl_property_first_arg_as_string_or_error!(kdl_options, "theme_dark")
-            .map(|(theme, _entry)| theme.to_string());
-        let theme_light = kdl_property_first_arg_as_string_or_error!(kdl_options, "theme_light")
-            .map(|(theme, _entry)| theme.to_string());
-        let explicit_theme_hue =
-            match kdl_property_first_arg_as_string_or_error!(kdl_options, "explicit_theme_hue") {
-                Some((string, entry)) => Some(ThemeHue::from_str(string).map_err(|_| {
-                    kdl_parsing_error!(
-                        format!("Invalid value for explicit_theme_hue: '{}'", string),
-                        entry
-                    )
-                })?),
-                None => None,
-            };
-        let default_mode =
-            match kdl_property_first_arg_as_string_or_error!(kdl_options, "default_mode") {
-                Some((string, entry)) => Some(InputMode::from_str(string).map_err(|_| {
-                    kdl_parsing_error!(format!("Invalid input mode: '{}'", string), entry)
-                })?),
-                None => None,
-            };
-        let default_layout =
-            kdl_property_first_arg_as_string_or_error!(kdl_options, "default_layout")
-                .map(|(string, _entry)| PathBuf::from(string));
-        let layout_dir = kdl_property_first_arg_as_string_or_error!(kdl_options, "layout_dir")
-            .map(|(string, _entry)| PathBuf::from(string));
-        let theme_dir = kdl_property_first_arg_as_string_or_error!(kdl_options, "theme_dir")
-            .map(|(string, _entry)| PathBuf::from(string));
-        let keybinds_dir = kdl_property_first_arg_as_string_or_error!(kdl_options, "keybinds_dir")
-            .map(|(string, _entry)| PathBuf::from(string));
-        let mouse_mode =
-            kdl_property_first_arg_as_bool_or_error!(kdl_options, "mouse_mode").map(|(v, _)| v);
-        let scroll_buffer_size =
-            kdl_property_first_arg_as_i64_or_error!(kdl_options, "scroll_buffer_size")
-                .map(|(scroll_buffer_size, _entry)| scroll_buffer_size as usize);
-        let copy_command = kdl_property_first_arg_as_string_or_error!(kdl_options, "copy_command")
-            .map(|(copy_command, _entry)| copy_command.to_string());
-        let copy_clipboard =
-            match kdl_property_first_arg_as_string_or_error!(kdl_options, "copy_clipboard") {
-                Some((string, entry)) => Some(Clipboard::from_str(string).map_err(|_| {
-                    kdl_parsing_error!(
-                        format!("Invalid value for copy_clipboard: '{}'", string),
-                        entry
-                    )
-                })?),
-                None => None,
-            };
-        let copy_on_select =
-            kdl_property_first_arg_as_bool_or_error!(kdl_options, "copy_on_select").map(|(v, _)| v);
-        let osc8_hyperlinks =
-            kdl_property_first_arg_as_bool_or_error!(kdl_options, "osc8_hyperlinks")
-                .map(|(v, _)| v);
-        let scrollback_editor =
-            kdl_property_first_arg_as_string_or_error!(kdl_options, "scrollback_editor")
-                .map(|(string, _entry)| PathBuf::from(string));
+    "pane_frame_handle",
         let mirror_session =
             kdl_property_first_arg_as_bool_or_error!(kdl_options, "mirror_session").map(|(v, _)| v);
         let session_name = kdl_property_first_arg_as_string_or_error!(kdl_options, "session_name")
@@ -3369,6 +3280,9 @@ impl Options {
         let scrollback_lines_to_serialize =
             kdl_property_first_arg_as_i64_or_error!(kdl_options, "scrollback_lines_to_serialize")
                 .map(|(v, _)| v as usize);
+        let pane_frame_handle =
+            kdl_property_first_arg_as_bool_or_error!(kdl_options, "pane_frame_handle")
+                .map(|(v, _)| v);
         let styled_underlines =
             kdl_property_first_arg_as_bool_or_error!(kdl_options, "styled_underlines")
                 .map(|(v, _)| v);
@@ -3664,6 +3578,7 @@ impl Options {
             bars_hidden_on_start,
             hidden_bars_notification,
             mode_hints_when_bars_hidden,
+            pane_frame_handle,
         })
     }
     pub fn from_string(stringified_keybindings: &String) -> Result<Self, ConfigError> {
@@ -5816,6 +5731,11 @@ impl Options {
         }
         if let Some(keybinds_dir) = self.keybinds_dir_to_kdl(add_comments) {
             nodes.push(keybinds_dir);
+        }
+        if let Some(shown) = self.pane_frame_handle {
+            let mut node = KdlNode::new("pane_frame_handle");
+            node.push(KdlValue::Bool(shown));
+            nodes.push(node);
         }
         if let Some(mouse_mode) = self.mouse_mode_to_kdl(add_comments) {
             nodes.push(mouse_mode);
@@ -11805,3 +11725,13 @@ fn the_default_config_offers_to_hide_and_show_bars_in_the_right_click_menu() {
         &ContextMenuAction::Action(Action::ShowBars)
     ));
 }
+#[test]
+fn pane_frame_handle_config_roundtrips_and_defaults_on() {
+    assert_eq!(Options::default().pane_frame_handle.unwrap_or(true), true);
+    let config = Config::from_kdl("pane_frame_handle false", None).unwrap();
+    assert_eq!(config.options.pane_frame_handle, Some(false));
+    let restored = Config::from_kdl(&config.to_string(false), None).unwrap();
+    assert_eq!(restored.options.pane_frame_handle, Some(false));
+    assert!(Config::from_kdl("pane_frame_handle \"no\"", None).is_err());
+}
+
