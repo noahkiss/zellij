@@ -999,6 +999,9 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                     payload: msg.payload,
                 })
             },
+            Some(server_to_client_msg::Message::ForkSessionEvent(msg)) => {
+                Ok(ServerToClientMsg::ForkSessionEvent { line: msg.line })
+            },
             Some(server_to_client_msg::Message::SessionEvent(msg)) => {
                 Ok(ServerToClientMsg::SessionEvent { json: msg.json })
             },
