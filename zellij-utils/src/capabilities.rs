@@ -122,6 +122,8 @@ pub const CAPABILITIES: &[&str] = &[
     // zellij_message_agent, with zellij_send kept as its old name; anthropic/alwaysLoad on it
     // and zellij_overview; the routing rule on line 1 of the MCP instructions
     "mcp-message-agent",
+    // zellij_overview scope=tabs: per tab its main pane and project, about ten fields per pane
+    "mcp-tab-summaries",
 ];
 
 /// The version, split into the parts that can actually be compared.

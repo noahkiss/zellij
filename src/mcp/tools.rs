@@ -113,7 +113,10 @@ pub const TOOLS: &[ToolSpec] = &[
         // asks the machine with `ls`. One entry promised the pane columns for all three
         reports: &["action list-panes", "action list-agents", "list-sessions"],
         tips: "Call this before zellij_create: a pane you already own is cheaper than a new one, \
-               and its handle is in this answer. scope=agents narrows the same walk to the panes \
+               and its handle is in this answer. scope=tabs is the short view: per tab its main \
+               pane, cwd, host and project (the folder of the nearest .git), and per pane what \
+               runs, the agent, state, state_msg, title, command_state, cwd, output_age_s and \
+               note. scope=agents narrows the same walk to the panes \
                running claude, opencode, codex, pi or agy, each with a live name (Claude only for now), \
                a self marker and the harness's own session id where \
                it exports one, the state it reports (state, state_kind, state_msg) and how many \
@@ -132,11 +135,11 @@ pub const TOOLS: &[ToolSpec] = &[
             SESSION,
             ParamSpec {
                 name: "scope",
-                kind: ParamKind::Enum(&["panes", "agents", "my_agents", "sessions", "fleet"]),
+                kind: ParamKind::Enum(&["panes", "tabs", "agents", "my_agents", "sessions", "fleet"]),
                 required: false,
                 from: None,
-                describe: "What to list: every pane of the session, only the panes running a \
-                           coding agent, only the agents in your own tab, the sessions on \
+                describe: "What to list: every pane of the session, a short summary per tab, \
+                           only the panes running a coding agent, only the agents in your own tab, the sessions on \
                            this machine, or every agent on this machine and every remote host.",
                 default: Some("panes"),
             },

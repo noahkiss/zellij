@@ -244,6 +244,9 @@ pub struct Plan {
     /// `zellij_overview` with `scope: agents` or `my_agents`: how the agent list is shaped before
     /// it is returned. `None` for every other call.
     pub agents: Option<AgentsView>,
+    /// `zellij_overview` with `scope: tabs`: the agent list joined into the pane list. `None` for
+    /// every other call.
+    pub tabs: Option<super::summary::TabsView>,
 }
 
 /// How much of an agent's command line `zellij_overview` returns. Enough to tell agents apart.
@@ -304,6 +307,7 @@ impl From<Call> for Plan {
             call,
             created: None,
             agents: None,
+            tabs: None,
         }
     }
 }
@@ -595,6 +599,19 @@ async fn plan_in(
                 call,
                 created: None,
                 agents: Some(AgentsView { only_tab }),
+                tabs: None,
+            });
+        }
+        if scope == "tabs" {
+            let mut agents = args.clone();
+            agents.insert("scope".to_owned(), Value::from("agents"));
+            let agents_argv = argv_in(tool, &agents, ambient_session, env, None)?;
+            let call = Call::One(argv_in(tool, args, ambient_session, env, None)?);
+            return Ok(Plan {
+                call,
+                created: None,
+                agents: None,
+                tabs: Some(super::summary::TabsView { agents_argv }),
             });
         }
     }
@@ -613,6 +630,7 @@ async fn plan_in(
             call,
             created,
             agents: None,
+            tabs: None,
         });
     }
     let (tab, placement) = agent_tab(env, own_session, target, target_session.as_deref()).await;
@@ -623,6 +641,7 @@ async fn plan_in(
             call,
             created,
             agents: None,
+            tabs: None,
         });
     }
     let rename = pane_name(&read).map(|name| RenameAfter {
@@ -634,6 +653,7 @@ async fn plan_in(
         call,
         created,
         agents: None,
+        tabs: None,
     })
 }
 
@@ -930,7 +950,7 @@ fn argv_in(
                 "list-agents".to_owned(),
                 "--json".to_owned(),
             ])),
-            "panes" => {
+            "panes" | "tabs" => {
                 let mut rest = vec![
                     "action".to_owned(),
                     "list-panes".to_owned(),
@@ -942,7 +962,7 @@ fn argv_in(
                 Ok(scoped(rest))
             },
             other => Err(format!(
-                "`scope` must be panes, agents, my_agents, sessions or fleet, not `{}`.",
+                "`scope` must be panes, tabs, agents, my_agents, sessions or fleet, not `{}`.",
                 other
             )),
         },
@@ -1591,6 +1611,32 @@ mod tests {
             json!({"pane": "3", "last_reply": true, "full": true})
         )
         .contains("without full or ansi"));
+    }
+
+    #[tokio::test]
+    async fn the_tab_summary_lists_the_panes_and_joins_the_agents_of_the_same_session() {
+        let plan = plan_in(
+            "zellij_overview",
+            &args(json!({"scope": "tabs", "include_hidden": true})),
+            Some("work"),
+            &a_shell_env(),
+            &Target::Local,
+        )
+        .await
+        .ok()
+        .unwrap();
+        let Call::One(argv) = plan.call else {
+            panic!("not one command");
+        };
+        assert_eq!(argv.join(" "), "-s work action list-panes --json --all");
+        assert!(
+            plan.agents.is_none(),
+            "the agent view would regroup the answer"
+        );
+        assert_eq!(
+            plan.tabs.expect("a tab view").agents_argv.join(" "),
+            "-s work action list-agents --json"
+        );
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ mod fleet;
 pub mod invoke;
 pub mod remote;
 pub mod send;
+mod summary;
 pub mod tools;
 
 use std::future::Future;
@@ -218,6 +219,23 @@ impl ZellijMcp {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_millis() as u64);
             if let Some(shaped) = view.shape(&outcome.stdout, now_ms) {
+                outcome.stdout = shaped;
+            }
+        }
+        if let (Some(view), false) = (&plan.tabs, outcome.is_error()) {
+            let agents = match invoke::run_on(&target, &view.agents_argv).await {
+                Ok(agents) if !agents.is_error() => Some(agents.stdout),
+                _ => None,
+            };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+            // this server can look for `.git` only on its own machine
+            let local = !target.is_remote();
+            let mut project_of = |cwd: &str| local.then(|| summary::git_project(cwd)).flatten();
+            if let Some(shaped) =
+                summary::shape(&outcome.stdout, agents.as_deref(), now_ms, &mut project_of)
+            {
                 outcome.stdout = shaped;
             }
         }

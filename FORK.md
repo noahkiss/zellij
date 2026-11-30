@@ -10453,6 +10453,53 @@ first line; both names listed, the old one answering as the new; `_meta` on exac
 every description under 4,096. MCP and message text only; no contract change.
 Capability: `mcp-message-agent`.
 
+### `zellij_overview scope=tabs`: a short summary per tab
+
+```text
+zellij_overview {"scope": "tabs"}
+```
+
+`scope=panes` hands back every `list-panes --json` row, about fifty keys a pane. A caller that is
+choosing a tab or an agent wants a dozen. `scope=tabs` answers `{tabs: [...]}`, one entry per tab
+in tab order, grouped by `tab_id`:
+
+```json
+{"tab": "docs", "tab_id": 1, "main": "sunny-otter", "cwd": "/srv/work/handbook/guides",
+ "host": "boxa", "project": "handbook",
+ "panes": [
+   {"handle": "sunny-otter", "runs": "claude", "agent": "docs-a", "state": "working",
+    "state_msg": "Editing chapter 3", "message_to": "docs-a", "title": "Style pass",
+    "cwd": "/srv/work/handbook/guides", "host": "boxa", "project": "handbook",
+    "output_age_s": 7, "note": "reviewing the style guide"},
+   {"handle": "quiet-heron", "runs": "zsh", "command_state": "prompt", "title": "zsh",
+    "cwd": "/srv/work/handbook", "host": "boxa", "project": "handbook", "output_age_s": 40}]}
+```
+
+- **The join.** The server runs `list-panes --json` (with `--all` for `include_hidden`) and
+  `list-agents --json` in the same session, and joins them on the handle. The agent row wins for
+  `state` and `state_msg` and alone gives `message_to`; the pane row answers for the rest. When
+  `list-agents` fails, the pane rows still answer and the summary carries `agents_unread: true`.
+- **`runs`** is the agent's kind, or else the command a shell is running, the terminal command or
+  the pane command, with the program's directory taken off. `agent` is the agent's name, empty
+  when it has none yet.
+- **`project`** is the folder name of the nearest ancestor of the cwd that holds `.git`, a file or a
+  directory; a worktree is its own project. A cwd in no repo has none. The server looks only on its
+  own machine: a `host/session` call, or a cwd that `command_state_detail` marks not local, has
+  none.
+- **The main pane** is the tab's agent pane when it has exactly one, and otherwise its first pane
+  by (`pane_y`, `pane_x`). Not the focused pane, which only a connected client has, and not the
+  largest, which flips with a stack. The tab's `main`, `cwd`, `host` and `project` are that pane's.
+- **Bounded.** Plugin panes are left out. Free text (title, state message, note, command) is folded
+  and cut to 100 chars; a path and `message_to` are never cut. An empty field is left out. At
+  most 120 panes are listed, and `omitted_panes` counts the rest.
+
+`src/mcp/summary.rs` (the shaper and the `.git` lookup), `src/mcp/invoke.rs` (the `tabs` plan),
+`src/mcp/mod.rs`, `src/mcp/tools.rs`. Tests: an invented tab whose agent pane is in a repo named
+`handbook`, a pane in no repo, a pane with no agent, the main-pane choice, a non-local cwd, 500
+oversized panes staying bounded, and the `.git` lookup through a file and a directory. MCP layer
+only: no CLI, plugin API or contract change, so a program polling the CLI pays nothing.
+Capability: `mcp-tab-summaries`.
+
 ## Assessed and deliberately not built
 
 - **An HTTP/WS API on the embedded web server.** Everything it would have exposed already ships
