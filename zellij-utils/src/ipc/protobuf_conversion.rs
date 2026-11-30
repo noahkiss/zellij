@@ -10,7 +10,8 @@ use crate::{
         ClipboardPasteSupportMsg, ColorRegistersMsg, ConfigFileUpdatedMsg, ConnStatusMsg,
         ConnectedMsg, DesktopNotificationResponseMsg, DetachSessionMsg, EmitNestedSessionFrameMsg,
         ExitMsg, ExitReason as ProtoExitReason, FailedToStartWebServerMsg, FirstClientConnectedMsg,
-        FontFamiliesMsg, ForegroundColorMsg, ForwardQueryToHostMsg, ForwardedReplyFromHostMsg,
+        FontFamiliesMsg, ForegroundColorMsg, ForkSessionEventMsg, ForkSubscribeToSessionEventsMsg,
+        ForwardQueryToHostMsg, ForwardedReplyFromHostMsg,
         HostProgramStatus as ProtoHostProgramStatus, HostProgramStatusMsg,
         HostTerminalFocusChangedMsg, HostTerminalThemeChangedMsg,
         HostTerminalThemeIndication as ProtoHostTerminalThemeIndication, HostThemeModeMsg,
@@ -260,6 +261,11 @@ impl From<ClientToServerMsg> for ProtoClientToServerMsg {
                 client_to_server_msg::Message::AdoptSessionHistory(AdoptSessionHistoryMsg {
                     history: Some(history.into()),
                 })
+            },
+            ClientToServerMsg::SubscribeToSessionEvents { agents_only } => {
+                client_to_server_msg::Message::ForkSubscribeToSessionEvents(
+                    ForkSubscribeToSessionEventsMsg { agents_only },
+                )
             },
             ClientToServerMsg::SubscribeToEvents { filter } => {
                 client_to_server_msg::Message::SubscribeToEvents(SubscribeToEventsMsg {
@@ -518,6 +524,11 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     history: msg.history.map(Into::into).unwrap_or_default(),
                 })
             },
+            Some(client_to_server_msg::Message::ForkSubscribeToSessionEvents(msg)) => {
+                Ok(ClientToServerMsg::SubscribeToSessionEvents {
+                    agents_only: msg.agents_only,
+                })
+            },
             Some(client_to_server_msg::Message::SubscribeToEvents(msg)) => {
                 let event_types = msg
                     .event_types
@@ -680,6 +691,9 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
             },
             ServerToClientMsg::PaneMirror { payload } => {
                 server_to_client_msg::Message::PaneMirror(ServerPaneMirrorMsg { payload })
+            },
+            ServerToClientMsg::ForkSessionEvent { line } => {
+                server_to_client_msg::Message::ForkSessionEvent(ForkSessionEventMsg { line })
             },
             ServerToClientMsg::SessionEvent { json } => {
                 server_to_client_msg::Message::SessionEvent(SessionEventMsg { json })

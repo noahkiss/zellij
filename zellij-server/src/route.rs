@@ -4597,6 +4597,17 @@ pub(crate) fn route_thread_main(
                                 retry_queue
                             );
                         },
+                        ClientToServerMsg::SubscribeToSessionEvents { agents_only } => {
+                            let _ = send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::SubscribeToSessionEvents {
+                                    client_id,
+                                    agents_only,
+                                },
+                                instruction,
+                                retry_queue
+                            );
+                        },
                         ClientToServerMsg::SubscribeToEvents { ref filter } => {
                             let _ = send_to_screen_or_retry_queue!(
                                 senders,

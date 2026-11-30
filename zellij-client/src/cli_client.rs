@@ -1524,6 +1524,126 @@ fn last_reply_of(
     })
 }
 
+/// How long a session event stream waits for its `hello` before calling the server too old. A
+/// server that predates the stream ignores the subscription it does not know, and says nothing.
+const SESSION_EVENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How a session event stream ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionEventStreamEnd {
+    /// The reader closed the pipe: the way a watch is meant to end.
+    ReaderGone,
+    /// The session went away, or stopped answering.
+    ServerGone(String),
+    /// The server never said hello: it predates the stream.
+    NoStream(String),
+}
+
+/// Open a session event stream and hand every line to `print`, until the reader or the server
+/// goes. `print` returns false when its reader has gone.
+fn run_session_event_stream(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+    print: &mut dyn FnMut(&str) -> bool,
+) -> SessionEventStreamEnd {
+    let socket = match socket_for(session_name) {
+        Ok(socket) => socket,
+        Err(message) => return SessionEventStreamEnd::ServerGone(message),
+    };
+    if let Err(e) = os_input.connect_to_server(&socket) {
+        return SessionEventStreamEnd::ServerGone(e.to_string());
+    }
+    os_input.send_to_server(ClientToServerMsg::SubscribeToSessionEvents { agents_only: false });
+    let (sender, messages) = mpsc::channel();
+    let reader = os_input.box_clone();
+    std::thread::spawn(move || {
+        while let Some((message, _)) = reader.recv_from_server() {
+            if sender.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let own_build_id = zellij_utils::session_lifecycle::own_executable()
+        .and_then(|identity| identity.build_id)
+        .map(|id| {
+            id.iter()
+                .map(|byte| format!("{:02x}", byte))
+                .collect::<String>()
+        });
+    let end = session_event_stream_loop(&messages, session_name, own_build_id, print);
+    os_input.send_to_server(ClientToServerMsg::ClientExited);
+    end
+}
+
+fn session_event_stream_loop(
+    messages: &mpsc::Receiver<ServerToClientMsg>,
+    session_name: &str,
+    own_build_id: Option<String>,
+    print: &mut dyn FnMut(&str) -> bool,
+) -> SessionEventStreamEnd {
+    let started = Instant::now();
+    let mut said_hello = false;
+    let gone = || {
+        SessionEventStreamEnd::ServerGone(format!(
+            "Session '{}' went away while it was being watched.",
+            session_name
+        ))
+    };
+    loop {
+        if !said_hello && started.elapsed() >= SESSION_EVENT_HELLO_TIMEOUT {
+            return SessionEventStreamEnd::NoStream(format!(
+                "Session '{}' did not start an event stream: its server predates `zellij action \
+                 watch`. Restart the session on this build to watch it.",
+                session_name
+            ));
+        }
+        match messages.recv_timeout(Duration::from_millis(500)) {
+            Ok(ServerToClientMsg::ForkSessionEvent { line }) => {
+                let line = if said_hello {
+                    line
+                } else {
+                    said_hello = true;
+                    zellij_utils::event_stream::with_server_build(&line, own_build_id.as_deref())
+                };
+                if !print(&line) {
+                    return SessionEventStreamEnd::ReaderGone;
+                }
+            },
+            Ok(ServerToClientMsg::Exit { .. }) => return gone(),
+            Ok(ServerToClientMsg::LogError { lines }) => {
+                return SessionEventStreamEnd::ServerGone(lines.join("\n"))
+            },
+            Ok(_) => {},
+            Err(RecvTimeoutError::Timeout) => {
+                if zellij_utils::event_stream::stdout_reader_gone() {
+                    return SessionEventStreamEnd::ReaderGone;
+                }
+            },
+            Err(RecvTimeoutError::Disconnected) => return gone(),
+        }
+    }
+}
+
+/// Print one line and flush it, so a reader sees each change as it lands. False when the reader
+/// has gone.
+fn print_stream_line(line: &str) -> bool {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    writeln!(out, "{}", line).is_ok() && out.flush().is_ok()
+}
+
+/// `zellij action watch`: every line of the session's event stream, until the reader stops
+/// reading (exit 0) or the session goes (exit 2).
+pub fn start_watch_client(os_input: Box<dyn ClientOsApi>, session_name: &str) -> i32 {
+    match run_session_event_stream(os_input, session_name, &mut print_stream_line) {
+        SessionEventStreamEnd::ReaderGone => 0,
+        SessionEventStreamEnd::ServerGone(message) | SessionEventStreamEnd::NoStream(message) => {
+            eprintln!("{}", message);
+            2
+        },
+    }
+}
+
 /// What one question got, on a connection that is about to be asked another.
 ///
 /// The session answers a CLI message with its report and then, from the bottom of its route loop,
@@ -3196,35 +3316,179 @@ pub fn start_events_client(
         process::exit(1);
     }
 
+    // fork: the initial state is always asked for, and dropped here when the caller declined it.
+    // It is the server's first answer, so a server too old to know the subscription is told
+    // apart from a quiet session by its silence, instead of waiting forever
     os_input.send_to_server(ClientToServerMsg::SubscribeToEvents {
         filter: CliEventFilter {
             event_types: events_cli.event_types,
             pane_ids,
             tab_ids: events_cli.tab_id,
-            initial_state: !events_cli.no_initial_state,
+            initial_state: true,
         },
     });
 
-    let mut stdout = os_input.get_stdout_writer();
-
-    loop {
-        match os_input.recv_from_server() {
-            Some((ServerToClientMsg::SessionEvent { json }, _)) => {
-                if writeln!(stdout, "{}", json).is_err() || stdout.flush().is_err() {
-                    break;
-                }
-            },
-            Some((ServerToClientMsg::Exit { .. }, _)) => break,
-            Some((ServerToClientMsg::LogError { lines }, _)) => {
-                for line in lines {
-                    eprintln!("{}", line);
-                }
-                process::exit(2);
-            },
-            None => break,
-            _ => {},
+    let (sender, messages) = mpsc::channel();
+    let reader = os_input.box_clone();
+    std::thread::spawn(move || {
+        while let Some((message, _)) = reader.recv_from_server() {
+            if sender.send(message).is_err() {
+                break;
+            }
         }
+    });
+    let mut stdout = os_input.get_stdout_writer();
+    let end = events_stream_loop(
+        &messages,
+        session_name,
+        !events_cli.no_initial_state,
+        SESSION_EVENT_HELLO_TIMEOUT,
+        &mut |json| writeln!(stdout, "{}", json).is_ok() && stdout.flush().is_ok(),
+    );
+    match end {
+        EventsStreamEnd::Done => {},
+        EventsStreamEnd::NoStream(message) => {
+            eprintln!("{}", message);
+            process::exit(2);
+        },
+        EventsStreamEnd::Error(lines) => {
+            for line in lines {
+                eprintln!("{}", line);
+            }
+            process::exit(2);
+        },
     }
 
     os_input.send_to_server(ClientToServerMsg::ClientExited);
+}
+
+/// fork: how a `zellij events` stream ended.
+#[derive(Debug, PartialEq, Eq)]
+enum EventsStreamEnd {
+    /// The reader or the session went away.
+    Done,
+    /// The server sent no initial state in time: it predates `zellij events`.
+    NoStream(String),
+    /// The server refused the subscription.
+    Error(Vec<String>),
+}
+
+/// fork: print each session event until the stream ends. The first event is the initial state;
+/// it is printed only when asked for, and a server that sends nothing within `hello_timeout` is
+/// called too old.
+fn events_stream_loop(
+    messages: &mpsc::Receiver<ServerToClientMsg>,
+    session_name: &str,
+    print_initial_state: bool,
+    hello_timeout: Duration,
+    print: &mut dyn FnMut(&str) -> bool,
+) -> EventsStreamEnd {
+    let hello_deadline = Instant::now() + hello_timeout;
+    let mut said_hello = false;
+    loop {
+        let message = if said_hello {
+            messages.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            messages.recv_timeout(hello_deadline.saturating_duration_since(Instant::now()))
+        };
+        match message {
+            Ok(ServerToClientMsg::SessionEvent { json }) => {
+                let is_initial_state = !said_hello;
+                said_hello = true;
+                if is_initial_state && !print_initial_state {
+                    continue;
+                }
+                if !print(&json) {
+                    return EventsStreamEnd::Done;
+                }
+            },
+            Ok(ServerToClientMsg::Exit { .. }) => return EventsStreamEnd::Done,
+            Ok(ServerToClientMsg::LogError { lines }) => return EventsStreamEnd::Error(lines),
+            Ok(_) => {},
+            Err(RecvTimeoutError::Timeout) => {
+                return EventsStreamEnd::NoStream(format!(
+                    "Session '{}' did not start an event stream: its server predates `zellij \
+                     events`. Restart the session on this build to stream its events.",
+                    session_name
+                ))
+            },
+            Err(RecvTimeoutError::Disconnected) => return EventsStreamEnd::Done,
+        }
+    }
+}
+
+#[cfg(test)]
+mod events_stream_tests {
+    use super::*;
+
+    fn event(json: &str) -> ServerToClientMsg {
+        ServerToClientMsg::SessionEvent {
+            json: json.to_owned(),
+        }
+    }
+
+    fn run(
+        messages: &mpsc::Receiver<ServerToClientMsg>,
+        print_initial_state: bool,
+    ) -> (EventsStreamEnd, Vec<String>) {
+        let mut printed = vec![];
+        let end = events_stream_loop(
+            messages,
+            "work",
+            print_initial_state,
+            Duration::from_millis(50),
+            &mut |json| {
+                printed.push(json.to_owned());
+                true
+            },
+        );
+        (end, printed)
+    }
+
+    #[test]
+    fn a_server_that_never_answers_the_subscription_is_called_too_old() {
+        let (sender, messages) = mpsc::channel();
+        // every routed message is followed by this, whether the server understood it or not
+        sender.send(ServerToClientMsg::UnblockInputThread).unwrap();
+        let (end, printed) = run(&messages, true);
+        match end {
+            EventsStreamEnd::NoStream(message) => {
+                assert!(message.contains("'work'"), "{}", message);
+                assert!(message.contains("predates"), "{}", message);
+            },
+            other => panic!("expected NoStream, got {:?}", other),
+        }
+        assert!(printed.is_empty());
+        drop(sender);
+    }
+
+    #[test]
+    fn the_initial_state_is_dropped_when_it_was_not_asked_for() {
+        let (sender, messages) = mpsc::channel();
+        sender.send(event("initial")).unwrap();
+        sender.send(event("pane_focused")).unwrap();
+        drop(sender);
+        assert_eq!(
+            run(&messages, false),
+            (EventsStreamEnd::Done, vec!["pane_focused".to_owned()])
+        );
+    }
+
+    #[test]
+    fn the_initial_state_is_printed_when_asked_for_and_the_stream_outlives_the_hello_timeout() {
+        let (sender, messages) = mpsc::channel();
+        sender.send(event("initial")).unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            sender.send(event("tab_created")).unwrap();
+        });
+        assert_eq!(
+            run(&messages, true),
+            (
+                EventsStreamEnd::Done,
+                vec!["initial".to_owned(), "tab_created".to_owned()]
+            )
+        );
+        late.join().unwrap();
+    }
 }

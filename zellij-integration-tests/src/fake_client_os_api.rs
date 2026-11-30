@@ -57,6 +57,7 @@ fn server_message_name(msg: &ServerToClientMsg) -> String {
         ServerToClientMsg::HostTerminalThemeChanged { .. } => "HostTerminalThemeChanged",
         ServerToClientMsg::PaneMirror { .. } => "PaneMirror",
         ServerToClientMsg::PasteFromClipboard { .. } => "PasteFromClipboard",
+        ServerToClientMsg::ForkSessionEvent { .. } => "ForkSessionEvent",
     }
     .to_string()
 }

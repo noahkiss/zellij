@@ -492,6 +492,54 @@ pub(crate) fn stream_session_events(
     requested_session_name: Option<String>,
 ) {
     let session_name = session_to_subscribe_from_here(requested_session_name);
+    // fork: the same pane targets and stale-server check as `subscribe`
+    let mut events_cli = events_cli;
+    resolve_pane_targets(&mut events_cli.pane_id, &session_name);
+    zellij_utils::session_lifecycle::check_server_build(&session_name);
+    let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
+    zellij_client::cli_client::start_events_client(Box::new(os_input), &session_name, events_cli);
+}
+
+/// fork: turn every `--pane-id` of a stream into an id form, or exit: a malformed target exits 1,
+/// a target no live pane answers to exits 2.
+fn resolve_pane_targets(targets: &mut [String], session_name: &str) {
+    // `--pane-id` takes every form a pane answers to, here as everywhere else. The two id forms
+    // mean the same thing without asking anyone; a handle or a uuid names a pane only against the
+    // session's live panes, so it is resolved before the subscription goes out and the stream is
+    // opened on a pane id like it always was.
+    for target in targets.iter_mut() {
+        match target.parse::<PaneTarget>() {
+            // a string that names no pane in any form is malformed input: an error, exit 1
+            Err(malformed) => {
+                eprintln!("{}", malformed);
+                std::process::exit(1);
+            },
+            // an id form is the same pane in any session, so nothing is asked
+            Ok(PaneTarget::Id(_)) => continue,
+            Ok(_) => match zellij_client::cli_client::resolve_pane_target(
+                Box::new(get_os_input(
+                    zellij_client::os_input_output::get_cli_client_os_input,
+                )),
+                session_name,
+                target,
+            ) {
+                Ok(pane_id) => *target = pane_id.to_string(),
+                // a well-formed target no live pane answers to is a miss, exit 2
+                Err(message) => {
+                    eprintln!("{}", message);
+                    std::process::exit(2);
+                },
+            },
+        }
+    }
+}
+
+fn session_to_subscribe_from_here(requested_session_name: Option<String>) -> String {
+    match requested_session_name
+        .is_none()
+        .then(|| session_of_this_pane(PANE_SESSION_ENDED_EXIT_CODE))
+        .flatten()
+    {
         Some(session_name) => session_name,
         None => session_to_subscribe_to(requested_session_name),
     }
