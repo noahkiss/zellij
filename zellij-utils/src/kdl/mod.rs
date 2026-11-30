@@ -3600,6 +3600,7 @@ const KNOWN_TOP_LEVEL_NODES: &[&str] = &[
     "session_snapshot_limit",
     "session_up_resume",
     "show_release_notes",
+    "show_setup_screen",
     "show_startup_tips",
     "simplified_ui",
     "snapshot_dir",

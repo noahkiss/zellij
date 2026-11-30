@@ -70,6 +70,7 @@ impl Window {
             terminal_id: None,
             client_id: None,
             is_cli_client: false,
+            caller: Default::default(),
         });
     }
 
@@ -87,6 +88,7 @@ impl Window {
             terminal_id: None,
             client_id: None,
             is_cli_client: false,
+            caller: Default::default(),
         });
     }
 }

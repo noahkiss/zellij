@@ -4498,6 +4498,7 @@ pub fn send_cli_new_pane_action_with_cwd_and_no_command() {
         pty_receiver
     );
     let cli_new_pane_action = CliAction::NewPane {
+        ready: Default::default(),
         direction: None,
         command: vec![],
         plugin: None,
@@ -4522,8 +4523,12 @@ pub fn send_cli_new_pane_action_with_cwd_and_no_command() {
         block_until_exit_failure: false,
         block_until_exit: false,
         unblock_condition: None,
+        new_tab: None,
+        in_tab: None,
+        near: None,
         near_current_pane: false,
         no_focus: false,
+        focus: false,
         borderless: None,
         tab_id: None,
         border_style: None,
@@ -4542,8 +4547,11 @@ pub fn send_cli_new_pane_action_with_cwd_and_no_command() {
         );
     match spawned {
         Some(Some(TerminalAction::RunCommand(command))) => {
+            // fork: a command-less pane is a `NewShellPane`, whose route arm names the default
+            // shell itself (`default_shell_in_cwd`) instead of sending upstream's empty request
             assert!(
-                command.requests_default_shell(),
+                command.requests_default_shell()
+                    || command.command == crate::pty::get_default_shell(),
                 "the pane runs the default shell, not {:?}",
                 command.command
             );

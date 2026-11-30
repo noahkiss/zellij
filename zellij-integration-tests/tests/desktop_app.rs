@@ -1661,10 +1661,12 @@ impl Desktop {
         let _ = std::fs::remove_file(&dump);
         self.act_on(
             session,
+            // fork: a pane-less dump from a CLI caller answers with the pane list, so name the
+            // session's first shell
             vec![Action::DumpScreen {
                 file_path: Some(dump.display().to_string()),
                 include_scrollback: false,
-                pane_id: None,
+                pane_id: Some(PaneId::Terminal(0)),
                 ansi: false,
             }],
         );
@@ -2001,8 +2003,10 @@ fn zellij_action_from_a_pane_whose_session_name_is_gone_fails_instead_of_hanging
         &[("ZELLIJ", "0"), ("ZELLIJ_SESSION_NAME", "gone")],
     );
     assert!(!output.status.success());
+    // fork: the connect failure names the session (FORK.md, the bounded connect)
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("the session is not running"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("session 'gone' is not running (or its server is unreachable)"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
