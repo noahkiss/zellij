@@ -885,6 +885,13 @@ mod tests {
         // the same state reported again is not a change
         entry.program_status.as_mut().unwrap().at = 99;
         assert!(stream.advance(&look(&entry), 1_000_000).is_empty());
+        // fork: the working count alone is a change, as when a stale background record ages out
+        entry.program_status.as_mut().unwrap().working = 2;
+        assert_eq!(expect_change(&entry, &mut stream)["state_working"], 2);
+        entry.program_status.as_mut().unwrap().working = 0;
+        let line = expect_change(&entry, &mut stream);
+        assert_eq!(line["state"], "working");
+        assert!(line.get("state_working").is_none());
         // a pane moved to another tab is a change, with the new tab
         entry.pane_info.tab_id = 1;
         assert_eq!(expect_change(&entry, &mut stream)["tab_id"], 1);

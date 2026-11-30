@@ -76,6 +76,7 @@ pub const CAPABILITIES: &[&str] = &[
     "wait-agent-state", // action wait --for agent-idle|agent-waiting, input_since_state on list-panes --json
     "last-reply",       // action last-reply: an agent's last reply, from its transcript
     "session-drop-env", // session_restart_drop_env
+    "pane-env-drop",    // pane_env_drop: unset variables in every spawned pane, reload-aware
     "snapshot-dir-config", // snapshot_dir, session_snapshot_limit
     "session-service-config", // session_service, pin_exe
     "session-warnings", // Full Disk Access / superseded-build, on ModeInfo for a bar to badge
@@ -90,7 +91,14 @@ pub const CAPABILITIES: &[&str] = &[
     "program-status-working-count",
     // session down|restart refuse with exit 4 while an agent is working; --force overrides
     "session-agent-guard",
+    // session restart --when-idle/--deadline/--dry-run, the pre-flight, and the `restart` line
+    "session-restart-when-idle",
+    // the watchdog refreshes the pin from the installed build and restarts a clientless, idle
+    // session onto it; session_service { upgrade_restarts }
+    "session-upgrade-restarts",
     "agent-send-message",
+    // session_service { upgrade_restart_clientless_for }: the upgrade restart waits for a dwell
+    "upgrade-restart-clientless-for",
     "pane-frame-handle", // pane_frame_handle false: no handle on the frame
     // input_guard_ms, input_guard_typing: an agent's focus change holds the person's input
     "input-guard",
@@ -99,6 +107,10 @@ pub const CAPABILITIES: &[&str] = &[
     // session restart relaunches the agents it restores; --resume-agents, --no-resume-agents,
     // --quit-agents, session_service { restart_resume_agents }, kept launch flags on resume lines
     "restart-resume-agents",
+    // session_service { upgrade_restarts "idle" }: the watchdog restarts a session with clients
+    // attached once nobody has pressed a key for a while; idle_s on list-clients --json; a client
+    // a restart sends away reattaches
+    "upgrade-restarts-idle",
 ];
 
 /// The version, split into the parts that can actually be compared.

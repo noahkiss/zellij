@@ -21,21 +21,10 @@ path = "src/bin/zellij-terminal.rs"
 required-features = ["terminal"]
 
 [dependencies]
-zellij-client = { path = "zellij-client/", version = "0.46.1" }
-zellij-terminal = { path = "zellij-terminal/", version = "0.46.1", optional = true }
-zellij-server = { path = "zellij-server/", version = "0.46.1" }
-zellij-utils = { workspace = true }
-anyhow = { workspace = true }
-clap = { workspace = true }
-dialoguer = { workspace = true }
-humantime = { workspace = true }
-interprocess = { workspace = true }
-log = { workspace = true }
-miette = { workspace = true }
-names = { workspace = true }
-suggest = { workspace = true }
-thiserror = { workspace = true }
-isahc = { workspace = true }
+[target.'cfg(unix)'.dependencies]
+daemonize = { workspace = true }
+libc = { workspace = true }
+
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

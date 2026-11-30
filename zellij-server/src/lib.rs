@@ -1238,13 +1238,12 @@ impl SessionMetaData {
             self.send_terminal_settings_if_changed(client_id, &new_config);
             self.follow_keybinds_dir(&new_config);
             self.sync_pane_env(new_config.env.inner());
+            self.applied_env
+                .sync_drop(new_config.options.pane_env_drop.as_ref());
             let pane_env = self.applied_env.pane_env();
             let base_mode = new_config.options.default_mode.unwrap_or_default();
             let base_mode_changed = self
                 .session_configuration
-                .take_base_mode_change(client_id, base_mode);
-            if new_plugin_config.is_none() {
-                new_plugin_config = Some(new_config.plugins.clone());
             }
 
             self.default_shell = new_config.options.default_shell.as_ref().map(|shell| {
@@ -1598,21 +1597,27 @@ impl Drop for SessionMetaData {
         let _ = self.senders.send_to_screen(ScreenInstruction::Exit);
         let _ = self.senders.send_to_plugin(PluginInstruction::Exit);
         let _ = self.senders.send_to_pty_writer(PtyWriteInstruction::Exit);
-        let _ = self.senders.send_to_background_jobs(BackgroundJob::Exit);
-        if let Some(screen_thread) = self.screen_thread.take() {
-            let _ = screen_thread.join();
-        }
+        // pty before screen: dropping `Pty` is what signals the pane shells, and screen can take
+        // an unbounded amount of time to wind down (it is still being fed by panes that are alive
+        // until pty kills them). Joining screen first made the shells outlive the whole teardown.
         if let Some(pty_thread) = self.pty_thread.take() {
-            let _ = pty_thread.join();
+            join_or_give_up(pty_thread, "pty");
+        }
+        if let Some(screen_thread) = self.screen_thread.take() {
+            join_or_give_up(screen_thread, "screen");
         }
         if let Some(plugin_thread) = self.plugin_thread.take() {
-            let _ = plugin_thread.join();
+            join_or_give_up(plugin_thread, "plugin");
         }
         if let Some(pty_writer_thread) = self.pty_writer_thread.take() {
-            let _ = pty_writer_thread.join();
+            join_or_give_up(pty_writer_thread, "pty writer");
         }
+        // background jobs are told to exit only once the plugin thread has: a `web_request` or a
+        // `run_command` a plugin issues from its `BeforeClose` handler is dispatched from here, and
+        // told to exit alongside the others this thread was gone before the handler had run
+        let _ = self.senders.send_to_background_jobs(BackgroundJob::Exit);
         if let Some(background_jobs_thread) = self.background_jobs_thread.take() {
-            let _ = background_jobs_thread.join();
+            join_or_give_up(background_jobs_thread, "background jobs");
         }
     }
 }
@@ -1892,6 +1897,8 @@ impl SessionState {
 pub(crate) struct AppliedEnv {
     config: HashMap<String, String>,
     original_values: HashMap<String, Option<String>>,
+    // fork addition: `pane_env_drop`, the patterns unset in every new pane.
+    drop: Vec<String>,
 }
 
 impl AppliedEnv {
@@ -1916,10 +1923,14 @@ impl AppliedEnv {
         AppliedEnv {
             config: env.clone(),
             original_values,
+            drop: vec![],
         }
     }
     fn sync(&mut self, wanted: &HashMap<String, String>) {
         self.config = wanted.clone();
+    }
+    fn sync_drop(&mut self, patterns: Option<&Vec<String>>) {
+        self.drop = patterns.cloned().unwrap_or_default();
     }
     pub(crate) fn pane_env(&self) -> PaneEnv {
         let mut pane_env: PaneEnv = self
@@ -1931,7 +1942,28 @@ impl AppliedEnv {
         for (name, value) in &self.config {
             pane_env.insert(name.clone(), Some(value.clone()));
         }
+        for name in
+            self.names_to_drop(std::env::vars_os().filter_map(|(name, _)| name.into_string().ok()))
+        {
+            pane_env.insert(name, None);
+        }
         pane_env
+    }
+    // The server's own variables that `pane_env_drop` names. A name the config's `env {}` block
+    // sets is kept, because setting it is the more specific request. zellij's own `ZELLIJ*`
+    // variables are kept too: a pane without them cannot find its session.
+    fn names_to_drop(&self, server_env_names: impl Iterator<Item = String>) -> Vec<String> {
+        if self.drop.is_empty() {
+            return vec![];
+        }
+        let candidates: Vec<String> = server_env_names
+            .chain(self.original_values.keys().cloned())
+            .filter(|name| !self.config.contains_key(name) && !name.starts_with("ZELLIJ"))
+            .collect();
+        zellij_utils::session_lifecycle::env_vars_to_drop(
+            &self.drop,
+            candidates.iter().map(|name| name.as_str()),
+        )
     }
 }
 
@@ -2018,6 +2050,70 @@ mod env_sync_tests {
         applied.sync(&HashMap::new());
         assert_eq!(applied.pane_env().get(name), Some(&None));
     }
+
+    fn patterns(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn pane_env_drop_unsets_a_server_variable_in_new_panes_and_a_reload_changes_it() {
+        let exact = "NKMK_PANE_ENV_DROP_TEST_FPATH";
+        let prefixed = "NKMK_PANE_ENV_DROP_TEST_PREFIX_ONE";
+        let kept = "NKMK_PANE_ENV_DROP_TEST_KEPT";
+        std::env::set_var(exact, "stale");
+        std::env::set_var(prefixed, "stale");
+        std::env::set_var(kept, "fine");
+        let mut applied = AppliedEnv::default();
+        assert_eq!(applied.pane_env().get(exact), None);
+
+        applied.sync_drop(Some(&patterns(&[
+            exact,
+            "NKMK_PANE_ENV_DROP_TEST_PREFIX_*",
+        ])));
+        let pane_env = applied.pane_env();
+        assert_eq!(pane_env.get(exact), Some(&None));
+        assert_eq!(pane_env.get(prefixed), Some(&None));
+        assert_eq!(pane_env.get(kept), None);
+        assert_eq!(std::env::var(exact).unwrap(), "stale");
+
+        applied.sync_drop(None);
+        assert_eq!(applied.pane_env().get(exact), None);
+        for name in [exact, prefixed, kept] {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn pane_env_drop_keeps_what_the_config_sets_and_zellijs_own_variables() {
+        let set_and_dropped = "NKMK_PANE_ENV_DROP_TEST_SET";
+        let own = "ZELLIJ_NKMK_PANE_ENV_DROP_TEST";
+        std::env::set_var(set_and_dropped, "from the shell");
+        std::env::set_var(own, "session");
+        let mut applied = AppliedEnv::default();
+        applied.sync(&wanted(&[(set_and_dropped, "from the config")]));
+        applied.sync_drop(Some(&patterns(&[set_and_dropped, "ZELLIJ*"])));
+        let pane_env = applied.pane_env();
+        assert_eq!(
+            pane_env.get(set_and_dropped),
+            Some(&Some("from the config".to_owned()))
+        );
+        assert_eq!(pane_env.get(own), None);
+        std::env::remove_var(set_and_dropped);
+        std::env::remove_var(own);
+    }
+
+    #[test]
+    fn pane_env_drop_wins_over_restoring_a_value_the_config_no_longer_sets() {
+        let name = "NKMK_PANE_ENV_DROP_TEST_RESTORED";
+        let mut before = HashMap::new();
+        before.insert(name.to_owned(), Some("earlier".to_owned()));
+        let mut applied = AppliedEnv::at_startup_with(&wanted(&[(name, "config")]), before);
+        applied.sync(&HashMap::new());
+        applied.sync_drop(Some(&patterns(&[name])));
+        assert_eq!(applied.pane_env().get(name), Some(&None));
+    }
+}
+
 #[cfg(test)]
 mod open_files_and_accept_tests {
     use super::*;
@@ -4391,8 +4487,7 @@ pub fn start_server_impl(
                             &cli_assets.config_file_path,
                         )
                     };
-                let created_from_welcome_screen = switch_context.startup_card
-                    == Some(zellij_utils::input::attention::StartupCard::Never);
+                let created_from_welcome_screen = creator_declined_onboarding(&switch_context);
                 let runtime_config_options = match &cli_assets.configuration_options {
                     Some(configuration_options) => {
                         config.options.merge(configuration_options.clone())
@@ -4563,6 +4658,9 @@ pub fn start_server_impl(
                     {
                         let should_focus_tab = tab_index == focused_tab_index;
                         let mut floating_panes_layout = floating_panes_layout.clone();
+                        if created_from_welcome_screen {
+                            floating_panes_layout.retain(|p| !is_setup_screen_pane(p));
+                        }
                         if should_focus_tab {
                             if let Some(pane) = onboarding_pane.take() {
                                 floating_panes_layout.push(pane);
@@ -4582,6 +4680,9 @@ pub fn start_server_impl(
                 } else {
                     let mut floating_panes =
                         layout.template.map(|t| t.1).clone().unwrap_or_default();
+                    if created_from_welcome_screen {
+                        floating_panes.retain(|p| !is_setup_screen_pane(p));
+                    }
                     if let Some(pane) = onboarding_pane.take() {
                         floating_panes.push(pane);
                     }
@@ -4935,7 +5036,9 @@ pub fn start_server_impl(
                             .send_to_plugin(PluginInstruction::RemoveClient(client_id));
                     }
                     if !session_state.read().unwrap().active_clients_are_connected() {
-                        *session_data.write().unwrap() = None;
+                        // the session itself is torn down after the loop, in the same order as
+                        // every other exit path -- dropping it here joined the session threads
+                        // while holding the write lock, which blocks every route thread
                         let client_ids_to_cleanup: Vec<ClientId> = session_state
                             .read()
                             .unwrap()
@@ -5949,8 +6052,38 @@ pub fn start_server_impl(
         }
     }
 
-    // Drop cached session data before exit.
-    *session_data.write().unwrap() = None;
+    // The accept loop is still running and will be until the process goes. Tell it to stop turning
+    // connections into clients: from here on there is nobody to serve them.
+    shutting_down.store(true, Ordering::Release);
+
+    // Nobody reads `to_server` past this point and it is bounded, so any thread that sends into it
+    // while winding down would block there forever and never reach its own exit — with the session
+    // threads joined below, that is a teardown that never finishes. Keep the channel drained. The
+    // panic hook holds a sender for the life of the process, so this thread is left detached
+    // rather than joined; it costs nothing and the process is about to go.
+    let _ = thread::Builder::new()
+        .name("server_teardown_drain".to_string())
+        .spawn(move || while server_receiver.recv().is_ok() {});
+
+    // Take the session out of the lock before dropping it. Its `Drop` joins every session thread,
+    // and doing that while holding the write lock blocks every route thread that touches it.
+    let session = take_session_within(&session_data, SESSION_LOCK_TIMEOUT);
+    drop(session);
+
+    // Archive after the last serialize and before the socket goes: the socket disappearing is what
+    // `delete-session` waits on, so a snapshot cut here is on disk before anything can delete the
+    // folder it was copied from.
+    if let Err(e) = archive_session_info(
+        &own_session_name,
+        SnapshotReason::Shutdown,
+        &snapshot_settings(),
+    ) {
+        log::error!(
+            "Failed to archive session {:?} on exit: {}",
+            own_session_name,
+            e
+        );
+    }
 
     server_socket.remove_on_exit();
     if delete_session_on_exit {
@@ -6149,6 +6282,11 @@ fn init_session(
     let default_keybinds: SharedKeybinds = Arc::new(config.keybinds.to_keybinds_vec());
     let live_view_captures = crate::pane_mirror::SharedLiveViewCaptures::default();
     let input_guards = crate::input_guard::SharedInputGuards::default();
+    let mut applied_env = AppliedEnv::at_startup(config.env.inner());
+    applied_env.sync_drop(config_options.pane_env_drop.as_ref());
+
+    let pty_thread = thread::Builder::new()
+        .name("pty".to_string())
         .spawn({
             let layout = layout.clone();
             let mut pty = Pty::new(
@@ -6405,6 +6543,31 @@ fn init_session(
         },
         config_file_path: cli_assets.config_file_path,
     }
+}
+
+/// Whether the creating client asked for no startup card. The welcome screen sends it, and so does
+/// the fork's `session up` (and the `restart` that ends in it): neither creator is a person meeting
+/// a new install, so neither may be shown the desktop-setup screen.
+fn creator_declined_onboarding(
+    switch_context: &zellij_utils::session_history::SwitchContext,
+) -> bool {
+    switch_context.startup_card == Some(zellij_utils::input::attention::StartupCard::Never)
+}
+
+/// The desktop-setup screen, as the server opens it or as a snapshot brings it back. A session
+/// serializes the pane like any other, so a snapshot taken while it was open restores it.
+fn is_setup_screen_pane(pane: &FloatingPaneLayout) -> bool {
+    let Some(Run::Plugin(plugin)) = &pane.run else {
+        return false;
+    };
+    let alias_configuration = match plugin {
+        RunPluginOrAlias::Alias(alias) => alias.configuration.clone(),
+        RunPluginOrAlias::RunPlugin(_) => None,
+    };
+    alias_configuration
+        .into_iter()
+        .chain(plugin.get_configuration())
+        .any(|c| c.inner().get("is_setup_wizard").map(String::as_str) == Some("true"))
 }
 
 fn session_may_show_setup(
@@ -7227,7 +7390,14 @@ mod adopted_history_tests {
 
 #[cfg(test)]
 mod setup_screen_session_tests {
-    use super::session_may_show_setup;
+    use super::{
+        creator_declined_onboarding, is_setup_screen_pane, plugin_floating_pane,
+        session_may_show_setup,
+    };
+    use std::collections::BTreeMap;
+    use zellij_utils::input::attention::StartupCard;
+    use zellij_utils::input::layout::Layout;
+    use zellij_utils::session_history::SwitchContext;
 
     #[test]
     fn only_a_plain_new_session_may_show_the_setup_screen() {
@@ -7236,5 +7406,75 @@ mod setup_screen_session_tests {
         assert!(!session_may_show_setup(false, true, false, false));
         assert!(!session_may_show_setup(false, false, true, false));
         assert!(!session_may_show_setup(false, false, false, true));
+    }
+
+    #[test]
+    fn a_session_the_lifecycle_commands_create_may_not_show_the_setup_screen() {
+        // what `session up` sends; fresh or restored from a snapshot, it is not a resumed session
+        let from_session_up = SwitchContext::with_startup_card(StartupCard::Never);
+        assert!(creator_declined_onboarding(&from_session_up));
+        assert!(!session_may_show_setup(
+            false,
+            false,
+            creator_declined_onboarding(&from_session_up),
+            false
+        ));
+    }
+
+    #[test]
+    fn the_setup_screen_is_found_as_opened_and_as_a_snapshot_restores_it() {
+        let opened = plugin_floating_pane(
+            "configuration",
+            BTreeMap::from([("is_setup_wizard".to_owned(), "true".to_owned())]),
+        );
+        assert!(is_setup_screen_pane(&opened));
+        let other = plugin_floating_pane(
+            "about",
+            BTreeMap::from([("is_release_notes".to_owned(), "true".to_owned())]),
+        );
+        assert!(!is_setup_screen_pane(&other));
+
+        // the floating pane as a 0.46 session-layout.kdl writes it
+        let snapshot = r#"
+            layout {
+                tab name="Tab #1" {
+                    pane
+                    floating_panes {
+                        pane name="Welcome to Zellij" {
+                            plugin location="zellij:configuration" {
+                                is_setup_wizard "true"
+                            }
+                        }
+                        pane name="Release Notes" {
+                            plugin location="zellij:about" {
+                                is_release_notes "true"
+                            }
+                        }
+                    }
+                }
+            }
+        "#;
+        let layout = Layout::from_kdl(snapshot, None, None, None).unwrap();
+        let floating = &layout.tabs()[0].2;
+        let found: Vec<bool> = floating.iter().map(is_setup_screen_pane).collect();
+        assert_eq!(found, vec![true, false]);
+    }
+
+    #[test]
+    fn a_person_starting_zellij_may_still_be_shown_the_setup_screen() {
+        // a plain `zellij` sends no context; one that asks for a card is a person too
+        for context in [
+            SwitchContext::default(),
+            SwitchContext::with_startup_card(StartupCard::Attention),
+            SwitchContext::with_startup_card(StartupCard::Always),
+        ] {
+            assert!(!creator_declined_onboarding(&context));
+            assert!(session_may_show_setup(
+                false,
+                false,
+                creator_declined_onboarding(&context),
+                false
+            ));
+        }
     }
 }

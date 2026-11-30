@@ -1,5 +1,9 @@
 pub mod agent_relaunch;
 pub mod attention;
+pub mod config_span;
+pub mod consts;
+pub mod data;
+pub mod desktop_integration;
 pub mod distribution;
 pub mod envs;
 pub mod errors;

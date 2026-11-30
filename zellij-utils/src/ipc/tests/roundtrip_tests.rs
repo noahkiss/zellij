@@ -500,6 +500,7 @@ fn test_client_messages() {
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
+                pane_env_drop: None,
                 pane_frame_handle: None,
                 input_guard_ms: None,
                 input_guard_typing: None,

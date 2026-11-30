@@ -125,6 +125,9 @@ pub struct InputGuards {
     wait_max_ms: u64,
     /// When each client's person last pressed a key, clicked or scrolled.
     last_input: HashMap<ClientId, Instant>,
+    /// fork addition: when [`Self::idle_secs`] first counted a client that has had no input, so
+    /// a client nobody ever typed into is idle from then.
+    first_counted: HashMap<ClientId, Instant>,
     /// When each client's person last used a bound key or a click - something that can move.
     last_move: HashMap<ClientId, Instant>,
     /// The focus change waiting for each client's person to pause.
@@ -165,6 +168,7 @@ impl Default for InputGuards {
             wait_idle_ms: zellij_utils::focus_wait::DEFAULT_IDLE_MS,
             wait_max_ms: zellij_utils::focus_wait::DEFAULT_MAX_MS,
             last_input: HashMap::new(),
+            first_counted: HashMap::new(),
             last_move: HashMap::new(),
             pending: HashMap::new(),
             next_generation: 0,
@@ -199,6 +203,16 @@ impl InputGuards {
     /// The person at `client_id` pressed a key, clicked or scrolled.
     pub fn note_person_input(&mut self, client_id: ClientId, now: Instant) {
         self.last_input.insert(client_id, now);
+    }
+
+    /// fork addition: how many whole seconds the person at `client_id` has gone without a key, a
+    /// click or a scroll. A client with none yet counts from the first time it is asked about.
+    pub fn idle_secs(&mut self, client_id: ClientId, now: Instant) -> u64 {
+        let since = match self.last_input.get(&client_id) {
+            Some(last) => *last,
+            None => *self.first_counted.entry(client_id).or_insert(now),
+        };
+        now.saturating_duration_since(since).as_secs()
     }
 
     /// The person at `client_id` used a bound key or clicked, and it passed.
@@ -400,6 +414,7 @@ impl InputGuards {
         self.guards.remove(&client_id);
         self.dropped_presses.remove(&client_id);
         self.last_input.remove(&client_id);
+        self.first_counted.remove(&client_id);
         self.last_move.remove(&client_id);
         self.pending.remove(&client_id);
     }
@@ -540,6 +555,21 @@ mod tests {
         event.wheel_up = wheel_up;
         event.position = Position::new(1, 1);
         event
+    }
+
+    #[test]
+    fn idle_counts_from_the_last_input_or_the_first_count() {
+        let t0 = Instant::now();
+        let mut guards = InputGuards::default();
+        // never typed: counted from the first time it is asked about
+        assert_eq!(guards.idle_secs(ME, t0), 0);
+        assert_eq!(guards.idle_secs(ME, t0 + ms(90_000)), 90);
+        // a key restarts the count
+        guards.note_person_input(ME, t0 + ms(100_000));
+        assert_eq!(guards.idle_secs(ME, t0 + ms(160_000)), 60);
+        // a client that left is forgotten; one that comes back starts afresh
+        guards.forget_client(ME);
+        assert_eq!(guards.idle_secs(ME, t0 + ms(200_000)), 0);
     }
 
     #[test]

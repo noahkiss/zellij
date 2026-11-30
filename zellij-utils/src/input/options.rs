@@ -529,6 +529,39 @@ pub struct Options {
     #[serde(default)]
     pub session_aliases: Option<BTreeMap<String, String>>,
 
+    /// Environment variables unset before this binary CREATES a session, as exact names or as a
+    /// name ending in `*`, which matches by prefix. The name reads restart-specific and the rule is
+    /// not: `session up` applies it too, and `restart` ends in `up`. A session is built from the
+    /// environment of whatever asked for it, and it hands that environment to every pane in it - so
+    /// a variable describing the ONE program that asked (an agent's pane, a wrapper's own
+    /// bookkeeping) ends up describing all of them. Unset means drop nothing.
+    /// config.kdl only - it is read by the command that creates the session, which is all it
+    /// affects.
+    #[clap(skip)]
+    #[serde(default)]
+    pub session_restart_drop_env: Option<Vec<String>>,
+
+    /// Environment variables unset in every pane this server spawns, as exact names or as a name
+    /// ending in `*`, which matches by prefix. A pane inherits the server's environment, frozen
+    /// when the server started, so an exported variable that later went stale reaches every new
+    /// pane. A config reload applies a changed list to the panes spawned after it; a running
+    /// pane keeps its own environment. A name the config's `env {}` block sets is kept: setting
+    /// wins over dropping. Unset means drop nothing. config.kdl only.
+    #[clap(skip)]
+    #[serde(default)]
+    pub pane_env_drop: Option<Vec<String>>,
+
+    /// Extra directives to place in the init-system unit `zellij session enable` writes, passed
+    /// through verbatim: systemd directive lines per section, launchd plist keys. A generated unit
+    /// cannot know the local facts - that this session must start after some other service, that
+    /// it wants a particular nice level - and the systemd answer to that, a drop-in directory, is
+    /// invisible to the tool that generated the unit. Configuration zellij generates from belongs
+    /// where zellij can see it.
+    /// config.kdl only - it is read when a unit is written, which no CLI flag affects.
+    #[clap(skip)]
+    #[serde(default)]
+    pub session_service: Option<SessionServiceOptions>,
+
     /// How to record the command of a pane running a tool that keeps its own session state, so
     /// that a resurrected pane offers to RESUME that state instead of starting over. A hint names
     /// a command, an environment variable the tool exports, and what to record when the variable
@@ -1027,6 +1060,7 @@ impl Options {
         let session_restart_drop_env = other
             .session_restart_drop_env
             .or_else(|| self.session_restart_drop_env.clone());
+        let pane_env_drop = other.pane_env_drop.or_else(|| self.pane_env_drop.clone());
         let session_service = other
             .session_service
             .or_else(|| self.session_service.clone());
@@ -1180,6 +1214,7 @@ impl Options {
             terminal_title_template,
             session_aliases,
             session_restart_drop_env,
+            pane_env_drop,
             session_service,
             resurrect_command_hints,
             resurrect_commands,
@@ -1319,6 +1354,7 @@ impl Options {
         let session_restart_drop_env = other
             .session_restart_drop_env
             .or_else(|| self.session_restart_drop_env.clone());
+        let pane_env_drop = other.pane_env_drop.or_else(|| self.pane_env_drop.clone());
         let session_service = other
             .session_service
             .or_else(|| self.session_service.clone());
@@ -1475,6 +1511,7 @@ impl Options {
             terminal_title_template,
             session_aliases,
             session_restart_drop_env,
+            pane_env_drop,
             session_service,
             resurrect_command_hints,
             resurrect_commands,

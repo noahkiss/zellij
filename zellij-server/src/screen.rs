@@ -11259,6 +11259,19 @@ impl Screen {
         if tab_index.is_none() {
             session_layout_metadata.set_session_attention_muted(self.attention.session_is_muted());
         }
+        // and how long each one's person has been away from the keys, for the watchdog's
+        // `upgrade_restarts "idle"`
+        if let Ok(mut guards) = self.input_guards.lock() {
+            let now = std::time::Instant::now();
+            let client_ids: Vec<ClientId> =
+                self.connected_clients.borrow().keys().copied().collect();
+            session_layout_metadata.set_client_idle_secs(
+                client_ids
+                    .into_iter()
+                    .map(|client_id| (client_id, guards.idle_secs(client_id, now)))
+                    .collect(),
+            );
+        }
         let first_client_id = self.get_first_client_id();
         let active_tab_index =
             first_client_id.and_then(|client_id| self.active_tab_ids.get(&client_id));
