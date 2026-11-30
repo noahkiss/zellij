@@ -63,25 +63,18 @@ body lists its ledger entries, one per line.
 
 1. **Branch per patch.** Never commit a patch to main directly.
 2. **Prove a server change with a release candidate, on the branch.** A patch that changes only
-   the CLI client skips this step: its green branch run is the proof. Tag `v<version>-rc.N` and
-   push the tag by name (`git push origin v<version>-rc.N`); `push.followTags` is off.
-   `release.yml` publishes an RC as a `--prerelease` and bumps the separate `zellij-nkmk-rc`
-   formula, so a candidate installs beside the release:
-
-   ```
-   brew update && brew unlink zellij-nkmk
-   brew install noahkiss/tap/zellij-nkmk-rc
-   # ... prove the patch ...
-   brew uninstall zellij-nkmk-rc && brew link zellij-nkmk
-   ```
-
-   An RC binary reports the RC (`zellij --version` prints `0.45.0-nkmk.12-rc.1`). RC tags are
-   proof, never install targets.
+   the CLI client skips this step: its green branch run is the proof. Tag `v<version>-rc.N` on
+   the bumped branch and push the tag by name; `push.followTags` is off. `release.yml` builds
+   `<version>` once, publishes it as a prerelease, and bumps the keg-only `zellij-nkmk-rc`
+   formula. Prove it by its keg path, `$(brew --prefix zellij-nkmk-rc)/bin/zellij`, in a
+   scratch environment (below). It reports `<version>`, not the RC. A failed RC uses up `rc.N`.
 3. **Wait for the branch's CI.** `Rust`, `End to End tests` and `Leak scan` run on each push to
    a topic branch (the prefixes `rust.yml` lists). Open no pull request. Tag only when all three
    are green.
 4. **Land by squash-merge**, with `FORK.md` updated in that commit.
-5. **Tag the final release from main** (`v<version>`, no suffix) and push it by name.
+5. **Promote the RC** once main holds its commit or tree:
+   `gh workflow run release.yml -f promote=v<version>-rc.N`. It tags `v<version>` and publishes
+   the RC's assets with no rebuild. A final tag pushed with no RC on its commit still builds.
 
 The upstream base, rebases, and the checks after any history rewrite are in
 `docs/fork-history.md`. Never merge upstream into main.

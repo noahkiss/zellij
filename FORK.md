@@ -19,8 +19,8 @@ Anywhere else — musl, linux arm64, intel macs — use `noahkiss/tap/zellij-nkm
 the same version built from the tag tarball.
 
 The tap carries a third formula, `zellij-nkmk-rc`. It exists to prove a patch before it lands and
-points at whatever candidate is being tested — see [Releasing](#releasing). Do not install it
-unless you are the one proving the patch.
+points at whatever candidate is being tested — see [Releasing](#releasing). It is keg-only, so it
+never lands on `PATH`. Do not install it unless you are the one proving the patch.
 
 It installs a binary named `zellij`, so it conflicts with the `zellij` formula. Unlink that first:
 
@@ -6986,39 +6986,53 @@ tab strip. The scroll arms are gone: switching tabs is deliberate only — a cli
 keybind. The stock `tab-bar` and `compact-bar` keep their upstream behaviour; only the fork's own
 bar changed.
 
-### An RC binary reports the RC
+### A release candidate is built once, as the release
 
-A release candidate is tagged `v0.45.0-nkmk.17-rc.1` from a branch whose `Cargo.toml` reads
-`0.45.0-nkmk.17`, because the branch is bumped to the version it is heading for. The suffix
-therefore lived on the tag and nowhere else, and the artifact it produced said `0.45.0-nkmk.17` —
-the same string the final release would say. Two checks were written around that rather than against
-it: the tap's install verification cut `-rc.N` off before comparing, and the rc formula's `test`
-block did the same. Between them, a Mac on `zellij-nkmk-rc` was running unproven code that answered
-`zellij --version` with the name of a release that did not exist yet, and nothing anywhere could
-tell the two apart.
+A release candidate is tagged `v0.46.1-nkmk.52-rc.1` from a branch whose `Cargo.toml` already reads
+`0.46.1-nkmk.52`. `release.yml` builds that checkout untouched, so the candidate's binary reports
+`0.46.1-nkmk.52`: the version it becomes when it is promoted. Its release is a prerelease, its
+assets carry the tag's name (`zellij-nkmk-0.46.1-nkmk.52-rc.1-<target>.tar.gz`), and the tap bump
+rewrites `zellij-nkmk-rc`.
 
-`release.yml` now patches the version to the whole tag before it builds a candidate. It is the same
-edit a `chore: bump version` commit makes — the workspace version and the path-dependency pins in
-`Cargo.toml` and `zellij-integration-tests/Cargo.toml`, plus the seven package stanzas in
-`Cargo.lock`, which has to move too because the build is `--locked`. `sed -i` is spelled differently
-on the two runners, so it writes through a temp file instead.
+**A proved candidate is promoted, not rebuilt.** `gh workflow run release.yml -f
+promote=v<version>-rc.N` runs the `promote` job, which builds nothing:
 
-**It refuses a tag that is not a candidate for the version in the checkout.** `v…-nkmk.17-rc.1` on a
-branch still reading `nkmk.16` is a tag cut before the bump, and rewriting every pin to a version no
-crate claims is the wrong way to find that out.
+- It refuses unless the candidate's release is published and a prerelease, and main holds the
+  candidate's commit or main's tree is the candidate's tree.
+- It downloads the candidate's assets, checks each against its `.sha256`, and renames it to
+  `zellij-nkmk-<version>-<target>.tar.gz` with a `.sha256` of the same digest.
+- It runs the linux binary and refuses one that reports `-rc.`: a candidate built before this
+  change can only be rebuilt.
+- It creates the tag `v<version>` at the candidate's commit through the REST API, publishes the
+  final release with the renamed assets, and dispatches the `zellij-nkmk` bump.
 
-A candidate is the only build that patches its own checkout. A final tag builds what main says,
-untouched, which is why nothing here needs a matching un-patch.
+The tag is made with the workflow's `GITHUB_TOKEN`. GitHub starts no workflow run for an event that
+token causes, other than `workflow_dispatch` and `repository_dispatch`, so the new tag does not
+come back as a push. Each step checks before it writes, so a failed promotion can be dispatched
+again.
 
-Two consequences worth knowing. `VersionInfo::from_version_string` split the fork counter on the
-last `.`, so `nkmk.17-rc.1` read as fork `nkmk.17-rc`, counter `1`; it now takes a trailing
-`-rc.<n>` off first, and a candidate reports the counter it is a candidate **for** while `version`
-keeps the candidate number. And `ZELLIJ_PLUGIN_ARTIFACT_DIR` is keyed by the version string, so a
-candidate extracts its plugins into its own directory rather than into the final release's —
-correct, and the reason a candidate never leaves an artifact behind that the release would reuse.
+**A pushed final tag is routed by the `gate` job.** When a published candidate for that version sits
+on the tag's commit, the push promotes it instead of building: a rebuild would publish a second,
+unproved binary under the version the candidate was proved as. A final tag with no candidate on
+its commit builds, as before. A dispatch with `tag` always builds; that is the rebuild, and the
+fallback when promotion fails.
 
-The tap changes with it: the install check and the rc formula's test block assert the full rc
-version instead of stripping it. They are in `noahkiss/homebrew-tap`, not here.
+**The tag must name the checkout's version.** The build refuses a tag whose version, without
+`-rc.N`, is not the workspace version in `Cargo.toml`. A tag cut before the bump fails before the
+build starts.
+
+What this costs:
+
+- A candidate and its release report one version string, so nothing in the binary tells them
+  apart. The pin's release-candidate guard ([A release candidate never becomes the
+  pin](#a-release-candidate-never-becomes-the-pin)) no longer fires for a CI candidate. The rc
+  formula is keg-only, so a candidate never reaches `PATH`. A proof runs it by its keg path in a
+  scratch environment, where the scratch-socket rule keeps every pin under the home untouched.
+- A candidate that fails its proof cannot be promoted, and its successor is `rc.N+1` of the same
+  version. A failure found after promotion uses up the version.
+
+`VersionInfo::from_version_string` still takes a trailing `-rc.<n>` off before it reads the fork
+counter, for a candidate built before this change.
 
 ### `input_while_scrolled`: typing into a scrolled pane no longer eats the key
 
@@ -8499,11 +8513,12 @@ none of them can ask for anything else, because there is no parameter to ask wit
 - Doctor reports it in `Already correct`, not `Needs you`: nothing is waiting on a person, and an
   exit code saying otherwise would make a doctor nobody reads.
 
-`-rc.` is the whole test. `release.yml` patches the entire tag into `Cargo.toml` before it builds —
-that is what makes an RC binary report `0.45.1-nkmk.23-rc.1` rather than the version it is heading
-for — so the suffix is guaranteed rather than conventional, and it is the one thing that separates a
-candidate from the release it is a candidate for. Unit tested both ways, including the spellings
-(`-rcx`, `-rc-`) that must not be mistaken for one.
+`-rc.` is the whole test. Unit tested both ways, including the spellings (`-rcx`, `-rc-`) that
+must not be mistaken for one. Until nkmk.52, `release.yml` patched the whole tag into `Cargo.toml`,
+so every candidate reported `-rc.N`. From nkmk.52 a candidate is built as the release and reports
+the release's version, so this guard refuses only a candidate built before then. See [A release
+candidate is built once, as the release](#a-release-candidate-is-built-once-as-the-release) for
+what keeps a candidate off the pin now.
 
 This does not make the pin safe from every build. Any unreleased binary that creates a session takes
 the pin the same way — a developer's local build included, which is how this was reproduced. The
@@ -11108,8 +11123,8 @@ intel mac, no Windows.
 `Developer ID Application: NKMK Digital Co. (2Z88BYP37C)` with identifier `org.zellij.nkmk` and the
 hardened runtime, submits it to Apple's notary service, and fails unless the verdict is `Accepted`.
 Then it packages the signed file; the tarball's name and layout do not change. A bare binary cannot
-be stapled, so Gatekeeper fetches the ticket online. RC tags take the same path, so a candidate
-proved on a Mac carries the real signature. The secrets live in the Actions environment `release`,
+be stapled, so Gatekeeper fetches the ticket online. RC tags take the same path, and a promoted
+release ships the candidate's signed binary unchanged. The secrets live in the Actions environment `release`,
 whose policy admits `v*` tags only: `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `ASC_KEY_P8`,
 `ASC_KEY_ID` and `ASC_ISSUER_ID`. Only the macOS leg enters that environment, and only its signing
 steps read them. From nkmk.30, a pin refresh installs a build that already carries this signature
@@ -11144,35 +11159,37 @@ on; automated security fixes are off in the repository settings.
 A patch that changes the server is proved as a **release candidate** before it lands; a
 CLI-only patch's green branch run is its proof. On its branch, bump the version it is
 heading for, then tag `v<version>-rc.1` and push the tag. The pipeline runs exactly as below, with
-three differences: the workspace version is patched to the whole tag before the build, the GitHub
-release is marked `--prerelease`, and the tap bump rewrites `zellij-nkmk-rc` instead of
-`zellij-nkmk`. So the candidate can be installed on a real Mac while every machine keeps running the
-last final release:
+two differences: the GitHub release is marked `--prerelease`, and the tap bump rewrites the
+keg-only `zellij-nkmk-rc` instead of `zellij-nkmk`. The binary reports `<version>`, the release it
+may become. So the candidate can be installed on a real Mac beside the last final release, which
+every machine keeps running:
 
 ```
-brew update && brew unlink zellij-nkmk
-brew install noahkiss/tap/zellij-nkmk-rc
-zellij --version
+brew update && brew install noahkiss/tap/zellij-nkmk-rc
+"$(brew --prefix zellij-nkmk-rc)/bin/zellij" --version
 ```
 
+Prove it by that path in a scratch environment (`AGENTS.md`, "Testing against a running zellij"),
 and, when the proof is done:
 
 ```
-brew uninstall zellij-nkmk-rc && brew link zellij-nkmk
+brew uninstall zellij-nkmk-rc
 ```
 
-`-rc.2`, `-rc.3` follow the same way. The version the binary reports is the whole tag, `-rc.N` and
-all — see [An RC binary reports the RC](#an-rc-binary-reports-the-rc). Once the candidate holds up,
-squash-merge the branch and cut the final tag from main:
+`-rc.2`, `-rc.3` follow the same way. Once the candidate holds up, land it and promote it — see
+[A release candidate is built once, as the release](#a-release-candidate-is-built-once-as-the-release):
 
-1. Land the patches, bump the workspace version in `Cargo.toml` (and the `zellij-client` /
-   `zellij-server` pins), `cargo build --release` once so `Cargo.lock` is current, commit.
+1. Land the candidate's commit on main: a fast-forward, or a squash-merge whose tree is the
+   candidate's tree. The version bump is already in it, made before the candidate was tagged.
 2. `git push origin main`, wait for the **`Rust`** and **`End to End tests`** workflows to go
-   green — `Rust` builds the plugins from source, which `Release` does not — then `git tag v<version> && git push origin v<version>`.
+   green — `Rust` builds the plugins from source, which `Release` does not — then promote:
+   `gh workflow run release.yml -R noahkiss/zellij -f promote=v<version>-rc.N`. It tags
+   `v<version>` at the candidate's commit. A release with no candidate (a CLI-only patch) is
+   tagged by hand instead: `git tag v<version> && git push origin v<version>`, which builds.
    Tags are immutable once a formula pins them — never move one.
 3. Watch the run: `gh run watch -R noahkiss/zellij $(gh run list -R noahkiss/zellij --workflow=release.yml --limit 1 --json databaseId --jq '.[0].databaseId')`.
 4. The tap bump runs itself. The `bump-tap` job dispatches `bump-zellij.yml` in
-   `noahkiss/homebrew-tap` once `finalize` has published the release, then waits for it. That
+   `noahkiss/homebrew-tap` once `finalize` or `promote` has published the release, then waits for it. That
    workflow rewrites the formulae from the release's `.sha256` assets and proves them with a real
    `brew install` on macOS and Linux before it commits. No sha is transcribed by hand. Which
    formula it rewrites comes from the tag: `zellij-nkmk-rc` for a `-rc.` tag, `zellij-nkmk`
@@ -11206,5 +11223,5 @@ gh workflow run release.yml -R noahkiss/zellij --ref v0.45.0-nkmk.1 -f tag=v0.45
 
 The `release` environment admits tags only, so a dispatch from `main` fails the macOS leg and leaves
 the release a draft. A dispatch on the tag runs the workflow file at that tag, not main's: a
-workflow fix reaches a release through a new tag. `tap_only` skips the build, so it still works from
-`main`.
+workflow fix reaches a release through a new tag. `tap_only` and `promote` build nothing, so they
+work from `main`.
