@@ -578,7 +578,11 @@ mod tests {
             json: false,
         };
         let argv = std::iter::once("zellij".to_owned()).chain(runner_args("work", 3, &request));
-        let parsed = zellij_utils::cli::CliArgs::try_parse_from(argv).expect("the runner's argv");
+        let argv: Vec<String> = argv.collect();
+        let parsed = zellij_utils::cli::on_big_stack(move || {
+            zellij_utils::cli::CliArgs::try_parse_from(argv)
+        })
+        .expect("the runner's argv");
         assert_eq!(parsed.session.as_deref(), Some("work"));
         let Some(zellij_utils::cli::Command::Action { action, .. }) = parsed.command else {
             panic!("not an action");
