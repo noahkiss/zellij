@@ -519,6 +519,7 @@ fn test_client_messages() {
                 session_up_resume: None,
                 session_service: None,
                 resurrect_command_hints: None,
+                harnesses: None,
                 resurrect_commands: None,
                 default_floating_size: None,
                 input_while_scrolled: None,

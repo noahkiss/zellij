@@ -3515,6 +3515,7 @@ const KNOWN_TOP_LEVEL_NODES: &[&str] = &[
     "layout",
     "remote_hosts",
     "default_harness",
+    "harness",
     "project_markers",
     "mousebinds",
     "context_menu",
@@ -3822,6 +3823,7 @@ impl Options {
             None => None,
         };
         let resurrect_commands = Self::resurrect_commands_from_kdl(kdl_options);
+        let harnesses = crate::harness_config::harnesses_from_kdl(kdl_options)?;
         let default_floating_size = match kdl_options.get("default_floating_size") {
             Some(kdl_default_floating_size) => Some(Self::default_floating_size_from_kdl(
                 kdl_default_floating_size,
@@ -4194,6 +4196,7 @@ impl Options {
             session_up_resume,
             session_service,
             resurrect_command_hints,
+            harnesses,
             resurrect_commands,
             default_floating_size,
             styled_underlines,
@@ -7243,6 +7246,9 @@ impl Options {
         }
         if let Some(resurrect_command_hints) = self.resurrect_command_hints_to_kdl() {
             nodes.push(resurrect_command_hints);
+        }
+        if let Some(harnesses) = &self.harnesses {
+            nodes.extend(crate::harness_config::harnesses_to_kdl(harnesses));
         }
         if let Some(resurrect_commands) = self.resurrect_commands_to_kdl() {
             nodes.push(resurrect_commands);

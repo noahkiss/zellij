@@ -366,19 +366,19 @@ pub fn display_title(title: &str, kind: &str) -> String {
         .trim()
         .trim_start_matches(|c: char| !c.is_alphanumeric())
         .trim();
+    // a harness's own name or command, config rows' included, says nothing about the work
     let generic = bare.is_empty()
         || bare.eq_ignore_ascii_case(kind)
-        || [
-            "claude code",
-            "claude",
-            "codex",
-            "opencode",
-            "pi",
-            "agy",
-            "antigravity",
-        ]
-        .iter()
-        .any(|name| bare.eq_ignore_ascii_case(name));
+        || bare.eq_ignore_ascii_case("claude code")
+        || zellij_utils::agent_detect::harnesses()
+            .iter()
+            .any(|harness| {
+                bare.eq_ignore_ascii_case(harness.kind)
+                    || harness
+                        .match_commands
+                        .iter()
+                        .any(|name| bare.eq_ignore_ascii_case(name))
+            });
     if generic {
         "new session".to_owned()
     } else {

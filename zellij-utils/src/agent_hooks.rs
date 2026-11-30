@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn every_known_agent_has_a_hook() {
-        for harness in crate::agent_detect::HARNESSES {
+        for harness in crate::agent_detect::BUILTIN_HARNESSES {
             assert!(
                 AGENT_HOOKS.iter().any(|hook| hook.kind == harness.kind),
                 "{} has no hook",

@@ -8,7 +8,7 @@
 //! Detection is two-phase, and the split is what lets it run by default:
 //!
 //! * **Phase one is free.** A pane's command is already recorded for every terminal pane, whatever
-//!   the configuration says. Matching its basename against [`HARNESSES`] costs a string compare,
+//!   the configuration says. Matching its basename against [`harnesses`] costs a string compare,
 //!   so "which panes run an agent" needs no work from the operating system at all.
 //! * **Phase two runs only for a pane phase one already matched.** A harness's own session id
 //!   lives in the environment of the pane's processes, and reading that means walking the process
@@ -31,6 +31,11 @@ use serde::{Deserialize, Serialize};
 use crate::data::{AgentListEntry, ListAgentsResponse, PaneListEntry};
 
 /// One coding-agent harness: how to recognise it, and where it keeps its session id.
+///
+/// The built-in rows are [`BUILTIN_HARNESSES`]. A `harness` block in the config changes one or
+/// adds one; every reader goes through [`harnesses`], which returns the merged table
+/// ([`crate::harness_config`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentHarness {
     /// The name reported to a reader: `claude`, `opencode`, `pi`, `codex`, `agy`.
     pub kind: &'static str,
@@ -47,7 +52,7 @@ pub struct AgentHarness {
     /// What a session id of this harness looks like. A restart relaunches a restored pane only
     /// when its resume line names an id that matches; `None` means it never relaunches one, and
     /// the pane stays prefilled. How a session is resumed by id is the harness's row in
-    /// [`crate::resurrect_command_hints::AGENT_RESUMES`].
+    /// [`crate::resurrect_command_hints::BUILTIN_AGENT_RESUMES`].
     pub session_id_pattern: Option<SessionIdPattern>,
     /// The launch flags a recorded resume line keeps, read from the live argv. Every other word
     /// is dropped: a flag not listed here, its value, and any positional word. Only a flag with no
@@ -62,6 +67,166 @@ pub struct AgentHarness {
     /// What to type at the agent's prompt to make it exit cleanly, so its own exit hooks run:
     /// `session restart --quit-agents`. `None` for a harness with no known quit command.
     pub quit_input: Option<&'static str>,
+    /// Where the server reads the session the agent is in NOW. `None` means nowhere: a restart
+    /// never relaunches such a pane, and it stays prefilled.
+    pub session_source: Option<HarnessSessionSource>,
+    /// Where this row came from: built in, or a config `harness` block.
+    pub origin: HarnessOrigin,
+}
+
+/// Where the server reads the session a harness's agent is in now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessSessionSource {
+    /// An identity variable in the pane's processes ([`AgentHarness::identity_env`]).
+    Env,
+    /// The id the agent was started with, in its argv (the resume row's `id_words`).
+    Argv,
+    /// claude's per-process record, `sessions/<pid>.json`. Built in only.
+    ClaudeRecord,
+    /// The `rollout-*-<uuid>.jsonl` a codex process holds open. Built in only.
+    CodexRollout,
+    /// The one file a process of the pane holds open whose path ends in this pattern. `{}` in the
+    /// pattern is the session id, `*` matches any run of characters within one path component:
+    /// `presence/{}.lock`. A process holding several such files is a miss, not a guess.
+    OpenFile(&'static str),
+}
+
+impl HarnessSessionSource {
+    /// The source as `setup --harness-map` and the config spell it.
+    pub fn describe(&self) -> String {
+        match self {
+            HarnessSessionSource::Env => "env".to_owned(),
+            HarnessSessionSource::Argv => "argv".to_owned(),
+            HarnessSessionSource::ClaudeRecord => "record".to_owned(),
+            HarnessSessionSource::CodexRollout => "open-file rollout-*-{uuid}.jsonl".to_owned(),
+            HarnessSessionSource::OpenFile(pattern) => format!("open-file {}", pattern),
+        }
+    }
+}
+
+/// The session id an open file names, by an [`HarnessSessionSource::OpenFile`] pattern: the text
+/// `{}` stands for, when the last components of `path` match the pattern's components. `*` matches
+/// any run of characters within one component. With `shape`, the id must have it; without, any
+/// non-empty text does.
+///
+/// `presence/{}.lock` names `<uuid>` in `.../presence/<uuid>.lock`, and nothing in
+/// `.../conversations/<uuid>.db`.
+pub fn open_file_session_id(
+    pattern: &str,
+    path: &std::path::Path,
+    shape: Option<&SessionIdPattern>,
+) -> Option<String> {
+    use std::path::Component;
+    let globs: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
+    let mut names: Vec<&str> = path
+        .components()
+        .rev()
+        .take(globs.len())
+        .map(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if names.len() != globs.len() {
+        return None;
+    }
+    names.reverse();
+    let accept = |id: &str| !id.is_empty() && shape.map_or(true, |shape| shape.matches(id));
+    let mut found = None;
+    for (glob, name) in globs.iter().zip(names) {
+        let tokens = glob_tokens(glob);
+        if !glob_matches(&tokens, name, &accept, &mut found) {
+            return None;
+        }
+    }
+    found
+}
+
+enum GlobToken<'a> {
+    Literal(&'a str),
+    Any,
+    Id,
+}
+
+fn glob_tokens(glob: &str) -> Vec<GlobToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut rest = glob;
+    loop {
+        let star = rest.find('*');
+        let id = rest.find(crate::resurrect_command_hints::HINT_PLACEHOLDER);
+        let (at, token, width) = match (star, id) {
+            (Some(star), Some(id)) if id < star => (id, GlobToken::Id, 2),
+            (Some(star), _) => (star, GlobToken::Any, 1),
+            (None, Some(id)) => (id, GlobToken::Id, 2),
+            (None, None) => break,
+        };
+        if at > 0 {
+            tokens.push(GlobToken::Literal(&rest[..at]));
+        }
+        tokens.push(token);
+        rest = &rest[at + width..];
+    }
+    if !rest.is_empty() {
+        tokens.push(GlobToken::Literal(rest));
+    }
+    tokens
+}
+
+fn glob_matches(
+    tokens: &[GlobToken<'_>],
+    name: &str,
+    accept: &dyn Fn(&str) -> bool,
+    found: &mut Option<String>,
+) -> bool {
+    let Some((token, rest)) = tokens.split_first() else {
+        return name.is_empty();
+    };
+    match token {
+        GlobToken::Literal(literal) => name
+            .strip_prefix(literal)
+            .map_or(false, |name| glob_matches(rest, name, accept, found)),
+        GlobToken::Any | GlobToken::Id => {
+            let ends = name
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(name.len()));
+            for end in ends {
+                let (head, tail) = name.split_at(end);
+                let is_id = matches!(token, GlobToken::Id);
+                if is_id && !accept(head) {
+                    continue;
+                }
+                if glob_matches(rest, tail, accept, found) {
+                    if is_id {
+                        *found = Some(head.to_owned());
+                    }
+                    return true;
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Where a harness row came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessOrigin {
+    /// This build's own row, unchanged.
+    BuiltIn,
+    /// A built-in row that a config `harness` block of the same kind changed.
+    BuiltInChangedByConfig,
+    /// A row only a config `harness` block defines.
+    Config,
+}
+
+impl HarnessOrigin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HarnessOrigin::BuiltIn => "built in",
+            HarnessOrigin::BuiltInChangedByConfig => "built in, changed by config",
+            HarnessOrigin::Config => "config",
+        }
+    }
 }
 
 /// The shape of a harness's session id.
@@ -261,10 +426,10 @@ pub const AGENT_SESSION_ID: &str = "AGENT_SESSION_ID";
 /// a nested claude's variables - the shared id is not this pane's and is ignored.
 pub const AGENT_KIND: &str = "AGENT_KIND";
 
-/// Every harness this build recognises.
+/// Every harness this build recognises with no config: the defaults [`harnesses`] starts from.
 ///
 /// Order matters only in that the first match wins, and the commands do not overlap.
-pub const HARNESSES: &[AgentHarness] = &[
+pub const BUILTIN_HARNESSES: &[AgentHarness] = &[
     AgentHarness {
         kind: "claude",
         match_commands: &["claude"],
@@ -282,6 +447,8 @@ pub const HARNESSES: &[AgentHarness] = &[
         }),
         headless_words: &["-p", "--print"],
         quit_input: Some("/exit"),
+        session_source: Some(HarnessSessionSource::ClaudeRecord),
+        origin: HarnessOrigin::BuiltIn,
     },
     AgentHarness {
         kind: "opencode",
@@ -296,6 +463,8 @@ pub const HARNESSES: &[AgentHarness] = &[
         config_default: None,
         headless_words: &["run"],
         quit_input: Some("/exit"),
+        session_source: Some(HarnessSessionSource::Env),
+        origin: HarnessOrigin::BuiltIn,
     },
     AgentHarness {
         kind: "codex",
@@ -306,6 +475,8 @@ pub const HARNESSES: &[AgentHarness] = &[
         config_default: None,
         headless_words: &["exec", "e"],
         quit_input: Some("/quit"),
+        session_source: Some(HarnessSessionSource::CodexRollout),
+        origin: HarnessOrigin::BuiltIn,
     },
     // `pi` is a short name that something else could plausibly own. It is matched anyway - a false
     // positive costs a wrong row in `list-agents`, which the command column makes obvious - but it
@@ -319,6 +490,8 @@ pub const HARNESSES: &[AgentHarness] = &[
         config_default: None,
         headless_words: &["-p", "--print"],
         quit_input: Some("/quit"),
+        session_source: Some(HarnessSessionSource::Env),
+        origin: HarnessOrigin::BuiltIn,
     },
     // Antigravity's terminal agent. The Homebrew cask installs an `agy` wrapper that execs an
     // executable named `antigravity`, so a pane can record either name. It exports no session
@@ -333,16 +506,30 @@ pub const HARNESSES: &[AgentHarness] = &[
         config_default: None,
         headless_words: &["-p", "--print"],
         quit_input: Some("/exit"),
+        session_source: Some(HarnessSessionSource::OpenFile(AGY_PRESENCE_LOCK)),
+        origin: HarnessOrigin::BuiltIn,
     },
 ];
 
-/// The row for `kind`, if this build knows that harness.
+/// The presence lock agy 1.5.20 holds open for the conversation it is in, and only that one:
+/// from the first message, or from start-up on `--conversation`, and swapped on `/new` and an
+/// in-app `/resume`. Its `conversations/<uuid>.db` is no such handle: it closes when the
+/// conversation goes idle, and an old one stays open for a while after a `/resume`.
+pub const AGY_PRESENCE_LOCK: &str = "presence/{}.lock";
+
+/// Every harness this process recognises: [`BUILTIN_HARNESSES`] with the config's `harness`
+/// blocks applied. The one accessor every reader goes through.
+pub fn harnesses() -> &'static [AgentHarness] {
+    &crate::harness_config::table().harnesses
+}
+
+/// The row for `kind`, if this process knows that harness.
 pub fn harness_of_kind(kind: &str) -> Option<&'static AgentHarness> {
-    HARNESSES.iter().find(|harness| harness.kind == kind)
+    harnesses().iter().find(|harness| harness.kind == kind)
 }
 
 /// Every variable that names one agent's session: the shared contract's `AGENT_SESSION_ID` and
-/// `AGENT_KIND`, and each harness's own identity variables from [`HARNESSES`].
+/// `AGENT_KIND`, and each harness's own identity variables from [`harnesses`].
 ///
 /// A session this binary creates drops all of them, whatever the config says. Each one describes
 /// the one agent whose pane created the session, and a new session hands its server's environment
@@ -354,7 +541,7 @@ pub fn harness_of_kind(kind: &str) -> Option<&'static AgentHarness> {
 pub fn agent_identity_env_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = std::iter::once(AGENT_KIND)
         .chain(
-            HARNESSES
+            harnesses()
                 .iter()
                 .flat_map(|harness| harness.identity_env.iter().copied()),
         )
@@ -409,7 +596,7 @@ pub struct PaneAgent {
 /// `command` is argv0, path and all.
 pub fn harness_for_command(command: &str) -> Option<&'static AgentHarness> {
     let name = basename(command);
-    HARNESSES
+    harnesses()
         .iter()
         .find(|harness| harness.match_commands.contains(&name))
 }
@@ -850,7 +1037,7 @@ mod tests {
         ] {
             assert!(names.contains(&name), "{} is not dropped", name);
         }
-        for harness in HARNESSES {
+        for harness in harnesses() {
             for name in identity_env_names_for(harness) {
                 assert!(names.contains(&name.as_str()), "{} is not dropped", name);
             }
@@ -1240,7 +1427,7 @@ mod tests {
 
     #[test]
     fn every_harnesss_identity_variables_are_asked_for() {
-        for harness in HARNESSES {
+        for harness in harnesses() {
             let asked = identity_env_names_for(harness);
             for name in harness.identity_env {
                 assert!(
@@ -1267,7 +1454,7 @@ mod tests {
     #[test]
     fn no_two_harnesses_answer_to_the_same_command() {
         let mut seen: Vec<&str> = Vec::new();
-        for harness in HARNESSES {
+        for harness in harnesses() {
             for command in harness.match_commands {
                 assert!(
                     !seen.contains(command),
@@ -1342,7 +1529,7 @@ mod tests {
 
     #[test]
     fn the_shared_variable_is_read_first_for_every_harness() {
-        for harness in HARNESSES {
+        for harness in harnesses() {
             assert_eq!(harness.identity_env.first(), Some(&AGENT_SESSION_ID));
             let argv0 = harness.match_commands[0];
             // agy has no native variable: the shared one is all there is

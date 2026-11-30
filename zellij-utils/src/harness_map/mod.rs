@@ -46,6 +46,38 @@ pub struct Inventory {
     pub schema_version: u32,
     pub harnesses: Vec<Harness>,
     pub detection_manifests: Vec<DetectionManifest>,
+    /// The harness table this process reads, in match order, and where each row came from.
+    pub table: Vec<TableRow>,
+}
+
+/// One row of the harness table, as `setup --harness-map` reports it.
+#[derive(Debug, Clone, Serialize)]
+pub struct TableRow {
+    pub kind: &'static str,
+    /// `built in`, `built in, changed by config` or `config`.
+    pub origin: &'static str,
+    pub match_commands: Vec<&'static str>,
+    pub session_source: Option<String>,
+    /// Whether the row has resume args: a pane of it is recorded with how to resume it.
+    pub resumes: bool,
+}
+
+/// The rows of `table`, for the report.
+pub fn table_rows(table: &crate::harness_config::HarnessTable) -> Vec<TableRow> {
+    table
+        .harnesses
+        .iter()
+        .map(|harness| TableRow {
+            kind: harness.kind,
+            origin: harness.origin.as_str(),
+            match_commands: harness.match_commands.to_vec(),
+            session_source: harness.session_source.map(|source| source.describe()),
+            resumes: table
+                .resumes
+                .iter()
+                .any(|resume| resume.kind == harness.kind),
+        })
+        .collect()
 }
 
 const FACT_FILES: [(&str, &str); 5] = [
@@ -133,12 +165,24 @@ pub fn inventory() -> anyhow::Result<Inventory> {
         schema_version: 1,
         harnesses,
         detection_manifests,
+        table: table_rows(crate::harness_config::table()),
     })
 }
 
 impl Inventory {
     pub fn to_text(&self) -> String {
         let mut output = String::from("Harness map (schema 1)\n");
+        output.push_str("\nHarness table, in match order\n");
+        for row in &self.table {
+            output.push_str(&format!(
+                "  {}: {}; match {}; session_source {}{}\n",
+                row.kind,
+                row.origin,
+                row.match_commands.join(" "),
+                row.session_source.as_deref().unwrap_or("none"),
+                if row.resumes { "" } else { "; no resume_args" },
+            ));
+        }
         for harness in &self.harnesses {
             output.push_str(&format!("\n{}\n", harness.harness));
             for fact in &harness.facts {

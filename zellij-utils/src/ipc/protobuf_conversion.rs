@@ -1334,6 +1334,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
             session_up_resume: None,
             session_service: None,
             resurrect_command_hints: None,
+            harnesses: None,
             resurrect_commands: None,
             default_floating_size: None,
             input_while_scrolled: None,

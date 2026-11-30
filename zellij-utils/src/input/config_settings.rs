@@ -193,6 +193,7 @@ fn option_values(options: &Options, values: &mut BTreeMap<SettingKey, Option<Str
         pane_env_drop: _,
         session_service: _,
         resurrect_command_hints: _,
+        harnesses: _,
         resurrect_commands: _,
         detect_agents: _,
         pane_frame_agent_name: _,

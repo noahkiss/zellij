@@ -1892,7 +1892,11 @@ fn an_agy_report_that_differs_from_its_open_conversation_is_dropped() {
                 kind: "agy".into(),
                 found: true,
                 ticks_since_probe: 0,
-                live_session: Some(LiveSession::AgyConversation { pid }),
+                live_session: Some(LiveSession::OpenFile {
+                    pid,
+                    pattern: agent_detect::AGY_PRESENCE_LOCK,
+                    shape: Some(agent_detect::SessionIdPattern::Uuid),
+                }),
             },
         );
     }

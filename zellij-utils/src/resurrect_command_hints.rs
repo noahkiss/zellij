@@ -239,6 +239,7 @@ pub enum SessionValue {
 /// directory is wrong whenever two panes share that directory: both come back holding the same
 /// session. A pane whose own session is known resumes it by id; one whose session is not known
 /// opens the agent's picker and lets a person choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentResume {
     /// The harness, as [`crate::agent_detect::AgentHarness::kind`] names it.
     pub kind: &'static str,
@@ -290,13 +291,13 @@ impl SessionSource {
     }
 }
 
-/// The session words of every harness [`crate::agent_detect::HARNESSES`] knows, from each CLI's
+/// The session words of every harness [`crate::agent_detect::BUILTIN_HARNESSES`] knows, from each CLI's
 /// own `--help` (`opencode` from its published CLI reference).
 ///
 /// The pickers: `claude --resume` with no value, `codex resume` with no id, `pi --resume`.
 /// `opencode` and `agy` have no picker flag and come back as the bare command: `agy --resume`
 /// with no id is a usage error, and its picker is the in-app `/resume`.
-pub const AGENT_RESUMES: &[AgentResume] = &[
+pub const BUILTIN_AGENT_RESUMES: &[AgentResume] = &[
     AgentResume {
         kind: "claude",
         picker_args: &["--resume"],
@@ -374,9 +375,13 @@ fn agent_resume_for(command: &str) -> Option<&'static AgentResume> {
     agent_resume_of_kind(harness.kind)
 }
 
-/// The resume table entry for the harness `kind`, if this build knows one.
+/// The resume table entry for the harness `kind`, if this process knows one: the built-in rows
+/// with the config's `harness` blocks applied ([`crate::harness_config`]).
 pub fn agent_resume_of_kind(kind: &str) -> Option<&'static AgentResume> {
-    AGENT_RESUMES.iter().find(|resume| resume.kind == kind)
+    crate::harness_config::table()
+        .resumes
+        .iter()
+        .find(|resume| resume.kind == kind)
 }
 
 /// The launch flags of `observed_args` that the resume line of `command` keeps: the harness's

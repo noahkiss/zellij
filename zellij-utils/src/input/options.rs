@@ -591,6 +591,13 @@ pub struct Options {
     #[serde(default)]
     pub resurrect_command_hints: Option<ResurrectCommandHints>,
 
+    /// `harness "<kind>" { ... }` blocks: harness rows over the built-in ones
+    /// ([`crate::harness_config`]). config.kdl only - every process that reads the config
+    /// installs them, and the server again on every reload.
+    #[clap(skip)]
+    #[serde(default)]
+    pub harnesses: Option<Vec<crate::harness_config::HarnessConfig>>,
+
     /// Which recorded commands a restored session offers, and how: "all" (default) offers every
     /// command as a pane waiting to run; "agents" offers only coding agents - `claude`, `codex`,
     /// `opencode`, `pi`, or a command a `resurrect_command_hints` entry names - with how to resume
@@ -1139,6 +1146,7 @@ impl Options {
         let resurrect_command_hints = other
             .resurrect_command_hints
             .or_else(|| self.resurrect_command_hints.clone());
+        let harnesses = other.harnesses.or_else(|| self.harnesses.clone());
         let resurrect_commands = other.resurrect_commands.or(self.resurrect_commands);
         let detect_agents = other.detect_agents.or(self.detect_agents);
         let pane_frame_agent_name = other.pane_frame_agent_name.or(self.pane_frame_agent_name);
@@ -1305,6 +1313,7 @@ impl Options {
             pane_env_drop,
             session_service,
             resurrect_command_hints,
+            harnesses,
             resurrect_commands,
             detect_agents,
             pane_frame_agent_name,
@@ -1458,6 +1467,7 @@ impl Options {
         let resurrect_command_hints = other
             .resurrect_command_hints
             .or_else(|| self.resurrect_command_hints.clone());
+        let harnesses = other.harnesses.or_else(|| self.harnesses.clone());
         let resurrect_commands = other.resurrect_commands.or(self.resurrect_commands);
         let detect_agents = other.detect_agents.or(self.detect_agents);
         let pane_frame_agent_name = other.pane_frame_agent_name.or(self.pane_frame_agent_name);
@@ -1627,6 +1637,7 @@ impl Options {
             pane_env_drop,
             session_service,
             resurrect_command_hints,
+            harnesses,
             resurrect_commands,
             detect_agents,
             pane_frame_agent_name,

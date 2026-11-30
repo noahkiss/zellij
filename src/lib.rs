@@ -96,6 +96,11 @@ fn main() {
 
     {
         let config = Config::try_from(&opts).ok();
+        // every reader of the harness table in this process - list-agents, agent-restart, a
+        // restart's relaunch - reads the config's `harness` blocks over the built-in rows
+        if let Some(rows) = config.as_ref().and_then(|c| c.options.harnesses.as_deref()) {
+            zellij_utils::harness_config::install(rows);
+        }
         // `send-message` reads `default_harness` from the config file by name
         commands::record_config_path(Config::config_file_path(&opts));
         if let Some(Command::Sessions(Sessions::ListAgents {

@@ -1268,6 +1268,11 @@ impl SessionMetaData {
                 // fixed at `FirstClientConnected` and unchanged for the life of the session.
                 set_snapshot_settings(SnapshotSettings::from_options(Some(&new_config.options)));
                 set_terminal_title_format(TerminalTitleFormat::from_options(&new_config.options));
+                // the harness table is one per process too: detection on the pty tick,
+                // serialization and the relaunch all read it
+                zellij_utils::harness_config::install(
+                    new_config.options.harnesses.as_deref().unwrap_or_default(),
+                );
                 crate::agent_mail::set_remote_timeouts(
                     new_config.options.remote_timeouts.unwrap_or_default(),
                 );
@@ -4596,6 +4601,12 @@ pub fn start_server_impl(
                 set_terminal_title_format(TerminalTitleFormat::from_options(
                     &runtime_config_options,
                 ));
+                zellij_utils::harness_config::install(
+                    runtime_config_options
+                        .harnesses
+                        .as_deref()
+                        .unwrap_or_default(),
+                );
                 crate::agent_mail::set_remote_timeouts(
                     runtime_config_options.remote_timeouts.unwrap_or_default(),
                 );
@@ -6860,6 +6871,14 @@ fn apply_new_saved_config(
     new_saved_config: Config,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> bool {
+    // a reload with no client attached propagates no change, and still refreshes the harness rows
+    zellij_utils::harness_config::install(
+        new_saved_config
+            .options
+            .harnesses
+            .as_deref()
+            .unwrap_or_default(),
+    );
     let (changes, dropped_changes) = session_data
         .write()
         .unwrap()

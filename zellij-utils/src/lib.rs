@@ -16,6 +16,7 @@ pub mod envs;
 pub mod errors;
 pub mod focus_wait;
 pub mod graphemes;
+pub mod harness_config;
 pub mod harness_map;
 pub mod home;
 #[cfg(not(windows))]

@@ -460,6 +460,9 @@ impl Setup {
         // note that this can potentially exit the process
         Setup::handle_setup_commands(cli_args);
         let config = Config::try_from(cli_args)?;
+        if let Some(rows) = config.options.harnesses.as_deref() {
+            crate::harness_config::install(rows);
+        }
         let cli_config_options: Option<Options> =
             if let Some(Command::Options(options)) = cli_args.command.clone() {
                 Some(options.into())
@@ -870,6 +873,16 @@ impl Setup {
                     for warning in unknown_entries {
                         writeln!(&mut message, "[CONFIG WARNING]: {}", warning).unwrap();
                     }
+                    let table = crate::harness_config::build(
+                        crate::agent_detect::BUILTIN_HARNESSES,
+                        crate::resurrect_command_hints::BUILTIN_AGENT_RESUMES,
+                        config.options.harnesses.as_deref().unwrap_or_default(),
+                    );
+                    let rows: Vec<String> = crate::harness_config::origins(&table)
+                        .into_iter()
+                        .map(|(kind, origin)| format!("{} ({})", kind, origin.as_str()))
+                        .collect();
+                    writeln!(&mut message, "[HARNESSES]: {}", rows.join(", ")).unwrap();
                 },
                 Err(e) => writeln!(
                     &mut message,
@@ -1145,6 +1158,21 @@ impl Setup {
     }
     fn handle_setup_commands(cli_args: &CliArgs) {
         if let Some(Command::Setup(ref setup)) = &cli_args.command {
+            // the map says where each harness row came from, so it reads the config; a config
+            // that does not parse leaves the built-in rows, and says so
+            if setup.harness_map {
+                match Config::try_from(cli_args) {
+                    Ok(config) => {
+                        if let Some(rows) = config.options.harnesses.as_deref() {
+                            crate::harness_config::install(rows);
+                        }
+                    },
+                    Err(e) => eprintln!(
+                        "the config did not parse, so the harness table is the built-in one: {}",
+                        e
+                    ),
+                }
+            }
             setup.from_cli().map_or_else(
                 |e| {
                     eprintln!("{:?}", e);

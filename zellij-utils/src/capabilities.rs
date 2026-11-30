@@ -70,6 +70,7 @@ pub const CAPABILITIES: &[&str] = &[
     "agent-session-osc",        // OSC 1337 SetUserVar=agent_session, setup --agent-hooks
     "agent-hooks-write",        // setup --agent-hooks --write; doctor keeps the script current
     "harness-map",              // setup --harness-map [--json]: facts and pure screen detector data
+    "harness-config", // harness "<kind>" { ... } config blocks; harness-map and --check name each row's origin
     "program-status-osc", // OSC 7501 answered and kept per pane; state, state_* on list-panes/list-agents --json
     "list-agents-all-sessions", // list-agents --all-sessions, a session key on each row
     "wait-agent-change",  // action wait --for agent-change: blocking agent transitions

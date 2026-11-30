@@ -10876,6 +10876,98 @@ over; the refusals; the own-pane check and the runner's argv; the guard reading 
 the shell's return; the paste; the marker's count, expiry and removal; the watchdog's count with a
 marker; the runner's argv through the real parser; the MCP tool's listing, schema and argv.
 
+### A new agent harness is a config block, not a release
+
+The harness table is data with built-in defaults. A `harness "<kind>" { ... }` block in
+`config.kdl` changes a built-in row or adds one. Detection (`list-agents`, the pane frame name),
+the recorded resume, a restart's relaunch, `--quit-agents` and `agent-restart` all read the merged
+table, in the CLI and in the server. A harness whose session source is new still needs Rust; one
+that keeps its session id in an environment variable, its argv or a file it holds open does not.
+
+```kdl
+harness "quill" {
+    match "quill" "quill-cli"
+    id_env "AGENT_SESSION_ID" "QUILL_SESSION_ID"
+    id_pattern "token" prefix="qs_" min=20 max=40   // or: id_pattern "uuid"
+    session_source "open-file" pattern="sessions/{}.lock"   // or "env", or "argv"
+    resume_args "--session" "{}"
+    picker_args "--pick"
+    session_word "--session" "required"
+    session_word "--pick"
+    id_words "--session"
+    keep_flag "--yolo" bypass=true
+    keep_flag "--mode" short="-m" bypass="unsafe" repeats_default=true {
+        one_of "safe" "fast" "unsafe"
+    }
+    keep_flag "--tools" {
+        list_of "read" "write" "web"
+    }
+    config_default file=".quill/settings.json" key="permissions.mode" bypass_value="unsafe"
+    headless "-p" "--print"
+    quit "/exit"
+}
+```
+
+| Child | Row field | Without it (new kind) |
+|---|---|---|
+| `match` | the argv0 basenames that are this harness | the kind itself |
+| `id_env` | the identity variables, most specific first | `AGENT_SESSION_ID` |
+| `id_pattern` | the id shape a relaunch requires | none: never relaunched |
+| `session_source` | where the server reads the live session | none: never relaunched |
+| `resume_args` | the resume by id, `{}` the id | none: detected, never resumed by id |
+| `picker_args` | the resume with no id | the bare command |
+| `session_word` | a word that picks a session, and whether it takes a value (`none`, `optional`, `required`) | the word before `{}`, and the picker's first word |
+| `id_words` | the session words whose value names the start session | the word before `{}` |
+| `keep_flag` | a launch flag a resume line keeps; `one_of` or `list_of` its allowed values, `bypass=true` or `bypass="<value>"`, `repeats_default=true` (its value is the config default) or `repeats_default="<value>"` | no flags kept |
+| `config_default` | the JSON file under home and the dotted key of the harness's default | none |
+| `headless` | argv words of a headless run, never relaunched | none |
+| `quit` | what `--quit-agents` types | none |
+
+- **Merge.** A block of a built-in kind replaces only the fields it gives; every other field
+  keeps the built-in value. So `harness "claude" { match "claude" "claude-nightly"; }` keeps
+  claude's record probe. A block of a new kind adds a row, matched BEFORE the built-in rows, so it
+  can claim a command a built-in row also matches. A later block of the same kind replaces an
+  earlier one.
+- **Open file.** `session_source "open-file" pattern=...` reads the one file a process under the
+  pane holds open whose path ends in the pattern: `{}` is the id, `*` any run within one path
+  component, and the id must have the `id_pattern` shape when one is given. A process holding
+  several matches is a miss. agy's built-in row is now this rule (`presence/{}.lock`), and the
+  pty tick's rule that an `OSC 1337` report differing from the held file is dropped holds for
+  every open-file row. claude's record and codex's rollout stay Rust probes; a config cannot name
+  them.
+- **Relaunch.** A restart runs a resume line only for a row with `resume_args` holding `{}`, a
+  `session_source` and an `id_pattern`. Every built-in row has all three. A config row without a
+  session source stays prefilled (`NotRun::NoSessionSource`).
+- **Where a row came from.** `setup --harness-map` (text and `--json`, a new `table` key) lists the
+  rows in match order with `built in`, `built in, changed by config` or `config`, their match words
+  and session source. `setup --check` prints `[HARNESSES]: claude (built in), ...` for the config
+  file it checked.
+- **Reload.** The table is one per process. The CLI installs it after it reads its config. The
+  server installs it at the first client, on every config file reload (attached or not) and on
+  every config change, beside the snapshot settings. A long-lived `zellij mcp` keeps the table it started with. The rows keep their
+  `&'static` fields: a config row's strings are leaked into the table built for it, and a table
+  is built only when the blocks differ from the installed ones.
+- **No contract change.** The rows are a config-only option (`Options::harnesses`), never carried
+  over the client/server contract, like `resurrect_command_hints`.
+- **Older builds.** nkmk.50 warns `unknown setting "harness", ignored` for each block and loads
+  the rest of the config (checked with `setup --check`). A build from before the tolerant parser
+  ignores an unknown top-level block without a warning (`docs/config-compatibility.md`). A child or value this build does not know warns and is
+  skipped; a known child with the wrong type fails the config.
+
+agy's built-in row written as a block is `harness_config::AGY_AS_CONFIG`. A test deletes agy's
+built-in row, re-adds it from that block, and holds the row, `list-agents` detection, the recorded
+resume, the argv id, the kept flags and the relaunch judgement to the built-in table's; a server
+test runs agy's open-file probe tests against the config row.
+
+Capability: `harness-config`. Files: `zellij-utils/src/harness_config.rs` (new: the block, the
+merge, the table and its accessor), `agent_detect.rs` (`BUILTIN_HARNESSES`, `harnesses()`, the
+row's `session_source` and `origin`, `open_file_session_id`), `resurrect_command_hints.rs`
+(`BUILTIN_AGENT_RESUMES`), `agent_relaunch.rs` (`NoSessionSource`), `input/options.rs`,
+`kdl/mod.rs`, `harness_map/mod.rs`, `setup.rs`, `capabilities.rs`; `zellij-server/src/lib.rs`
+(install), `resurrect_hints.rs` (the probe reads the row), `pty.rs`; `src/lib.rs` (install),
+`src/mcp/fleet.rs`. Tests: `zellij-utils/src/unit/harness_config_tests.rs` and the server's
+`resurrect_hints` tests.
+
 ## Assessed and deliberately not built
 
 - **An HTTP/WS API on the embedded web server.** Everything it would have exposed already ships

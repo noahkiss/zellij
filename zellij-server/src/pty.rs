@@ -3685,17 +3685,15 @@ impl Pty {
     /// agy fires `SessionStart` only for a new conversation: not on `--conversation`, and not on
     /// an in-app `/resume`. So its `OSC 1337` report can name a conversation it has since left,
     /// while the presence lock it holds names the one it is in now. A report that differs from
-    /// that lock is dropped, so `list-agents` and serialization read the lock.
+    /// that lock is dropped, so `list-agents` and serialization read the lock. The same holds for
+    /// every harness whose session source is an open file, a config row's included.
     fn drop_osc_reports_agy_has_left(&mut self) {
         let left: Vec<u32> = self
             .osc_agent_sessions
             .iter()
             .filter_map(|(terminal_id, report)| {
                 let probe = self.agent_env_probes.get(terminal_id)?;
-                if !matches!(
-                    probe.live_session,
-                    Some(LiveSession::AgyConversation { .. })
-                ) {
+                if !matches!(probe.live_session, Some(LiveSession::OpenFile { .. })) {
                     return None;
                 }
                 let held = self
