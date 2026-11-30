@@ -20,9 +20,9 @@ use zellij_utils::cli::{AttachArgs, CliArgs, Command, SessionLifecycleCli, Sessi
 use zellij_utils::data::AgentListEntry;
 use zellij_utils::envs;
 use zellij_utils::session_lifecycle::{
-    build_verdict, colorterm_for_new_session, env_vars_to_drop, lock_up, own_executable,
-    server_executable, skew_decision, strict_version, term_for_new_session, BuildVerdict,
-    DownOutcome, ExecutableIdentity, SessionFacts, SkewCaller, SkewDecision,
+    build_verdict, colorterm_for_new_session, env_vars_to_drop, executable_of_server, lock_up,
+    own_executable, skew_decision, strict_version, term_for_new_session, the_server_for_session,
+    BuildVerdict, DownOutcome, ExecutableIdentity, SessionFacts, SkewCaller, SkewDecision,
 };
 use zellij_utils::session_service::{
     self, configured_pinned_exe, path_dirs, resolve_service_exe, DisableOutcome, EnableOutcome,
@@ -2195,7 +2195,12 @@ const UPGRADE_RESTART_WAIT_TIMEOUT: u64 = 10;
 /// A healthy tick costs a few `stat`s. A session with a client attached is never restarted, and
 /// that case prints nothing; the build warning still says it once.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn upgrade_clientless_session(name: &str, opts: &CliArgs, theirs: Option<&ExecutableIdentity>) {
+fn upgrade_clientless_session(
+    name: &str,
+    opts: &CliArgs,
+    theirs: Option<&ExecutableIdentity>,
+    stamped: Option<&str>,
+) {
     use std::sync::atomic::Ordering;
     if UPGRADE_RESTARTING.load(Ordering::SeqCst) {
         return;
@@ -2218,15 +2223,38 @@ fn upgrade_clientless_session(name: &str, opts: &CliArgs, theirs: Option<&Execut
     if !this_is_the_pin {
         return;
     }
-    refresh_the_pin_from_the_installed_build(name, &pin);
+    // The tick that sees a new installed build decides nothing more. When it wrote the pin, this
+    // process is the OLD build: its `VERSION` and `SERVER_UNCHANGED` describe the build the pin no
+    // longer holds, and whether the new build needs a restart is the new build's mark to say. The
+    // next tick, 15 s later, execs the new pin and decides with its own mark. Waiting costs one
+    // tick; asking the new pin instead would spawn it and parse its answer, a second source of
+    // the same fact.
+    let saw_a_new_installed_build = refresh_the_pin_from_the_installed_build(name, &pin);
+    // and the fence for a pin replaced since this process started, which Linux shows as this
+    // process's own file reading "(deleted)"
+    let still_the_pin = std::env::current_exe().map_or(false, |own| {
+        zellij_utils::session_lifecycle::is_the_same_file(&own, &pin)
+    });
+    if !zellij_utils::session_lifecycle::upgrade_restart_decided_now(
+        saw_a_new_installed_build,
+        still_the_pin,
+    ) {
+        return;
+    }
     let mode = session_service::configured_upgrade_restarts(extras.as_ref());
     let clientless_for =
         session_service::configured_upgrade_restart_clientless_for(extras.as_ref());
-    restart_onto_the_pin(name, &pin, theirs, mode, clientless_for, opts);
+    restart_onto_the_pin(name, &pin, theirs, stamped, mode, clientless_for, opts);
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn upgrade_clientless_session(_name: &str, _opts: &CliArgs, _theirs: Option<&ExecutableIdentity>) {}
+fn upgrade_clientless_session(
+    _name: &str,
+    _opts: &CliArgs,
+    _theirs: Option<&ExecutableIdentity>,
+    _stamped: Option<&str>,
+) {
+}
 
 /// Where the watchdog records the installed build it last looked at for `session`, so a build it
 /// will not pin costs one `--version` and one line, not one per tick.
@@ -2266,27 +2294,28 @@ fn write_stamp(stamp: &Path, contents: &str) {
     let _ = std::fs::write(stamp, contents);
 }
 
-/// Step 1 of [`upgrade_clientless_session`].
+/// Step 1 of [`upgrade_clientless_session`]. True on the tick that first sees a new installed
+/// build, which is the tick that may have written the pin.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn refresh_the_pin_from_the_installed_build(name: &str, pin: &Path) {
+fn refresh_the_pin_from_the_installed_build(name: &str, pin: &Path) -> bool {
     use zellij_utils::session_lifecycle::{
         file_fingerprint, install_pinned_exe, installed_build_on_path, installed_build_verdict,
         pin_was_made_from, version_from_version_output, InstalledBuild, PinOutcome,
     };
     let Some(source) = installed_build_on_path(pin, &path_dirs()) else {
-        return;
+        return false;
     };
     // the ordinary tick: the pin was made from this file, and the file has not changed
     if pin_was_made_from(&source, pin) {
-        return;
+        return false;
     }
     let Some(fingerprint) = file_fingerprint(&source) else {
-        return;
+        return false;
     };
     let seen = format!("{}\n{}\n", source.display(), fingerprint);
     let stamp = upgrade_seen_stamp(name);
     if std::fs::read_to_string(&stamp).map_or(false, |last| last == seen) {
-        return;
+        return false;
     }
     write_stamp(&stamp, &seen);
     // One process per installed build, not per tick: the stamp above keeps it to the first tick
@@ -2328,6 +2357,8 @@ fn refresh_the_pin_from_the_installed_build(name: &str, pin: &Path) {
             Err(reason) => eprintln!("warning: {}", reason),
         },
     }
+    // the tick that saw a new installed build: whether or not it was pinned, the caller waits
+    true
 }
 
 /// Step 2 of [`upgrade_clientless_session`]. Ends the process when it restarts the session.
@@ -2336,24 +2367,35 @@ fn restart_onto_the_pin(
     name: &str,
     pin: &Path,
     theirs: Option<&ExecutableIdentity>,
+    stamped: Option<&str>,
     mode: session_service::UpgradeRestarts,
     clientless_for: std::time::Duration,
     opts: &CliArgs,
 ) {
     use std::sync::atomic::Ordering;
+    use zellij_utils::consts::VERSION;
     use zellij_utils::session_lifecycle::{
-        clientless_dwell_met, compare_builds, identify_executable, upgrade_restart_allowed,
-        upgrade_restart_wanted,
+        clientless_dwell_met, compare_builds, identify_executable, restart_need,
+        upgrade_restart_allowed, upgrade_restart_wanted, BuildMatch, RestartNeed, SERVER_UNCHANGED,
     };
     let pinned = identify_executable(pin.to_path_buf());
+    // `VERSION` and `SERVER_UNCHANGED` are this process's. They are the pin's, because the caller
+    // decides only on a tick that runs the pin and did not see a new installed build.
+    // `theirs` already carries the server's stamp: a `Same` read off a pin that the macOS as-is
+    // refresh wrote with the release's old mtime reads as replaced (`executable_of_server`)
     let build = compare_builds(Some(&pinned), theirs);
+    let need = match build {
+        BuildMatch::Different => restart_need(VERSION, &SERVER_UNCHANGED, stamped, build),
+        // not read: `upgrade_restart_wanted` stops at the build
+        _ => RestartNeed::NotNeeded(String::new()),
+    };
     let stamp = upgrade_restart_stamp(name);
     let attempt = build_pair(Some(&pinned), None);
     let tried = std::fs::read_to_string(&stamp).map_or(false, |last| last == attempt);
     // the dwell counts from the first tick that finds a restart pending and no client: a stamp
     // left from an earlier upgrade must not meet the next one's dwell at once
     let since_stamp = clientless_since_stamp(name);
-    if !upgrade_restart_wanted(mode, build, tried) {
+    if !upgrade_restart_wanted(mode, build, &need, tried) {
         if !clientless_for.is_zero() {
             let _ = std::fs::remove_file(&since_stamp);
         }
@@ -2718,12 +2760,17 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
         if !as_the_unit {
             println!("ok    session '{}' already running", name);
         }
-        // Asked once and shared: each read of the server's build costs a process scan.
-        let theirs = server_executable(name);
+        // Asked once and shared: each read of the server's build costs a process scan. The same
+        // composition as `server_executable`, keeping the pid for the server's version stamp.
+        let server = the_server_for_session(name);
+        let theirs = server.as_ref().and_then(executable_of_server);
+        let stamped = server
+            .as_ref()
+            .and_then(|server| zellij_utils::sessions::stamped_server_version(name, server.pid));
         // An upgrade reaches the pin, and a session nobody is attached to, from here. The watchdog
         // takes this path every 15 seconds, so everything in it is a `stat` until something has
         // actually changed. See `upgrade_clientless_session`.
-        upgrade_clientless_session(name, opts, theirs.as_ref());
+        upgrade_clientless_session(name, opts, theirs.as_ref(), stamped.as_deref());
         // "already running" is exactly the answer that hides a superseded build: an `up` after an
         // upgrade reports success and leaves the old server serving the session.
         warn_about_a_superseded_build(name, as_the_unit, theirs);

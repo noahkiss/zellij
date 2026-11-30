@@ -4770,7 +4770,9 @@ build", which is the question a script asks.
   `unknown` is an answer, not a failure: `compare_builds` reports it rather than guess.
 * `server_exe_replaced` — present only when it is true: the file the server started from is no
   longer at its path. Every platform can say so since nkmk.23, which compares the file's mtime with
-  the socket's, and a missing file counts since nkmk.25.
+  the socket's, and a missing file counts since nkmk.25. A file that is this build while the
+  server's version stamp names another version counts too: the macOS as-is pin refresh keeps an
+  mtime older than the server.
 * `server_version` — the version the server is running: what its `zellij --version` prints after
   "zellij ", such as `0.45.1-nkmk.36`. Absent when it is not known.
 
@@ -4796,7 +4798,8 @@ turns a read of the socket directory into an execution of whatever those paths p
 hangs while one of them sits on a mount that has gone away. `server_version` comes from one of two
 places instead:
 
-1. `server_build` is `same`. Then the version is the listing binary's own.
+1. `server_build` is `same`. Then the version is the listing binary's own. A stamp that names
+   another version turns that `same` into `different` first (see `server_exe_replaced`).
 2. Otherwise, a stamp the server writes as it starts: `server-version` in its session_info folder,
    holding its pid and then its version. `ls` trusts the stamp only when that pid is the pid
    serving the session now, so a stamp an earlier server left under the same name never counts.
@@ -6343,6 +6346,7 @@ gate, in order:
 |---|---|
 | `upgrade_restarts` is not `never` | nothing |
 | the server is PROVEN another build than the pin (`compare_builds` says `Different`) | nothing; "cannot tell" never restarts |
+| the pin's own `SERVER_UNCHANGED` does not declare the server's stamped version the same server (the `restart_needed` of `ls --json`); a version that is not known reads as needed | nothing |
 | no restart was tried for this pin build yet (`<state-dir>/upgrade-restarted/<session>`) | nothing |
 | the server answers that 0 clients are attached (`ListClients`, asked live) | asked again next tick |
 | the session has been clientless for `upgrade_restart_clientless_for` (`<state-dir>/clientless-since/<session>`) | asked again next tick |
@@ -6396,9 +6400,24 @@ gate, in order:
   build-mismatch warning, once per build pair. A refresh and a restart each print a line to the
   journal or the job's log.
 
-**The limit.** The watchdog process is the old build, so it cannot read the new build's
-[`SERVER_UNCHANGED`](#session-restart---when-idle-a-pre-flight-and-whether-a-restart-is-needed).
-A release that left the server unchanged still restarts a clientless, idle session once.
+**The new pin decides, on the next tick.** The tick that first sees a new installed build runs the
+OLD build, and may have just written the pin. Its own
+[`SERVER_UNCHANGED`](#session-restart---when-idle-a-pre-flight-and-whether-a-restart-is-needed)
+describes the build the pin no longer holds, so that tick stops after step 1. The next tick, 15 s
+later, execs the new pin, and the gate above reads the new build's mark. So a release that
+declares the running server unchanged restarts nothing, and a release that changed the server
+restarts one tick later than before. A tick decides only while its process is still the pin's file:
+on Linux, a pin replaced under it reads `<pin> (deleted)`.
+
+**macOS: the server's version stamp overrules a pin's old mtime.** The as-is refresh keeps the
+release binary's mtime, which is its CI build time. A server started between that build and the
+upgrade bound its socket after that mtime, so the mtime rule (`server_exe_replaced`) missed the
+replaced pin. The pin was compared with itself, `ls --json` said `server_build` `same`, and nothing
+restarted. Now, when the file at a server's path is the same build as this binary but the server
+stamped another version as it started, the file is not what the server runs: the identity reads as
+replaced, for `ls --json`, `session status`, the build warnings and the watchdog alike. One build
+has one version, so the check needs no file time. A server with no stamp (older than nkmk.41) is
+judged by the mtime alone, as before.
 
 **An older binary ignores the key.** From nkmk.18 an unknown `session_service` entry warns and is
 skipped (see `docs/config-compatibility.md`). A value this build does not know warns the same way and

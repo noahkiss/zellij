@@ -1761,10 +1761,29 @@ pub fn the_server_for_session(name: &str) -> Option<ServerProcess> {
     Some(server)
 }
 
-/// The build behind one server process, read out of the OS by its pid.
+/// The build behind one server process, read out of the OS by its pid, corrected by the file's
+/// mtime ([`as_the_server_runs_it`]) and by the version the server stamped as it started
+/// ([`as_the_stamp_says`]).
 pub fn executable_of_server(server: &ServerProcess) -> Option<ExecutableIdentity> {
     let identity = identify_executable(executable_of_pid(server.pid)?);
-    Some(as_the_server_runs_it(identity, &server.socket))
+    let identity = as_the_server_runs_it(identity, &server.socket);
+    // the socket is named by the session id, and the stamp's folder is too
+    let stamped = server
+        .socket
+        .file_name()
+        .and_then(|id| id.to_str())
+        .and_then(|id| crate::sessions::stamped_server_version(id, server.pid));
+    // a server that stamped this build's version, or none, is left as read and costs no more
+    // than the stamp's read; only a contradiction is worth identifying this binary for
+    match stamped {
+        Some(version) if version != crate::consts::VERSION => Some(as_the_stamp_says(
+            identity,
+            own_executable().as_ref(),
+            crate::consts::VERSION,
+            Some(&version),
+        )),
+        _ => Some(identity),
+    }
 }
 
 /// The identity read off a server's executable path, corrected for what that path no longer holds.
@@ -1825,6 +1844,36 @@ fn written_after_the_server_started(identity: &ExecutableIdentity, socket: &Path
 
 fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// fork addition: `theirs`, a running server's identity, corrected by the version the server
+/// stamped as it started. `ours` is the build of version `our_version` it is to be compared with,
+/// and `stamped` is the server's stamped version, already checked against its pid.
+///
+/// **The mtime rule above has a hole on macOS.** The as-is pin refresh keeps the release binary's
+/// mtime, which is the CI build time. A server that started between that build and the upgrade
+/// bound its socket AFTER the new file's mtime, so the replaced pin reads as the file the server
+/// started from. The comparison then sees the new pin against itself and says `Same`.
+///
+/// The stamp closes it without any file time. One build has one `VERSION`, so a server that
+/// stamped another version than ours cannot be running our build. When the identity read off the
+/// path compares `Same` with ours and the stamp disagrees, the file at the path is not the one the
+/// server runs, and the identity is corrected as a replaced file is. No stamp, or a stamp that
+/// agrees, leaves the identity exactly as read: two builds of one version stay the build id's
+/// question.
+pub fn as_the_stamp_says(
+    theirs: ExecutableIdentity,
+    ours: Option<&ExecutableIdentity>,
+    our_version: &str,
+    stamped: Option<&str>,
+) -> ExecutableIdentity {
+    let contradicted = stamped.is_some_and(|version| version != our_version)
+        && compare_builds(ours, Some(&theirs)) == BuildMatch::Same;
+    if contradicted {
+        theirs.read_off_the_wrong_file()
+    } else {
+        theirs
+    }
 }
 
 /// The build of the binary running right now.
@@ -6198,16 +6247,29 @@ pub fn installed_build_verdict(ours: &str, installed: Option<&str>) -> Installed
 }
 
 /// Whether the watchdog looks any further at restarting a session onto the pin: the config allows
-/// it, the running server is PROVEN to be another build than the pin, and no restart has already
-/// been tried for this pin. Only `Different` counts: "cannot tell" never restarts a session.
+/// it, the running server is PROVEN to be another build than the pin, the pin's own
+/// [`SERVER_UNCHANGED`] does not declare that server the same as its own (`need`, from
+/// [`restart_need`]), and no restart has already been tried for this pin. Only `Different` counts:
+/// "cannot tell" never restarts a session, though [`restart_need`] reads it as needed.
 pub fn upgrade_restart_wanted(
     mode: crate::session_service::UpgradeRestarts,
     build: BuildMatch,
+    need: &RestartNeed,
     already_tried: bool,
 ) -> bool {
     mode == crate::session_service::UpgradeRestarts::Clientless
         && build == BuildMatch::Different
+        && matches!(need, RestartNeed::Needed(_))
         && !already_tried
+}
+
+/// fork addition: whether this watchdog tick decides an upgrade restart at all. Not on the tick
+/// that saw a new installed build: that tick may have written the pin, and then this process is
+/// the OLD build, whose `VERSION` and [`SERVER_UNCHANGED`] are stale. The next tick execs the new
+/// pin and decides with the new build's own mark. Not when this process is no longer the pin's
+/// file either, for the same reason.
+pub fn upgrade_restart_decided_now(saw_a_new_installed_build: bool, still_the_pin: bool) -> bool {
+    !saw_a_new_installed_build && still_the_pin
 }
 
 /// The gate itself: no attached client, and an answer that no agent is working. A question the
@@ -6353,15 +6415,174 @@ mod upgrade_tests {
     fn a_restart_is_wanted_only_for_a_proven_mismatch_not_yet_tried() {
         use BuildMatch::*;
         let on = UpgradeRestarts::Clientless;
-        assert!(upgrade_restart_wanted(on, Different, false));
-        assert!(!upgrade_restart_wanted(on, Different, true));
-        assert!(!upgrade_restart_wanted(on, Same, false));
-        assert!(!upgrade_restart_wanted(on, Unknown, false));
+        let needed = RestartNeed::Needed("the server changed".to_owned());
+        assert!(upgrade_restart_wanted(on, Different, &needed, false));
+        assert!(!upgrade_restart_wanted(on, Different, &needed, true));
+        assert!(!upgrade_restart_wanted(on, Same, &needed, false));
+        // `restart_need` reads "cannot tell" as needed; the watchdog still never restarts on it
+        assert!(!upgrade_restart_wanted(on, Unknown, &needed, false));
         assert!(!upgrade_restart_wanted(
             UpgradeRestarts::Never,
             Different,
+            &needed,
             false
         ));
+    }
+
+    /// The mark of the pin decides between a proven mismatch that needs a restart and one that
+    /// does not, through the same `restart_need` that `session status` and `ls --json` read.
+    #[test]
+    fn a_server_the_pin_declares_unchanged_is_not_restarted() {
+        const MARK: ServerUnchanged = ServerUnchanged {
+            declared_for: "0.46.0-nkmk.8",
+            same_server_as: &["0.46.0-nkmk.7"],
+        };
+        let on = UpgradeRestarts::Clientless;
+        let wanted = |running: Option<&str>, build: BuildMatch| {
+            let need = restart_need("0.46.0-nkmk.8", &MARK, running, build);
+            upgrade_restart_wanted(on, build, &need, false)
+        };
+        // the same server, declared: no restart
+        assert!(!wanted(Some("0.46.0-nkmk.7"), BuildMatch::Different));
+        // a changed server: a restart
+        assert!(wanted(Some("0.46.0-nkmk.6"), BuildMatch::Different));
+        // a server whose version is not known: a restart, as before the mark was read
+        assert!(wanted(None, BuildMatch::Different));
+        // a mark left from the release before is no statement
+        let stale = |running: Option<&str>| {
+            let need = restart_need("0.46.0-nkmk.9", &MARK, running, BuildMatch::Different);
+            upgrade_restart_wanted(on, BuildMatch::Different, &need, false)
+        };
+        assert!(stale(Some("0.46.0-nkmk.7")));
+    }
+
+    /// An upgrade from a build whose server changed onto one that declares it unchanged. The tick
+    /// that refreshes the pin runs the old build, whose mark knows nothing of the new one and reads
+    /// "needed". It decides nothing. The next tick runs the new pin, and its mark says "not needed".
+    #[test]
+    fn the_tick_that_refreshes_the_pin_leaves_the_decision_to_the_next() {
+        const OLD: ServerUnchanged = ServerUnchanged {
+            declared_for: "0.46.0-nkmk.7",
+            same_server_as: &[],
+        };
+        const NEW: ServerUnchanged = ServerUnchanged {
+            declared_for: "0.46.0-nkmk.8",
+            same_server_as: &["0.46.0-nkmk.7"],
+        };
+        let on = UpgradeRestarts::Clientless;
+        let running = Some("0.46.0-nkmk.7");
+        let restarts = |ours: &str, mark: &ServerUnchanged, saw_new: bool, still_pin: bool| {
+            let need = restart_need(ours, mark, running, BuildMatch::Different);
+            upgrade_restart_decided_now(saw_new, still_pin)
+                && upgrade_restart_wanted(on, BuildMatch::Different, &need, false)
+        };
+        // the old build's own mark alone would restart: the stale-mark trap
+        assert!(matches!(
+            restart_need("0.46.0-nkmk.7", &OLD, running, BuildMatch::Different),
+            RestartNeed::Needed(_)
+        ));
+        // tick 1, the old build, which just wrote the pin: no decision
+        assert!(!restarts("0.46.0-nkmk.7", &OLD, true, true));
+        // the same tick on Linux, where the old process's file now reads "(deleted)"
+        assert!(!restarts("0.46.0-nkmk.7", &OLD, true, false));
+        // tick 2, the new pin: its mark declares the running server the same
+        assert!(!restarts("0.46.0-nkmk.8", &NEW, false, true));
+        // and a new pin that changed the server restarts on tick 2, not before
+        let changed = ServerUnchanged {
+            declared_for: "0.46.0-nkmk.8",
+            same_server_as: &[],
+        };
+        assert!(!restarts("0.46.0-nkmk.8", &changed, true, true));
+        assert!(restarts("0.46.0-nkmk.8", &changed, false, true));
+    }
+
+    fn identity(path: &str, file_id: (u64, u64), build_id: &[u8]) -> ExecutableIdentity {
+        ExecutableIdentity {
+            path: PathBuf::from(path),
+            file_id: Some(file_id),
+            build_id: Some(build_id.to_vec()),
+            size: Some(41_000_000),
+            replaced: false,
+        }
+    }
+
+    /// The macOS as-is refresh: the server's path now holds the new pin, with an mtime older than
+    /// the server's socket, so the identity read off the path is the pin's own. The server's
+    /// stamp names the old version, and that is what tells them apart.
+    #[test]
+    fn a_stamp_naming_another_version_overrules_a_same_read_off_the_path() {
+        let pin = identity("/pin/zellij", (9, 2), b"new");
+        let read_off_the_path = pin.clone();
+        assert_eq!(
+            compare_builds(Some(&pin), Some(&read_off_the_path)),
+            BuildMatch::Same,
+            "the trap: the replaced file compares as the pin itself"
+        );
+        let running = as_the_stamp_says(
+            read_off_the_path.clone(),
+            Some(&pin),
+            "0.46.0-nkmk.8",
+            Some("0.46.0-nkmk.7"),
+        );
+        assert!(running.replaced);
+        assert_eq!(running.build_id, None, "nothing read off the wrong file");
+        assert_eq!(
+            compare_builds(Some(&pin), Some(&running)),
+            BuildMatch::Different
+        );
+        // and the restart decision then reads the mark for the stamped version
+        let need = restart_need(
+            "0.46.0-nkmk.8",
+            &ServerUnchanged {
+                declared_for: "0.46.0-nkmk.8",
+                same_server_as: &[],
+            },
+            Some("0.46.0-nkmk.7"),
+            BuildMatch::Different,
+        );
+        assert!(upgrade_restart_wanted(
+            UpgradeRestarts::Clientless,
+            BuildMatch::Different,
+            &need,
+            false
+        ));
+    }
+
+    #[test]
+    fn a_stamp_that_agrees_or_is_missing_leaves_the_identity_as_read() {
+        let pin = identity("/pin/zellij", (9, 2), b"new");
+        let same = pin.clone();
+        // the server stamped our version: it runs this build
+        assert_eq!(
+            as_the_stamp_says(
+                same.clone(),
+                Some(&pin),
+                "0.46.0-nkmk.8",
+                Some("0.46.0-nkmk.8")
+            ),
+            same
+        );
+        // no stamp (a server older than the stamp): only the file can say
+        assert_eq!(
+            as_the_stamp_says(same.clone(), Some(&pin), "0.46.0-nkmk.8", None),
+            same
+        );
+        // a proven other build stays as read: the stamp only overrules a `Same`
+        let other = identity("/pin/zellij", (9, 1), b"old");
+        assert_eq!(
+            as_the_stamp_says(
+                other.clone(),
+                Some(&pin),
+                "0.46.0-nkmk.8",
+                Some("0.46.0-nkmk.7")
+            ),
+            other
+        );
+        // with nothing to compare against, nothing is overruled
+        assert_eq!(
+            as_the_stamp_says(same.clone(), None, "0.46.0-nkmk.8", Some("0.46.0-nkmk.7")),
+            same
+        );
     }
 
     #[test]

@@ -1154,7 +1154,8 @@ pub struct SessionListEntry {
 /// at. It also hangs while one of them is on a mount that has gone away. So `server_version` comes
 /// from one of two places, and from nowhere else:
 ///
-/// 1. The build is `same` as this one. Then the version is this binary's own.
+/// 1. The build is `same` as this one. Then the version is this binary's own. A stamp naming
+///    another version first overrules a `same` read off the path (`executable_of_server`).
 /// 2. Otherwise, the stamp the server wrote into its session_info folder as it started. The stamp
 ///    names the pid that wrote it, and it counts only when that pid is the pid serving the
 ///    session now. A stamp left by an earlier server under the same name never counts.
@@ -1249,7 +1250,8 @@ pub fn running_server_identity(
     (fields.server_version, build)
 }
 
-/// The version of the server with `pid`, from what `server_identity_fields` knows about it.
+/// The version of the server with `pid`, from what `server_identity_fields` knows about it. A
+/// `Same` verdict has already been checked against the stamp (`executable_of_server`).
 fn server_version(
     verdict: crate::session_lifecycle::BuildMatch,
     stamp: Option<&str>,
@@ -1259,6 +1261,14 @@ fn server_version(
         return Some(VERSION.to_owned());
     }
     version_from_stamp(stamp?, pid)
+}
+
+/// The version the server with `pid` stamped for session `name` as it started. `None` when there
+/// is no stamp, or the stamp was written by another pid.
+pub fn stamped_server_version(name: &str, pid: u32) -> Option<String> {
+    let stamp =
+        std::fs::read_to_string(server_version_stamp_file_name(&session_id_for(name))).ok()?;
+    version_from_stamp(&stamp, pid)
 }
 
 /// What a server writes into its version stamp: its pid, then its version, a line each.
