@@ -1249,6 +1249,15 @@ pub(crate) fn background_jobs_main(
                 if !session_id.is_empty() {
                     let _ = std::fs::remove_file(session_info_cache_file_name(&session_id));
                 }
+                // fork: the version stamp and the web requests in flight go with the session
+                zellij_utils::sessions::remove_own_server_version_stamp(&session_id);
+                drain_web_requests(&web_requests_in_flight, WEB_REQUEST_DRAIN_TIMEOUT);
+                return Ok(());
+            },
+        }
+    }
+}
+
 /// Records an attention idle check for `pane_id` due at `deadline`, and says whether a timer
 /// task has to be spawned for it. The earliest pending deadline wins: a later request never
 /// postpones an earlier one (a command check behind an idle check), and an earlier one gets a
