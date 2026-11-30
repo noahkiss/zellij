@@ -1540,7 +1540,7 @@ zellij session restart [NAME] [--fresh | --restore ID] [--force | --when-idle [-
 ```
 
 - Every `session` subcommand resolves its session name the same way: the positional `NAME`, else
-  the global `--session`, else the current session (`ZELLIJ_SESSION_NAME`), else the config's
+  the global `--session`, else the current session (`own_session_name()`), else the config's
   `session_name`. A `NAME` and a different `--session` refuse with exit 2 and change nothing.
   Before this, `zellij --session other session restart` from a pane restarted the current session.
 
@@ -2107,7 +2107,8 @@ facts a pane's rc chain **cannot re-derive** belong there.
   of the pty whoever created the session. Without it nvim colourschemes, `delta`, `bat` and `eza`
   fall back to 256 colours in a launcher-created session and look right in a terminal opened beside
   it. A value already set is never overridden.
-- **`ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID` are unset.** `restart` already scrubbed them,
+- **`ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_SESSION_ID`, `ZELLIJ_PANE_ID` are unset.** `restart`
+  already scrubbed them,
   for its own reason. `up` did not, and a launcher can be handed them: `systemctl --user
   import-environment` and `dbus-update-activation-environment --systemd`, both ordinary desktop
   idioms, copy a pane's environment into the user manager, and the unit inherits it from there.
@@ -3407,6 +3408,11 @@ Backspace are all bound in that plugin, and every *unmodified* character is filt
 point is why this is a guard function and not an or-pattern: `BareKey::Delete | BareKey::Char('k')`
 under one shared guard would accept a bare `k`, so the first search for a session with a k in its
 name would delete one instead. Each key tests its own modifiers.
+
+Upstream 0.46.1 turns a Backspace on an empty filter into `Delete`, the kill key. The fork keeps
+it a Backspace, which erases nothing there: a bare key never kills or deletes a session, and the
+reflex of erasing one character too many must not either. `Ctrl+k` covers the keyboards with no
+Delete key.
 
 The widest tier of each help line advertises `<Del/Ctrl k>`; narrower tiers keep `<Del>` rather than
 drop a whole entry to fit it. The sessions browser's all-keys list (`F1`) names `<Del/Ctrl k>` too.
@@ -5964,6 +5970,44 @@ is `session up`'s own wait for a server it just spawned, backs off up to 1.5s ov
 is unrelated to this path — a slow `launchd` start (15-20s, measured) never reaches
 `connect_to_server` until `wait_for_server` has already decided the server is up.
 
+### A pane's own session: busy is not ended, and a rename is followed
+
+Upstream 0.46.1 gives every pane `ZELLIJ_SESSION_ID`, and a CLI call from a pane without
+`--session` goes to the session with that id (`this_panes_session`). The fork changes three things
+around it.
+
+- **A busy server is not an ended session.** Upstream counts the pane's session as running only
+  when it is in `zellij ls`. The fork's listing probe gives a server 2 s to answer, so a busy
+  server dropped out and its own panes were told "The session this pane belonged to ('X') has
+  ended." The fork asks whether a server holds the pane's socket instead
+  (`pane_session_in`, `socket_path_is_occupied`), and waits for no answer.
+- **A call from a pane whose session ended exits 2** on every entry point: `action`, `subscribe`,
+  `events`, `prompt` and `--layout` (`PANE_SESSION_ENDED_EXIT_CODE`). Upstream exits 1, except for
+  `prompt`. In this fork 2 is a miss: the request was well-formed and nothing answered it.
+- **One answer to "my session".** `ZELLIJ_SESSION_NAME` keeps the old name after
+  `rename-session`; the id follows the rename. Every fork check of "is this the caller's session"
+  asks `own_session_name()`: the session the id names while its server runs, else
+  `ZELLIJ_SESSION_NAME`. So `self` in `list-panes` and `list-agents`, `whoami`, `agent-restart`'s
+  own-pane check, `agent-send`'s caller exclusion, a reply's session, the sender address, the
+  targetless-verb guard, the stacked new-pane anchor, the session lifecycle default name, and the
+  `session down` refusal from inside all name the renamed session.
+
+### `zellij events` takes pane handles and does not hang on an older server
+
+Upstream 0.46.1's `zellij events` gets the fork's guards that `subscribe` has:
+
+- `--pane-id` takes every form a pane answers to (handle, uuid, id). A malformed target exits 1,
+  and a target no live pane answers to exits 2.
+- It warns once about a stale server build (`check_server_build`), or refuses in strict mode.
+- A server older than `events` drops the subscription it cannot decode and says nothing, and the
+  stream waited forever. The client now always asks for the initial state, and drops it when
+  `--no-initial-state` was given. No initial state within 5 s means the server predates the
+  stream: it prints that and exits 2, as `action watch` does.
+
+The fork's render path reports a focus move inside a tab (it rebuilds the pane manifest when focus
+moved since the last report). It now feeds `events` subscribers too, so a `pane_focused` event
+arrives with the move, not at the next full report.
+
 ### A plugin pinning a pane did not tell anyone it had
 
 `PluginCommand::SetFloatingPanePinned` reaches `Screen::set_floating_pane_pinned`, but its
@@ -7729,6 +7773,11 @@ caller stood. A command-less pane has not — it inherits from the pane you were
 `Pty::fill_cwd` does by filling a directory that is still `None`. So the new action carries only a
 directory the caller actually named. Nothing is filled in on their behalf, and a bare
 `zellij action new-pane` opens exactly where it did before.
+
+**With no `default_shell` configured, the pane is a shell pane, not a command pane.** The route
+sends upstream 0.46.1's default-shell request (`RunCommandAction::default_shell_in`) with the
+directory. The pty thread resolves it to the default shell in that directory, with a shell pane's
+title, and it serializes and resurrects as a shell pane.
 
 **`--borderless` now reaches `--stacked` too.** The old `Action::NewStackedPane` had no field for
 it, so `new-pane --stacked --borderless` ignored the flag while `new-pane --stacked --borderless
@@ -10281,7 +10330,7 @@ reads stdin).
   instructions carry one static sentence that says so; the tool names no follow-up. **`zellij action message-status [<id>]`** prints the held records, then
   the settled ones. `--reply-to <id>` alone looks up that message's sender in this session and
   sends there; a sender on another machine is refused with the command to run (the MCP tool
-  routes it). "This session" is `--session`, or the replying pane's own `ZELLIJ_SESSION_NAME`,
+  routes it). "This session" is `--session`, or the replying pane's own session by its current name,
   never the one session that happens to be running: ids repeat from session to session, so an
   id missing there is a miss (exit 2), not a match in another session.
 - **`zellij action message-show <id>`** prints the whole text of a message this session holds

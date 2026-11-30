@@ -1291,7 +1291,7 @@ pub(crate) fn resolve_session_name(session_name: Option<String>, opts: &CliArgs)
     let name = choose_session_name(
         session_name,
         opts.session.clone(),
-        || envs::get_session_name().ok(),
+        zellij_utils::sessions::own_session_name,
         || {
             get_config_options_from_cli_args(opts)
                 .ok()
@@ -1341,7 +1341,7 @@ fn choose_session_name(
 /// `down` typed inside the session it names would never come back to report anything. `restart`
 /// leaves the process tree before it does the same thing, and is the supported way in.
 fn refuse_from_inside(name: &str) {
-    if envs::get_session_name().ok().as_deref() == Some(name) {
+    if zellij_utils::sessions::own_session_name().as_deref() == Some(name) {
         eprintln!(
             "Refusing to tear down '{}' from inside it - this shell would be killed mid-run.",
             name
@@ -1888,7 +1888,9 @@ fn restart_dry_run(name: &str, force: bool, opts: &CliArgs) -> i32 {
 /// agent's tool call and an SSH caller have no terminal there, and never wait.
 fn hold_a_pane_that_would_close(name: &str) {
     use std::io::IsTerminal;
-    if envs::get_session_name().ok().as_deref() != Some(name) || !io::stdin().is_terminal() {
+    if zellij_utils::sessions::own_session_name().as_deref() != Some(name)
+        || !io::stdin().is_terminal()
+    {
         return;
     }
     eprintln!("Press Enter to close.");
@@ -2892,7 +2894,7 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
     // `up` that found the session healthy has already returned, so nothing here touches a session
     // that exists, and `restart` ends in this function and is covered by it.
 
-    // "Which session am I in" is read from these three. A launcher's environment has none - but
+    // "Which session am I in" is read from these four. A launcher's environment has none - but
     // `systemctl --user import-environment` and `dbus-update-activation-environment --systemd`, run
     // from inside a pane as a desktop session ordinarily does, put a pane's copies into the user
     // manager's environment, and from there into this unit. zellij would then believe it is running
@@ -2903,6 +2905,7 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
     for var in [
         envs::ZELLIJ_ENV_KEY,
         envs::SESSION_NAME_ENV_KEY,
+        envs::SESSION_ID_ENV_KEY,
         "ZELLIJ_PANE_ID",
     ] {
         std::env::remove_var(var);
@@ -3335,6 +3338,7 @@ fn restart(
     for var in [
         envs::ZELLIJ_ENV_KEY,
         envs::SESSION_NAME_ENV_KEY,
+        envs::SESSION_ID_ENV_KEY,
         "ZELLIJ_PANE_ID",
     ] {
         std::env::remove_var(var);

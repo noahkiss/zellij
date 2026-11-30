@@ -520,6 +520,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn the_agents_own_pane_is_recognised_after_a_rename() {
+        use zellij_utils::sessions::{own_session_name_from, pane_session_in};
+        // "work" was renamed "renamed": the pane's id names the new session, its
+        // ZELLIJ_SESSION_NAME still says "work", and the call is routed to "renamed"
+        let dir = tempfile::tempdir().unwrap();
+        let _server = zellij_utils::consts::ipc_bind(&dir.path().join("a1")).unwrap();
+        let session = pane_session_in(
+            dir.path(),
+            "a1".to_owned(),
+            Some("work".to_owned()),
+            |id| (id == "a1").then(|| "renamed".to_owned()),
+            |name| (name == "renamed").then(|| "a1".to_owned()),
+        );
+        let own = own_session_name_from(session, Some("work".to_owned()));
+        assert!(is_own_pane(3, "renamed", Some("3"), own.as_deref()));
+    }
+
+    #[test]
     fn the_runner_gets_the_same_restart_without_detach() {
         let request = Request {
             mode: Mode::Fresh,

@@ -154,8 +154,7 @@ pub fn start_cli_client(
                         os_input
                             .env_variable("ZELLIJ_PANE_ID")
                             .and_then(|id| id.parse().ok()),
-                        os_input.env_variable("ZELLIJ_SESSION_NAME").as_deref()
-                            == Some(session_name),
+                        zellij_utils::sessions::own_session_name().as_deref() == Some(session_name),
                     )
                 } else {
                     lines
@@ -1893,7 +1892,7 @@ fn agent_restart(
         terminal_id,
         session_name,
         std::env::var("ZELLIJ_PANE_ID").ok().as_deref(),
-        std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref(),
+        zellij_utils::sessions::own_session_name().as_deref(),
     );
     if (detach || own) && !runner {
         return match spawn_restart_runner(
@@ -2471,7 +2470,7 @@ fn agent_snapshot(
         std::env::var("ZELLIJ_PANE_ID")
             .ok()
             .and_then(|id| id.parse().ok()),
-        std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref() == Some(session_name),
+        zellij_utils::sessions::own_session_name().as_deref() == Some(session_name),
     );
     if let Some(panes) = filter {
         agents.retain(|agent| {
@@ -2769,8 +2768,7 @@ pub fn start_whoami_client(
     session_name: &str,
     output_json: bool,
 ) -> i32 {
-    if std::env::var("ZELLIJ_SESSION_NAME")
-        .ok()
+    if zellij_utils::sessions::own_session_name()
         .as_deref()
         .is_some_and(|own_session| own_session != session_name)
     {
@@ -2881,7 +2879,7 @@ fn agents_of_session(
         std::env::var("ZELLIJ_PANE_ID")
             .ok()
             .and_then(|id| id.parse().ok()),
-        std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref() == Some(session_name),
+        zellij_utils::sessions::own_session_name().as_deref() == Some(session_name),
     );
     Ok(agents)
 }
@@ -4280,6 +4278,7 @@ fn listed_sessions(
     scope: &[String],
 ) -> Result<Vec<(String, Vec<PaneListEntry>, ListAgentsResponse)>, String> {
     let mut listed = Vec::new();
+    let own_session = zellij_utils::sessions::own_session_name();
     for session in scope {
         match panes_of_session(make_os_input(), session) {
             Ok(panes) => {
@@ -4290,7 +4289,7 @@ fn listed_sessions(
                     std::env::var("ZELLIJ_PANE_ID")
                         .ok()
                         .and_then(|id| id.parse().ok()),
-                    std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref() == Some(session.as_str()),
+                    own_session.as_deref() == Some(session.as_str()),
                 );
                 listed.push((session.clone(), panes, agents));
             },
@@ -5021,7 +5020,7 @@ fn sender_address(
     make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
 ) -> (String, Option<String>, Option<String>) {
     let host = zellij_utils::shared::short_hostname();
-    let session = std::env::var("ZELLIJ_SESSION_NAME").ok();
+    let session = zellij_utils::sessions::own_session_name();
     let pane_id: Option<u32> = std::env::var("ZELLIJ_PANE_ID")
         .ok()
         .and_then(|id| id.parse().ok());
@@ -6217,35 +6216,179 @@ pub fn start_events_client(
         process::exit(1);
     }
 
+    // fork: the initial state is always asked for, and dropped here when the caller declined it.
+    // It is the server's first answer, so a server too old to know the subscription is told
+    // apart from a quiet session by its silence, instead of waiting forever
     os_input.send_to_server(ClientToServerMsg::SubscribeToEvents {
         filter: CliEventFilter {
             event_types: events_cli.event_types,
             pane_ids,
             tab_ids: events_cli.tab_id,
-            initial_state: !events_cli.no_initial_state,
+            initial_state: true,
         },
     });
 
-    let mut stdout = os_input.get_stdout_writer();
-
-    loop {
-        match os_input.recv_from_server() {
-            Some((ServerToClientMsg::SessionEvent { json }, _)) => {
-                if writeln!(stdout, "{}", json).is_err() || stdout.flush().is_err() {
-                    break;
-                }
-            },
-            Some((ServerToClientMsg::Exit { .. }, _)) => break,
-            Some((ServerToClientMsg::LogError { lines }, _)) => {
-                for line in lines {
-                    eprintln!("{}", line);
-                }
-                process::exit(2);
-            },
-            None => break,
-            _ => {},
+    let (sender, messages) = mpsc::channel();
+    let reader = os_input.box_clone();
+    std::thread::spawn(move || {
+        while let Some((message, _)) = reader.recv_from_server() {
+            if sender.send(message).is_err() {
+                break;
+            }
         }
+    });
+    let mut stdout = os_input.get_stdout_writer();
+    let end = events_stream_loop(
+        &messages,
+        session_name,
+        !events_cli.no_initial_state,
+        SESSION_EVENT_HELLO_TIMEOUT,
+        &mut |json| writeln!(stdout, "{}", json).is_ok() && stdout.flush().is_ok(),
+    );
+    match end {
+        EventsStreamEnd::Done => {},
+        EventsStreamEnd::NoStream(message) => {
+            eprintln!("{}", message);
+            process::exit(2);
+        },
+        EventsStreamEnd::Error(lines) => {
+            for line in lines {
+                eprintln!("{}", line);
+            }
+            process::exit(2);
+        },
     }
 
     os_input.send_to_server(ClientToServerMsg::ClientExited);
+}
+
+/// fork: how a `zellij events` stream ended.
+#[derive(Debug, PartialEq, Eq)]
+enum EventsStreamEnd {
+    /// The reader or the session went away.
+    Done,
+    /// The server sent no initial state in time: it predates `zellij events`.
+    NoStream(String),
+    /// The server refused the subscription.
+    Error(Vec<String>),
+}
+
+/// fork: print each session event until the stream ends. The first event is the initial state;
+/// it is printed only when asked for, and a server that sends nothing within `hello_timeout` is
+/// called too old.
+fn events_stream_loop(
+    messages: &mpsc::Receiver<ServerToClientMsg>,
+    session_name: &str,
+    print_initial_state: bool,
+    hello_timeout: Duration,
+    print: &mut dyn FnMut(&str) -> bool,
+) -> EventsStreamEnd {
+    let hello_deadline = Instant::now() + hello_timeout;
+    let mut said_hello = false;
+    loop {
+        let message = if said_hello {
+            messages.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            messages.recv_timeout(hello_deadline.saturating_duration_since(Instant::now()))
+        };
+        match message {
+            Ok(ServerToClientMsg::SessionEvent { json }) => {
+                let is_initial_state = !said_hello;
+                said_hello = true;
+                if is_initial_state && !print_initial_state {
+                    continue;
+                }
+                if !print(&json) {
+                    return EventsStreamEnd::Done;
+                }
+            },
+            Ok(ServerToClientMsg::Exit { .. }) => return EventsStreamEnd::Done,
+            Ok(ServerToClientMsg::LogError { lines }) => return EventsStreamEnd::Error(lines),
+            Ok(_) => {},
+            Err(RecvTimeoutError::Timeout) => {
+                return EventsStreamEnd::NoStream(format!(
+                    "Session '{}' did not start an event stream: its server predates `zellij \
+                     events`. Restart the session on this build to stream its events.",
+                    session_name
+                ))
+            },
+            Err(RecvTimeoutError::Disconnected) => return EventsStreamEnd::Done,
+        }
+    }
+}
+
+#[cfg(test)]
+mod events_stream_tests {
+    use super::*;
+
+    fn event(json: &str) -> ServerToClientMsg {
+        ServerToClientMsg::SessionEvent {
+            json: json.to_owned(),
+        }
+    }
+
+    fn run(
+        messages: &mpsc::Receiver<ServerToClientMsg>,
+        print_initial_state: bool,
+    ) -> (EventsStreamEnd, Vec<String>) {
+        let mut printed = vec![];
+        let end = events_stream_loop(
+            messages,
+            "work",
+            print_initial_state,
+            Duration::from_millis(50),
+            &mut |json| {
+                printed.push(json.to_owned());
+                true
+            },
+        );
+        (end, printed)
+    }
+
+    #[test]
+    fn a_server_that_never_answers_the_subscription_is_called_too_old() {
+        let (sender, messages) = mpsc::channel();
+        // every routed message is followed by this, whether the server understood it or not
+        sender.send(ServerToClientMsg::UnblockInputThread).unwrap();
+        let (end, printed) = run(&messages, true);
+        match end {
+            EventsStreamEnd::NoStream(message) => {
+                assert!(message.contains("'work'"), "{}", message);
+                assert!(message.contains("predates"), "{}", message);
+            },
+            other => panic!("expected NoStream, got {:?}", other),
+        }
+        assert!(printed.is_empty());
+        drop(sender);
+    }
+
+    #[test]
+    fn the_initial_state_is_dropped_when_it_was_not_asked_for() {
+        let (sender, messages) = mpsc::channel();
+        sender.send(event("initial")).unwrap();
+        sender.send(event("pane_focused")).unwrap();
+        drop(sender);
+        assert_eq!(
+            run(&messages, false),
+            (EventsStreamEnd::Done, vec!["pane_focused".to_owned()])
+        );
+    }
+
+    #[test]
+    fn the_initial_state_is_printed_when_asked_for_and_the_stream_outlives_the_hello_timeout() {
+        let (sender, messages) = mpsc::channel();
+        sender.send(event("initial")).unwrap();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            sender.send(event("tab_created")).unwrap();
+        });
+        assert_eq!(
+            run(&messages, true),
+            (
+                EventsStreamEnd::Done,
+                vec!["initial".to_owned(), "tab_created".to_owned()]
+            )
+        );
+        late.join().unwrap();
+    }
 }

@@ -694,6 +694,7 @@ fn run_notice(argv: &[String]) -> Result<(), String> {
         .env_remove("ZELLIJ")
         .env_remove("ZELLIJ_PANE_ID")
         .env_remove("ZELLIJ_SESSION_NAME")
+        .env_remove("ZELLIJ_SESSION_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

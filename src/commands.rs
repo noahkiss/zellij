@@ -369,6 +369,7 @@ fn start_terminal_app(
     command
         .env_remove(zellij_utils::envs::ZELLIJ_ENV_KEY)
         .env_remove(zellij_utils::envs::SESSION_NAME_ENV_KEY)
+        .env_remove(zellij_utils::envs::SESSION_ID_ENV_KEY)
         .env_remove("ZELLIJ_PANE_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -792,7 +793,7 @@ pub(crate) fn send_action_to_session(
         names.sort();
         let own = requested_session_name
             .clone()
-            .or_else(|| envs::get_session_name().ok());
+            .or_else(zellij_utils::sessions::own_session_name);
         let mut cli_action = cli_action;
         // a bare word is looked for on the other hosts too; the pick is sent to by its handle
         match search_the_fleet(&cli_action, &names) {
@@ -817,8 +818,8 @@ pub(crate) fn send_action_to_session(
         process::exit(exit_status);
     }
     // a reply looks its message up only in the session the replying pane is in: `--session`, or
-    // the pane's own ZELLIJ_SESSION_NAME. Never the one session that happens to be running, which
-    // the choice below would fall back to: ids repeat from session to session
+    // the pane's own session, by its current name. Never the one session that happens to be
+    // running, which the choice below would fall back to: ids repeat from session to session
     if let zellij_utils::cli::CliAction::SendMessage {
         reply_to: Some(_),
         to: None,
@@ -827,7 +828,7 @@ pub(crate) fn send_action_to_session(
     {
         let own = requested_session_name
             .clone()
-            .or_else(|| envs::get_session_name().ok());
+            .or_else(zellij_utils::sessions::own_session_name);
         let exit_status = send_message(
             &cli_action,
             own.as_deref(),
@@ -890,7 +891,7 @@ pub(crate) fn send_action_to_session(
     // a pane's own session wins over the one session that happens to be running. A pane whose
     // session has ended is a miss (exit 2), like every other session nothing answers to
     if requested_session_name.is_none() {
-        if let Some(session_name) = session_of_this_pane(2) {
+        if let Some(session_name) = session_of_this_pane(PANE_SESSION_ENDED_EXIT_CODE) {
             attach_with_cli_client(cli_action, &session_name, config, output_json);
             return;
         }
@@ -943,36 +944,8 @@ pub(crate) fn subscribe_to_session(
     _config: Option<Config>,
 ) {
     let session_name = session_to_subscribe_from_here(requested_session_name);
-    // `--pane-id` takes every form a pane answers to, here as everywhere else. The two id forms
-    // mean the same thing without asking anyone; a handle or a uuid names a pane only against the
-    // session's live panes, so it is resolved before the subscription goes out and the stream is
-    // opened on a pane id like it always was.
     let mut subscribe_cli = subscribe_cli;
-    for target in subscribe_cli.pane_id.iter_mut() {
-        match target.parse::<PaneTarget>() {
-            // a string that names no pane in any form is malformed input: an error, exit 1
-            Err(malformed) => {
-                eprintln!("{}", malformed);
-                std::process::exit(1);
-            },
-            // an id form is the same pane in any session, so nothing is asked
-            Ok(PaneTarget::Id(_)) => continue,
-            Ok(_) => match zellij_client::cli_client::resolve_pane_target(
-                Box::new(get_os_input(
-                    zellij_client::os_input_output::get_cli_client_os_input,
-                )),
-                &session_name,
-                target,
-            ) {
-                Ok(pane_id) => *target = pane_id.to_string(),
-                // a well-formed target no live pane answers to is a miss, exit 2
-                Err(message) => {
-                    eprintln!("{}", message);
-                    std::process::exit(2);
-                },
-            },
-        }
-    }
+    resolve_pane_targets(&mut subscribe_cli.pane_id, &session_name);
     // a subscription reads a session for as long as it runs, so a stale server is said here too
     zellij_utils::session_lifecycle::check_server_build(&session_name);
     let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
@@ -988,20 +961,62 @@ pub(crate) fn stream_session_events(
     requested_session_name: Option<String>,
 ) {
     let session_name = session_to_subscribe_from_here(requested_session_name);
+    // fork: the same pane targets and stale-server check as `subscribe`
+    let mut events_cli = events_cli;
+    resolve_pane_targets(&mut events_cli.pane_id, &session_name);
+    zellij_utils::session_lifecycle::check_server_build(&session_name);
     let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
     zellij_client::cli_client::start_events_client(Box::new(os_input), &session_name, events_cli);
+}
+
+/// fork: turn every `--pane-id` of a stream into an id form, or exit: a malformed target exits 1,
+/// a target no live pane answers to exits 2.
+fn resolve_pane_targets(targets: &mut [String], session_name: &str) {
+    // `--pane-id` takes every form a pane answers to, here as everywhere else. The two id forms
+    // mean the same thing without asking anyone; a handle or a uuid names a pane only against the
+    // session's live panes, so it is resolved before the subscription goes out and the stream is
+    // opened on a pane id like it always was.
+    for target in targets.iter_mut() {
+        match target.parse::<PaneTarget>() {
+            // a string that names no pane in any form is malformed input: an error, exit 1
+            Err(malformed) => {
+                eprintln!("{}", malformed);
+                std::process::exit(1);
+            },
+            // an id form is the same pane in any session, so nothing is asked
+            Ok(PaneTarget::Id(_)) => continue,
+            Ok(_) => match zellij_client::cli_client::resolve_pane_target(
+                Box::new(get_os_input(
+                    zellij_client::os_input_output::get_cli_client_os_input,
+                )),
+                session_name,
+                target,
+            ) {
+                Ok(pane_id) => *target = pane_id.to_string(),
+                // a well-formed target no live pane answers to is a miss, exit 2
+                Err(message) => {
+                    eprintln!("{}", message);
+                    std::process::exit(2);
+                },
+            },
+        }
+    }
 }
 
 fn session_to_subscribe_from_here(requested_session_name: Option<String>) -> String {
     match requested_session_name
         .is_none()
-        .then(|| session_of_this_pane(2))
+        .then(|| session_of_this_pane(PANE_SESSION_ENDED_EXIT_CODE))
         .flatten()
     {
         Some(session_name) => session_name,
         None => session_to_subscribe_to(requested_session_name),
     }
 }
+
+/// fork: a call from a pane whose session has ended exits 2, the fork's code for a miss, on every
+/// entry point (upstream exits 1). `prompt`'s own error code is the same 2.
+pub(crate) const PANE_SESSION_ENDED_EXIT_CODE: i32 = 2;
 
 pub(crate) fn session_of_this_pane(exit_code: i32) -> Option<String> {
     match this_panes_session() {
@@ -1152,7 +1167,7 @@ fn attach_with_cli_client(
     let mut cli_action = cli_action;
     let default_anchor = crate::pane_default::caller_anchor(
         session_name,
-        std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref(),
+        zellij_utils::sessions::own_session_name().as_deref(),
         std::env::var("ZELLIJ_PANE_ID").ok().as_deref(),
     );
     let stacked_edit = crate::pane_default::apply(
@@ -1216,8 +1231,8 @@ fn attach_with_cli_client(
     };
     // a command that acts on "the focused thing" is only meaningful from inside the session that
     // has the focus. From a script it resolves to a pane the caller has never seen
-    let inside_the_session = envs::get_session_name()
-        .map(|ambient| ambient == session_name)
+    let inside_the_session = zellij_utils::sessions::own_session_name()
+        .map(|own| own == session_name)
         .unwrap_or(false);
     // a refusal exits 2 like the confirm layer beside it: a well-formed request that changed
     // nothing is what this fork's exit codes call a miss, and a guard that stops a call before it

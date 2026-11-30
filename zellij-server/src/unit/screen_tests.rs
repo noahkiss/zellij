@@ -4547,11 +4547,8 @@ pub fn send_cli_new_pane_action_with_cwd_and_no_command() {
         );
     match spawned {
         Some(Some(TerminalAction::RunCommand(command))) => {
-            // fork: a command-less pane is a `NewShellPane`, whose route arm names the default
-            // shell itself (`default_shell_in_cwd`) instead of sending upstream's empty request
             assert!(
-                command.requests_default_shell()
-                    || command.command == crate::pty::get_default_shell(),
+                command.requests_default_shell(),
                 "the pane runs the default shell, not {:?}",
                 command.command
             );
@@ -26786,6 +26783,29 @@ fn events_subscriber_without_initial_state_gets_nothing_until_a_change() {
     screen.log_and_report_session_state().unwrap();
 
     assert!(session_events_for(&messages, 100).is_empty());
+}
+
+#[test]
+fn events_a_focus_move_that_only_renders_reaches_subscribers() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, messages) = create_new_screen_with_message_capture(size);
+    new_tab(&mut screen, 1, 0);
+    screen
+        .tabs
+        .get_mut(&0)
+        .unwrap()
+        .horizontal_split(PaneId::Terminal(2), None, 1, None, None)
+        .unwrap();
+    screen.log_and_report_session_state().unwrap();
+    screen.render_to_clients().unwrap();
+    screen.subscribe_to_events(100, events_filter(false));
+
+    // a focus move with no full report after it, as a mouse focus change reaches the render path
+    screen.tabs.get_mut(&0).unwrap().focus_next_pane(1);
+    screen.render_to_clients().unwrap();
+
+    let events = session_events_for(&messages, 100);
+    assert_eq!(event_names(&events), vec!["pane_focused"], "{:?}", events);
 }
 
 #[test]

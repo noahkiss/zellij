@@ -165,8 +165,10 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 ///
 /// A Mac keyboard without a numeric pad has no Delete key. The label above Backspace says
 /// "delete" but sends Backspace, and `fn+Backspace` - which macOS documents as forward-delete -
-/// does not arrive here as `BareKey::Delete`. So on the fork's own machines the only destructive
-/// action in this plugin was simply unreachable.
+/// does not arrive here as `BareKey::Delete`. So on the fork's own machines the destructive action
+/// needs a key of its own. Backspace is never that key: upstream turns a Backspace on an empty
+/// filter into `Delete` (`backspace_as_delete`), and the fork keeps it a Backspace, so a reflexive
+/// erase never kills or deletes a session.
 ///
 /// `Ctrl+k` for "kill", the one unclaimed mnemonic: `Ctrl+w/f/c/r/d/x/a`, Tab, Esc, Enter, the
 /// arrows and Backspace are all taken here, and every unmodified character is filter input.
@@ -1304,7 +1306,7 @@ impl State {
             },
         }
     }
-    fn backspace_as_delete(&mut self, mut key: KeyWithModifier) -> KeyWithModifier {
+    fn backspace_as_delete(&mut self, key: KeyWithModifier) -> KeyWithModifier {
         let is_backspace = key.bare_key == BareKey::Backspace
             && (key.has_no_modifiers() || key.has_only_modifiers(&[KeyModifier::Shift]));
         if !is_backspace {
@@ -1313,7 +1315,9 @@ impl State {
         }
         match self.erasable_text().map(|text| text.is_empty()) {
             Some(false) => self.backspace_erased_text = true,
-            Some(true) if !self.backspace_erased_text => key.bare_key = BareKey::Delete,
+            // fork: upstream sets `key.bare_key = BareKey::Delete` here. Delete is the kill key,
+            // and a bare key must never kill, so the Backspace stays one and erases nothing
+            Some(true) if !self.backspace_erased_text => {},
             _ => {},
         }
         key
@@ -5284,6 +5288,27 @@ mod sessions_live_view_tests {
         state.error = None;
         state.handle_key(KeyWithModifier::new(BareKey::Enter));
         assert_eq!(state.panel.size, None);
+    }
+
+    #[test]
+    fn backspace_on_an_empty_filter_neither_stops_nor_deletes_a_session() {
+        let mut state = sessions_browser();
+        let web = state
+            .panel
+            .tree
+            .rows
+            .iter()
+            .position(|row| row.session == "web")
+            .expect("the web session is listed");
+        select(&mut state, web);
+        assert!(state.single_screen_state.search_term.is_empty());
+        state.handle_key(KeyWithModifier::new(BareKey::Backspace));
+        state.handle_key(KeyWithModifier::new(BareKey::Backspace).with_shift_modifier());
+        assert_eq!(state.pending_session_stop, None);
+        assert_eq!(
+            state.backspace_as_delete(KeyWithModifier::new(BareKey::Backspace)),
+            KeyWithModifier::new(BareKey::Backspace)
+        );
     }
 
     #[test]

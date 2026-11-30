@@ -6644,9 +6644,11 @@ impl Screen {
             }
 
             // focus that moved inside a tab reaches here and nowhere else, and the manifest
-            // reports which pane is focused, so it is rebuilt with it
+            // reports which pane is focused, so it is rebuilt with it, and `zellij events`
+            // subscribers hear of the move now rather than at the next full report
             if self.focus_moved_since_last_report() {
-                self.generate_and_report_pane_state()?;
+                let pane_manifest = self.generate_and_report_pane_state()?;
+                self.report_to_event_subscribers(&pane_manifest);
             }
             let single_pane_names_changed = self.update_single_pane_tab_names();
             if bells.state_changed || single_pane_names_changed {

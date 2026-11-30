@@ -116,18 +116,56 @@ pub fn this_panes_session() -> PaneSession {
     let Some(id) = envs::get_session_id() else {
         return PaneSession::Unknown;
     };
-    let running: Vec<String> = get_sessions()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    pane_session_from(
-        Some(id),
+    pane_session_in(
+        &ZELLIJ_SOCK_DIR,
+        id,
         envs::get_session_name().ok(),
         session_index::session_name_for_id,
         session_index::session_id_for_name,
-        &running,
     )
+}
+
+/// fork: a pane's session runs while a server holds its socket. The listing probe
+/// (`get_sessions`) drops a server that is slow to answer, and a pane told its busy session
+/// "has ended" exits 2 with a false message, so this asks only whether the socket is occupied.
+pub fn pane_session_in(
+    sock_dir: &Path,
+    id: String,
+    name: Option<String>,
+    name_for_id: impl Fn(&str) -> Option<String>,
+    id_for_name: impl Fn(&str) -> Option<String>,
+) -> PaneSession {
+    let running = if id.is_empty() || !pane_socket_is_occupied(sock_dir, &id) {
+        vec![]
+    } else {
+        vec![name_for_id(&id).unwrap_or_else(|| id.clone())]
+    };
+    pane_session_from(Some(id), name, name_for_id, id_for_name, &running)
+}
+
+#[cfg(unix)]
+fn pane_socket_is_occupied(sock_dir: &Path, id: &str) -> bool {
+    socket_path_is_occupied(&sock_dir.join(id))
+}
+
+#[cfg(not(unix))]
+fn pane_socket_is_occupied(_sock_dir: &Path, id: &str) -> bool {
+    assert_socket(id)
+}
+
+/// fork: the session the caller runs in, by its current name. A pane's id follows a
+/// `rename-session`; `ZELLIJ_SESSION_NAME` keeps the old name. Every fork check of "is this my
+/// session" asks here, so routing and self-recognition agree.
+pub fn own_session_name() -> Option<String> {
+    own_session_name_from(this_panes_session(), envs::get_session_name().ok())
+}
+
+/// [`own_session_name`] without the environment, for tests.
+pub fn own_session_name_from(pane_session: PaneSession, ambient: Option<String>) -> Option<String> {
+    match pane_session {
+        PaneSession::Running(name) => Some(name),
+        PaneSession::Ended(_) | PaneSession::Unknown => ambient,
+    }
 }
 
 pub fn pane_session_from(
@@ -2144,6 +2182,86 @@ mod session_id_tests {
             resolve(Some(""), "work", &HashMap::new(), &["work"]),
             PaneSession::Unknown
         );
+    }
+
+    /// The renamed-session index of these tests, as `pane_session_in` reads it.
+    fn in_sock_dir(
+        sock_dir: &Path,
+        id: &str,
+        name: &str,
+        names_by_id: &HashMap<String, String>,
+    ) -> PaneSession {
+        pane_session_in(
+            sock_dir,
+            id.to_owned(),
+            Some(name.to_owned()),
+            |id| names_by_id.get(id).cloned(),
+            |name| {
+                names_by_id
+                    .iter()
+                    .find(|(_, known)| known.as_str() == name)
+                    .map(|(id, _)| id.clone())
+            },
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_busy_server_that_holds_the_socket_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = index(&[("a1", "work")]);
+        // bound and never accepted or answered: the liveness probe would give up on it
+        let _listener = crate::consts::ipc_bind(&dir.path().join("a1")).unwrap();
+        assert_eq!(
+            in_sock_dir(dir.path(), "a1", "work", &names),
+            PaneSession::Running("work".to_owned())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_socket_nothing_holds_is_an_ended_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = index(&[("a1", "work")]);
+        assert_eq!(
+            in_sock_dir(dir.path(), "a1", "work", &names),
+            PaneSession::Ended("work".to_owned())
+        );
+        std::fs::write(dir.path().join("a1"), b"stale").unwrap();
+        assert_eq!(
+            in_sock_dir(dir.path(), "a1", "work", &names),
+            PaneSession::Ended("work".to_owned())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn own_session_name_follows_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        // renamed from "work": the id names "renamed", ZELLIJ_SESSION_NAME still says "work"
+        let names = index(&[("a1", "renamed")]);
+        let _listener = crate::consts::ipc_bind(&dir.path().join("a1")).unwrap();
+        let session = in_sock_dir(dir.path(), "a1", "work", &names);
+        assert_eq!(
+            own_session_name_from(session, Some("work".to_owned())),
+            Some("renamed".to_owned())
+        );
+    }
+
+    #[test]
+    fn own_session_name_falls_back_to_the_name_the_pane_carries() {
+        assert_eq!(
+            own_session_name_from(PaneSession::Unknown, Some("work".to_owned())),
+            Some("work".to_owned())
+        );
+        assert_eq!(
+            own_session_name_from(
+                PaneSession::Ended("work".to_owned()),
+                Some("work".to_owned())
+            ),
+            Some("work".to_owned())
+        );
+        assert_eq!(own_session_name_from(PaneSession::Unknown, None), None);
     }
 }
 

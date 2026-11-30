@@ -10,7 +10,7 @@ use crate::{
     os_input_output::ServerOsApi,
     panes::PaneId,
     plugins::PluginInstruction,
-    pty::{get_default_shell, ClientTabIndexOrPaneId, PtyInstruction},
+    pty::{ClientTabIndexOrPaneId, PtyInstruction},
     screen::ScreenInstruction,
     ServerInstruction, SessionMetaData, SessionState,
 };
@@ -29,7 +29,7 @@ use zellij_utils::{
     errors::{prelude::*, ErrorContext},
     input::{
         actions::{Action, SearchDirection, SearchOption},
-        command::{RunCommand, RunCommandAction, TerminalAction},
+        command::{RunCommandAction, TerminalAction},
     },
     ipc::{
         ClientToServerMsg, ExitReason, IpcReceiveError, IpcReceiverWithContext, ServerToClientMsg,
@@ -374,8 +374,9 @@ fn action_submits_input(action: &Action) -> bool {
 ///
 /// `Pty::fill_cwd` only fills a cwd that is still `None`, so a directory set here wins over the
 /// focused pane's, and passing no directory leaves the inherit-from-the-focused-pane behaviour
-/// exactly as it was. The shell is materialised early only when there is a directory to stamp on
-/// it - `spawn_terminal` builds the same thing from `get_default_terminal(None, None)` otherwise.
+/// exactly as it was. With no configured shell, the directory goes out as upstream's default
+/// shell request (`RunCommandAction::default_shell_in`): pty resolves it into a plain shell pane,
+/// not a command pane that runs the shell.
 fn default_shell_in_cwd(
     default_shell: Option<TerminalAction>,
     cwd: Option<PathBuf>,
@@ -383,12 +384,11 @@ fn default_shell_in_cwd(
     let Some(cwd) = cwd else {
         return default_shell;
     };
-    let mut shell = default_shell.unwrap_or_else(|| {
-        TerminalAction::RunCommand(RunCommand {
-            command: get_default_shell(),
-            ..Default::default()
-        })
-    });
+    let Some(mut shell) = default_shell else {
+        return Some(TerminalAction::RunCommand(
+            RunCommandAction::default_shell_in(cwd).into(),
+        ));
+    };
     shell.change_cwd(cwd);
     Some(shell)
 }
@@ -5768,6 +5768,26 @@ mod tests {
         ));
         assert!(request.requests_default_shell());
         assert_eq!(request.cwd, Some(PathBuf::from("/project")));
+    }
+
+    #[test]
+    fn a_shell_pane_in_a_folder_without_a_configured_shell_is_a_default_shell_request() {
+        let request = run_command(default_shell_in_cwd(None, Some(PathBuf::from("/project"))));
+        assert!(
+            request.requests_default_shell(),
+            "a plain shell pane, not a command pane running {:?}",
+            request.command
+        );
+        assert_eq!(request.cwd, Some(PathBuf::from("/project")));
+        assert!(default_shell_in_cwd(None, None).is_none());
+        assert_eq!(
+            run_command(default_shell_in_cwd(
+                configured_shell(),
+                Some(PathBuf::from("/project"))
+            ))
+            .cwd,
+            Some(PathBuf::from("/project"))
+        );
     }
 
     #[test]
