@@ -567,6 +567,7 @@ impl MockScreen {
         let debug = false;
         let default_keybinds = std::sync::Arc::new(config.keybinds.to_keybinds_vec());
         let live_view_captures = self.session_metadata.live_view_captures.clone();
+        let input_guards = self.session_metadata.input_guards.clone();
         let screen_thread = std::thread::Builder::new()
             .name("screen_thread".to_string())
             .spawn(move || {
@@ -581,6 +582,7 @@ impl MockScreen {
                     default_keybinds,
                     "test-session-id".to_string(),
                     live_view_captures,
+                    input_guards,
                 )
                 .expect("TEST")
             })
@@ -653,6 +655,7 @@ impl MockScreen {
         .should_silently_fail();
         let default_keybinds = std::sync::Arc::new(config.keybinds.to_keybinds_vec());
         let live_view_captures = self.session_metadata.live_view_captures.clone();
+        let input_guards = self.session_metadata.input_guards.clone();
         std::thread::Builder::new()
             .name("screen_thread".to_string())
             .spawn(move || {
@@ -667,6 +670,7 @@ impl MockScreen {
                     default_keybinds,
                     "test-session-id".to_string(),
                     live_view_captures,
+                    input_guards,
                 )
                 .expect("TEST")
             })
@@ -694,6 +698,7 @@ impl MockScreen {
         let debug = false;
         let default_keybinds = std::sync::Arc::new(config.keybinds.to_keybinds_vec());
         let live_view_captures = self.session_metadata.live_view_captures.clone();
+        let input_guards = self.session_metadata.input_guards.clone();
         let screen_thread = std::thread::Builder::new()
             .name("screen_thread".to_string())
             .spawn(move || {
@@ -708,6 +713,7 @@ impl MockScreen {
                     default_keybinds,
                     "test-session-id".to_string(),
                     live_view_captures,
+                    input_guards,
                 )
                 .expect("TEST")
             })
@@ -938,6 +944,7 @@ impl MockScreen {
             popup_clients: self.session_metadata.popup_clients.clone(),
             modal_popup_clients: self.session_metadata.modal_popup_clients.clone(),
             live_view_captures: self.session_metadata.live_view_captures.clone(),
+            input_guards: self.session_metadata.input_guards.clone(),
             terminal_command_submitted: self.session_metadata.terminal_command_submitted.clone(),
         }
     }
@@ -1002,6 +1009,7 @@ impl MockScreen {
             popup_clients: Default::default(),
             modal_popup_clients: Default::default(),
             live_view_captures: Default::default(),
+            input_guards: Default::default(),
             terminal_command_submitted: Default::default(),
         };
 
@@ -4495,8 +4503,12 @@ pub fn send_cli_new_pane_action_with_cwd_and_no_command() {
         block_until_exit_failure: false,
         block_until_exit: false,
         unblock_condition: None,
+        new_tab: None,
+        in_tab: None,
+        near: None,
         near_current_pane: false,
         no_focus: false,
+        focus: false,
         borderless: None,
         tab_id: None,
         border_style: None,
@@ -4930,6 +4942,7 @@ pub fn send_cli_new_tab_action_default_params() {
         block_until_exit_success: false,
         block_until_exit_failure: false,
         no_focus: false,
+        focus: false,
     };
     send_cli_action_to_server(&session_metadata, new_tab_action, client_id);
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -4980,6 +4993,7 @@ pub fn send_cli_new_tab_action_with_name_and_layout() {
         block_until_exit_success: false,
         block_until_exit_failure: false,
         no_focus: false,
+        focus: false,
     };
     send_cli_action_to_server(&session_metadata, new_tab_action, client_id);
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -10371,6 +10385,7 @@ pub fn send_cli_new_tab_action_with_layout_string() {
         block_until_exit_success: false,
         block_until_exit_failure: false,
         no_focus: false,
+        focus: false,
     };
     send_cli_action_to_server(&session_metadata, new_tab_action, client_id);
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -10427,6 +10442,7 @@ pub fn send_cli_new_tab_action_with_layout_string_and_name() {
         block_until_exit_success: false,
         block_until_exit_failure: false,
         no_focus: false,
+        focus: false,
     };
     send_cli_action_to_server(&session_metadata, new_tab_action, client_id);
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -24243,6 +24259,205 @@ fn the_session_keeps_the_size_of_the_last_client_to_leave() {
     screen.set_client_size(3, Size { cols: 0, rows: 0 });
     screen.remove_client(3).expect("TEST");
     assert_eq!(screen.size_for_client(None), last_terminal);
+}
+
+
+// =====================================================================
+// fork addition: the input guard
+// =====================================================================
+
+/// Two tabs, one pane each (terminal 1 in the first, terminal 2 in the second), client 1
+/// looking at the second.
+fn screen_with_two_tabs_for_the_input_guard() -> (Screen, ForwardCapture) {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    assert_eq!(screen.get_active_pane_id(&1), Some(PaneId::Terminal(2)));
+    capture.drain_pty_writes();
+    (screen, capture)
+}
+
+/// What an agent's `go-to-tab` does to the screen: the snapshot, the move, the arm.
+fn agent_switches_tab(screen: &mut Screen) -> bool {
+    let spots = screen.input_guard_spots();
+    screen
+        .input_guard_snapshots
+        .insert(99, (std::time::Instant::now(), spots));
+    screen.switch_tab_next(None, true, 1).expect("TEST");
+    screen.arm_input_guards(99)
+}
+
+#[test]
+fn an_agents_tab_switch_routes_the_persons_typing_to_the_pane_they_were_in() {
+    let (mut screen, capture) = screen_with_two_tabs_for_the_input_guard();
+    assert!(agent_switches_tab(&mut screen), "the move is guarded");
+    assert_eq!(screen.get_active_pane_id(&1), Some(PaneId::Terminal(1)));
+    assert_eq!(
+        screen.input_guard_markers.get(&1),
+        Some(&PaneId::Terminal(1)),
+        "the newly focused pane carries the marker"
+    );
+    assert!(screen.route_guarded_typing(1, &None, b"ab", false));
+    assert_eq!(
+        capture.drain_pty_writes(),
+        vec![(b"ab".to_vec(), 2)],
+        "the typing reached the pane the person was in, not the one the agent focused"
+    );
+}
+
+#[test]
+fn a_move_with_no_agent_call_around_it_is_not_guarded() {
+    let (mut screen, _capture) = screen_with_two_tabs_for_the_input_guard();
+    screen.switch_tab_next(None, true, 1).expect("TEST");
+    assert!(!screen.arm_input_guards(99), "no snapshot, no guard");
+    assert!(!screen.route_guarded_typing(1, &None, b"a", false));
+}
+
+#[test]
+fn input_guard_ms_0_takes_the_old_path() {
+    let (mut screen, capture) = screen_with_two_tabs_for_the_input_guard();
+    screen
+        .input_guards
+        .lock()
+        .unwrap()
+        .configure(0, crate::input_guard::Typing::Previous);
+    assert!(!agent_switches_tab(&mut screen), "nothing is armed");
+    assert!(screen.input_guard_markers.is_empty());
+    assert!(
+        !screen.route_guarded_typing(1, &None, b"a", false),
+        "typing takes the normal path"
+    );
+    assert!(capture.drain_pty_writes().is_empty());
+}
+
+#[test]
+fn typing_for_a_pane_that_is_gone_is_dropped() {
+    let (mut screen, capture) = screen_with_two_tabs_for_the_input_guard();
+    screen.input_guards.lock().unwrap().arm(
+        1,
+        Some(PaneId::Terminal(77)),
+        Some(PaneId::Terminal(2)),
+        std::time::Instant::now(),
+    );
+    assert!(screen.route_guarded_typing(1, &None, b"a", false));
+    assert!(capture.drain_pty_writes().is_empty());
+}
+
+#[test]
+fn a_focus_move_that_is_not_an_agents_ends_the_guard() {
+    let (mut screen, _capture) = screen_with_two_tabs_for_the_input_guard();
+    assert!(agent_switches_tab(&mut screen));
+    // the person's own move (or a script's with no agent env): no snapshot around it
+    screen.switch_tab_next(None, true, 1).expect("TEST");
+    screen.sync_input_guard_markers();
+    assert!(screen.input_guard_markers.is_empty(), "the marker went");
+    assert!(
+        !screen.route_guarded_typing(1, &None, b"a", false),
+        "typing takes the normal path again"
+    );
+}
+
+#[test]
+fn a_second_agent_move_keeps_the_first_previous_pane() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+    new_tab(&mut screen, 1, 0);
+    new_tab(&mut screen, 2, 1);
+    new_tab(&mut screen, 3, 2);
+    capture.drain_pty_writes();
+    // the person is in terminal 3; the agent moves them to 1, then to 2
+    assert!(agent_switches_tab(&mut screen));
+    assert!(agent_switches_tab(&mut screen));
+    assert_eq!(screen.get_active_pane_id(&1), Some(PaneId::Terminal(2)));
+    assert!(screen.route_guarded_typing(1, &None, b"x", false));
+    assert_eq!(capture.drain_pty_writes(), vec![(b"x".to_vec(), 3)]);
+}
+
+#[test]
+fn leaving_the_tab_ends_the_guard_unless_an_agent_call_is_moving_it() {
+    let (mut screen, _capture) = screen_with_two_tabs_for_the_input_guard();
+    let held = |screen: &Screen| {
+        screen
+            .input_guards
+            .lock()
+            .unwrap()
+            .active(1, std::time::Instant::now())
+            .is_some()
+    };
+    assert!(agent_switches_tab(&mut screen));
+    // an agent call still running: its own drain does not end the guard
+    screen
+        .input_guard_snapshots
+        .insert(98, (std::time::Instant::now(), HashMap::new()));
+    screen.switch_tab_next(None, true, 1).expect("TEST");
+    assert!(held(&screen));
+    screen.input_guard_snapshots.clear();
+    // any other drain does (drain_connected_clients), before a frame is drawn
+    screen.switch_tab_next(None, true, 1).expect("TEST");
+    assert!(!held(&screen));
+}
+
+#[test]
+fn a_call_that_ran_long_arms_no_guard() {
+    let (mut screen, _capture) = screen_with_two_tabs_for_the_input_guard();
+    let spots = screen.input_guard_spots();
+    let long_ago = std::time::Instant::now()
+        - crate::input_guard::AGENT_CALL_WINDOW
+        - std::time::Duration::from_millis(1);
+    screen.input_guard_snapshots.insert(99, (long_ago, spots));
+    // the person switched tabs while a blocking call ran
+    screen.switch_tab_next(None, true, 1).expect("TEST");
+    assert!(!screen.arm_input_guards(99));
+    assert!(!screen.agent_call_in_flight());
+}
+
+#[test]
+fn a_move_the_person_made_during_the_call_is_not_held_against_them() {
+    let (mut screen, _capture) = screen_with_two_tabs_for_the_input_guard();
+    let spots = screen.input_guard_spots();
+    screen
+        .input_guard_snapshots
+        .insert(99, (std::time::Instant::now(), spots));
+    screen
+        .input_guards
+        .lock()
+        .unwrap()
+        .note_person_move(1, std::time::Instant::now());
+    screen.switch_tab_next(None, true, 1).expect("TEST");
+    assert!(!screen.arm_input_guards(99));
+}
+
+#[test]
+fn an_agent_mode_change_and_an_agent_close_both_arm_a_guard() {
+    // a mode change: the pane stays, so typing passes and chords are held
+    let (mut screen, _capture) = screen_with_two_tabs_for_the_input_guard();
+    let spots = screen.input_guard_spots();
+    screen
+        .input_guard_snapshots
+        .insert(99, (std::time::Instant::now(), spots));
+    screen
+        .change_mode(InputMode::Locked, None, 1)
+        .expect("TEST");
+    assert!(screen.arm_input_guards(99), "a mode change is guarded");
+    assert!(screen
+        .input_guards
+        .lock()
+        .unwrap()
+        .drops_bound_keys(1, std::time::Instant::now()));
+    assert!(!screen.route_guarded_typing(1, &None, b"a", false));
+
+    // a close that moves the person: their pane goes, they land elsewhere
+    let (mut screen, _capture) = screen_with_two_tabs_for_the_input_guard();
+    let spots = screen.input_guard_spots();
+    screen
+        .input_guard_snapshots
+        .insert(99, (std::time::Instant::now(), spots));
+    screen.close_tab(1).expect("TEST");
+    assert!(
+        screen.arm_input_guards(99),
+        "a close that moved them is guarded"
+    );
 }
 
 fn session_events_for(

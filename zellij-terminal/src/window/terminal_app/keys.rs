@@ -117,6 +117,7 @@ impl App {
             terminal_id: None,
             client_id: None,
             is_cli_client: false,
+            caller: Default::default(),
         };
         if let Err(e) = self.tell(msg) {
             report!("failed to ask the session to copy: {}", e);

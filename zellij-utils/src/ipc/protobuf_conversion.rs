@@ -102,11 +102,20 @@ impl From<ClientToServerMsg> for ProtoClientToServerMsg {
                 terminal_id,
                 client_id,
                 is_cli_client,
+                caller,
             } => client_to_server_msg::Message::Action(ActionMsg {
                 action: Some(action.into()),
                 terminal_id,
                 client_id: client_id.map(|id| id as u32),
                 is_cli_client,
+                // a person sends none, so an attached client's messages are unchanged
+                caller: (caller != crate::ipc::ActionCaller::default()).then(|| {
+                    crate::client_server_contract::client_server_contract::ActionCaller {
+                        agent: caller.agent,
+                        now: caller.now,
+                        pane: caller.pane,
+                    }
+                }),
             }),
             ClientToServerMsg::Key {
                 key,
@@ -359,6 +368,14 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                 terminal_id: action.terminal_id,
                 client_id: action.client_id.map(|id| id as ClientId),
                 is_cli_client: action.is_cli_client,
+                caller: action
+                    .caller
+                    .map(|caller| crate::ipc::ActionCaller {
+                        agent: caller.agent,
+                        now: caller.now,
+                        pane: caller.pane,
+                    })
+                    .unwrap_or_default(),
             }),
             Some(client_to_server_msg::Message::Key(key)) => Ok(ClientToServerMsg::Key {
                 key: key.key.ok_or_else(|| anyhow!("Missing key"))?.try_into()?,
@@ -1323,6 +1340,10 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
 
         Ok(Self {
             pane_frame_handle: None,
+            input_guard_ms: None,
+            input_guard_typing: None,
+            focus_wait_idle: None,
+            focus_wait_max: None,
             simplified_ui: options.simplified_ui,
             theme: options.theme,
             theme_dark: options.theme_dark,
@@ -2017,6 +2038,21 @@ impl From<crate::input::actions::Action>
                 near_current_pane,
                 tab_id: tab_id.map(|t| t as u32),
                 no_focus,
+            }),
+            crate::input::actions::Action::NewShellPane {
+                placement,
+                pane_name,
+                cwd,
+                near_current_pane,
+                no_focus,
+                tab_id,
+            } => ActionType::NewShellPane(NewShellPaneAction {
+                placement: Some(placement.into()),
+                pane_name,
+                cwd: cwd.map(|p| p.to_string_lossy().to_string()),
+                near_current_pane,
+                no_focus,
+                tab_id: tab_id.map(|t| t as u32),
             }),
             crate::input::actions::Action::TogglePaneEmbedOrFloating => {
                 ActionType::TogglePaneEmbedOrFloating(TogglePaneEmbedOrFloatingAction {})
@@ -3107,6 +3143,19 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                     near_current_pane: new_blocking_action.near_current_pane,
                     no_focus: new_blocking_action.no_focus,
                     tab_id: new_blocking_action.tab_id.map(|t| t as usize),
+                })
+            },
+            ActionType::NewShellPane(new_shell_pane_action) => {
+                Ok(crate::input::actions::Action::NewShellPane {
+                    placement: new_shell_pane_action
+                        .placement
+                        .ok_or_else(|| anyhow!("NewShellPane missing placement"))?
+                        .try_into()?,
+                    pane_name: new_shell_pane_action.pane_name,
+                    cwd: new_shell_pane_action.cwd.map(|c| c.into()),
+                    near_current_pane: new_shell_pane_action.near_current_pane,
+                    no_focus: new_shell_pane_action.no_focus,
+                    tab_id: new_shell_pane_action.tab_id.map(|t| t as usize),
                 })
             },
             ActionType::TogglePaneEmbedOrFloating(_) => {

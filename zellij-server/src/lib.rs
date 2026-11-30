@@ -6,35 +6,8 @@ mod os_input_output_unix;
 mod os_input_output_windows;
 
 pub mod host_query;
+pub mod input_guard;
 pub mod os_input_output;
-pub mod output;
-pub mod panes;
-pub mod tab;
-pub mod vt_parser;
-
-pub mod attention;
-pub mod background_jobs;
-mod desktop_app;
-pub use desktop_app::{set_app_starter, AppStarter};
-mod global_async_runtime;
-mod logging_pipe;
-mod mobile_web;
-pub mod nested_guest;
-pub mod notifications;
-mod pane_groups;
-pub mod pane_mirror;
-mod plugins;
-mod pty;
-mod pty_writer;
-mod route;
-mod screen;
-mod session_layout_metadata;
-pub mod session_link;
-mod session_previews;
-pub mod session_suggestions;
-mod socket_folder_watcher;
-mod terminal_bytes;
-mod thread_bus;
 mod ui;
 
 use background_jobs::{background_jobs_main, BackgroundJob};
@@ -1085,6 +1058,8 @@ pub(crate) struct SessionMetaData {
     pub popup_clients: HashSet<ClientId>,
     pub modal_popup_clients: HashSet<ClientId>,
     pub live_view_captures: crate::pane_mirror::SharedLiveViewCaptures,
+    /// fork addition: the input guard, shared with the screen thread. See `input_guard`.
+    pub input_guards: crate::input_guard::SharedInputGuards,
     pub terminal_command_submitted: Arc<std::sync::atomic::AtomicBool>,
     pub web_sharing: WebSharing, // this is a special attribute explicitly set on session
     // initialization because we don't want it to be overridden by
@@ -1416,6 +1391,23 @@ impl SessionMetaData {
                 .send_to_screen(ScreenInstruction::SetPaneFrameHandle(
                     new_config.options.pane_frame_handle.unwrap_or(true),
                 ));
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::SetInputGuard {
+                    guard_ms: new_config
+                        .options
+                        .input_guard_ms
+                        .unwrap_or(crate::input_guard::DEFAULT_GUARD_MS),
+                    typing: crate::input_guard::Typing::from_config(
+                        new_config.options.input_guard_typing.as_deref(),
+                    ),
+                    wait_idle_ms: zellij_utils::focus_wait::configured_idle_ms(
+                        new_config.options.focus_wait_idle.as_deref(),
+                    ),
+                    wait_max_ms: zellij_utils::focus_wait::configured_max_ms(
+                        new_config.options.focus_wait_max.as_deref(),
+                    ),
+                });
             let _ = self
                 .senders
                 .send_to_screen(ScreenInstruction::SetModeHintsWhenBarsHidden(
@@ -2761,6 +2753,7 @@ mod session_state_tests {
             popup_clients: HashSet::new(),
             modal_popup_clients: HashSet::new(),
             live_view_captures: Default::default(),
+            input_guards: Default::default(),
             terminal_command_submitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             web_sharing: WebSharing::Off,
             screen_thread: None,
@@ -5629,30 +5622,7 @@ fn init_session(
     let default_mode = config.options.default_mode.unwrap_or_default();
     let default_keybinds: SharedKeybinds = Arc::new(config.keybinds.to_keybinds_vec());
     let live_view_captures = crate::pane_mirror::SharedLiveViewCaptures::default();
-    let applied_env = AppliedEnv::at_startup(config.env.inner());
-
-    let pty_thread = thread::Builder::new()
-        .name("pty".to_string())
-        .spawn({
-            let layout = layout.clone();
-            let pty = Pty::new(
-                Bus::new(
-                    vec![pty_receiver],
-                    Some(&to_screen_bounded),
-                    None,
-                    Some(&to_plugin),
-                    Some(&to_server),
-                    Some(&to_pty_writer),
-                    Some(&to_background_jobs),
-                    Some(os_input.clone()),
-                ),
-                cli_assets.is_debug,
-                config_options.scrollback_editor.clone(),
-                config_options.post_command_discovery_hook.clone(),
-                applied_env.pane_env(),
-            );
-
-            let session_id = session_id.clone();
+    let input_guards = crate::input_guard::SharedInputGuards::default();
             move || pty_thread_main(pty, layout.clone(), session_id).fatal()
         })
         .unwrap();
@@ -5681,6 +5651,7 @@ fn init_session(
             let default_keybinds = default_keybinds.clone();
             let session_id = session_id.clone();
             let live_view_captures = live_view_captures.clone();
+            let input_guards = input_guards.clone();
             move || {
                 screen_thread_main(
                     screen_bus,
@@ -5692,6 +5663,7 @@ fn init_session(
                     default_keybinds,
                     session_id,
                     live_view_captures,
+                    input_guards,
                 )
                 .fatal();
             }
@@ -5870,6 +5842,7 @@ fn init_session(
         popup_clients: HashSet::new(),
         modal_popup_clients: HashSet::new(),
         live_view_captures,
+        input_guards,
         terminal_command_submitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         applied_env,
         sent_terminal_settings: HashMap::new(),

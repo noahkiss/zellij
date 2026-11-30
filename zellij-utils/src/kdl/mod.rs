@@ -3356,9 +3356,13 @@ const KNOWN_TOP_LEVEL_NODES: &[&str] = &[
     "expect_full_disk_access",
     "explicit_theme_hue",
     "focus_follows_mouse",
+    "focus_wait_idle",
+    "focus_wait_max",
     "grapheme_clusters",
     "hidden_bars_notification",
     "host_notification_protocol",
+    "input_guard_ms",
+    "input_guard_typing",
     "input_while_scrolled",
     "keybinds_dir",
     "layout_dir",
@@ -3570,6 +3574,43 @@ impl Options {
         let pane_frame_handle =
             kdl_property_first_arg_as_bool_or_error!(kdl_options, "pane_frame_handle")
                 .map(|(v, _)| v);
+        let input_guard_ms =
+            match kdl_property_first_arg_as_i64_or_error!(kdl_options, "input_guard_ms") {
+                Some((value, _)) if value >= 0 => Some(value as u64),
+                Some((value, entry)) => {
+                    note_unknown_value(
+                        "input_guard_ms",
+                        &value.to_string(),
+                        entry,
+                        "0, or a number of milliseconds",
+                    );
+                    None
+                },
+                None => None,
+            };
+        let focus_wait_idle = span_or_note(
+            "focus_wait_idle",
+            kdl_property_first_arg_as_string_or_error!(kdl_options, "focus_wait_idle"),
+            crate::focus_wait::IDLE_BOUNDS,
+            "0, or a span up to 60s, such as \"2s\"",
+        );
+        let focus_wait_max = span_or_note(
+            "focus_wait_max",
+            kdl_property_first_arg_as_string_or_error!(kdl_options, "focus_wait_max"),
+            crate::focus_wait::MAX_BOUNDS,
+            "0, or a span up to 1h, such as \"5m\"",
+        );
+        let input_guard_typing =
+            match kdl_property_first_arg_as_string_or_error!(kdl_options, "input_guard_typing") {
+                Some((value, _)) if value == "previous" || value == "drop" => {
+                    Some(value.to_owned())
+                },
+                Some((value, entry)) => {
+                    note_unknown_value("input_guard_typing", value, entry, "previous or drop");
+                    None
+                },
+                None => None,
+            };
         let styled_underlines =
             kdl_property_first_arg_as_bool_or_error!(kdl_options, "styled_underlines")
                 .map(|(v, _)| v);
@@ -3862,6 +3903,10 @@ impl Options {
             input_while_scrolled,
             command_pane_on_clean_exit,
             pane_frame_handle,
+            input_guard_ms,
+            input_guard_typing,
+            focus_wait_idle,
+            focus_wait_max,
         })
     }
     pub fn from_string(stringified_keybindings: &String) -> Result<Self, ConfigError> {
@@ -6176,6 +6221,33 @@ impl Options {
             node.push(KdlValue::Bool(shown));
             nodes.push(node);
         }
+        if let Some(ms) = self.input_guard_ms {
+            let mut node = KdlNode::new("input_guard_ms");
+            node.push(KdlValue::Base10(ms as i64));
+            nodes.push(node);
+        }
+        if let Some(typing) = &self.input_guard_typing {
+            let mut node = KdlNode::new("input_guard_typing");
+            node.push(KdlValue::String(typing.to_owned()));
+            nodes.push(node);
+        }
+        if let Some(idle) = Self::span_option_to_kdl(
+            "focus_wait_idle",
+            self.focus_wait_idle.as_ref(),
+            add_comments,
+            "// How long your input must be idle before an agent's focus change applies: 0 to 60s.\n\
+             // Unset, 2 seconds",
+        ) {
+            nodes.push(idle);
+        }
+        if let Some(max) = Self::span_option_to_kdl(
+            "focus_wait_max",
+            self.focus_wait_max.as_ref(),
+            add_comments,
+            "// The longest an agent's focus change waits for that: 0 to 1h. Unset, 5 minutes",
+        ) {
+            nodes.push(max);
+        }
         if let Some(mouse_mode) = self.mouse_mode_to_kdl(add_comments) {
             nodes.push(mouse_mode);
         }
@@ -7593,6 +7665,15 @@ impl Config {
     pub fn to_string(&self, add_comments: bool) -> String {
         let mut document = KdlDocument::new();
 
+        if let Some(default) = self.new_pane_default {
+            let mut node = KdlNode::new("new_pane_default");
+            node.push(match default {
+                crate::input::config::NewPaneDefault::Split => "split",
+                crate::input::config::NewPaneDefault::Stacked => "stacked",
+            });
+            document.nodes_mut().push(node);
+        }
+
         if let Some(keybinds) = self.keybinds_layers.user.to_kdl() {
             document.nodes_mut().push(keybinds);
         }
@@ -7972,6 +8053,62 @@ pub fn context_menu_item_to_kdl(label: &str, action_nodes: Vec<KdlNode>) -> KdlN
     }
     item_node.set_children(actions);
     item_node
+}
+
+#[test]
+fn new_pane_default_is_client_only_and_round_trips() {
+    use crate::input::config::NewPaneDefault;
+    assert_eq!(Config::from_kdl("", None).unwrap().new_pane_default, None);
+    for (value, expected) in [
+        ("split", NewPaneDefault::Split),
+        ("stacked", NewPaneDefault::Stacked),
+    ] {
+        let config = Config::from_kdl(&format!("new_pane_default \"{}\"", value), None).unwrap();
+        assert_eq!(config.new_pane_default, Some(expected));
+        let rendered = config.to_string(false);
+        assert_eq!(
+            Config::from_kdl(&rendered, None).unwrap().new_pane_default,
+            Some(expected)
+        );
+        // keybinds, mousebinds and keybinds layers are keyed by structs, which JSON cannot write,
+        // and upstream's presets fill them even for an empty config; they are cleared so the rest
+        // of the config can be checked
+        let serializable = Config {
+            keybinds: Default::default(),
+            mousebinds: Default::default(),
+            keybinds_layers: Default::default(),
+            ..config.clone()
+        };
+        assert!(serde_json::to_value(&serializable)
+            .unwrap()
+            .get("new_pane_default")
+            .is_none());
+    }
+    let base = Config::from_kdl("new_pane_default \"stacked\"", None).unwrap();
+    assert_eq!(
+        Config::from_kdl("", Some(base.clone()))
+            .unwrap()
+            .new_pane_default,
+        Some(NewPaneDefault::Stacked)
+    );
+    assert_eq!(
+        Config::from_kdl("new_pane_default \"split\"", Some(base))
+            .unwrap()
+            .new_pane_default,
+        Some(NewPaneDefault::Split)
+    );
+    // a value a newer build may add is warned about and leaves the default; a wrong type fails
+    let newer = Config::from_kdl("new_pane_default \"floating\"", None).unwrap();
+    assert_eq!(newer.new_pane_default, None);
+    assert_eq!(newer.warnings.len(), 1, "{:?}", newer.warnings);
+    assert!(
+        newer.warnings[0].contains("\"floating\""),
+        "{}",
+        newer.warnings[0]
+    );
+    for invalid in ["new_pane_default true", "new_pane_default 3"] {
+        assert!(Config::from_kdl(invalid, None).is_err(), "{}", invalid);
+    }
 }
 
 impl PluginAliases {
@@ -11463,6 +11600,71 @@ fn command_pane_on_clean_exit_warns_on_an_unknown_value() {
         config.warnings[0]
     );
     assert!(Config::from_kdl("command_pane_on_clean_exit 3", None).is_err());
+}
+
+#[test]
+fn focus_wait_idle_and_focus_wait_max_parse_cap_warn_and_round_trip() {
+    let read = |kdl: &str| Config::from_kdl(kdl, None).unwrap();
+    for (kdl, idle, max) in [
+        ("focus_wait_idle \"0\"", Some("0"), None),
+        (
+            "focus_wait_idle \"3s\"\nfocus_wait_max \"10m\"",
+            Some("3s"),
+            Some("10m"),
+        ),
+    ] {
+        let config = read(kdl);
+        assert_eq!(config.options.focus_wait_idle.as_deref(), idle, "{}", kdl);
+        assert_eq!(config.options.focus_wait_max.as_deref(), max, "{}", kdl);
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        let again = read(&config.to_string(false));
+        assert_eq!(again.options, config.options);
+    }
+    let bad = read("focus_wait_idle \"soon\"");
+    assert_eq!(bad.options.focus_wait_idle, None);
+    assert_eq!(bad.warnings.len(), 1, "{:?}", bad.warnings);
+    let capped = read("focus_wait_idle \"5m\"\nfocus_wait_max \"3h\"");
+    assert_eq!(capped.options.focus_wait_idle.as_deref(), Some("60s"));
+    assert_eq!(capped.options.focus_wait_max.as_deref(), Some("3600s"));
+    assert_eq!(capped.warnings.len(), 2, "{:?}", capped.warnings);
+}
+
+#[test]
+fn input_guard_ms_and_input_guard_typing_parse_warn_and_round_trip() {
+    let read = |kdl: &str| Config::from_kdl(kdl, None).unwrap();
+    let unset = read("");
+    assert_eq!(unset.options.input_guard_ms, None);
+    assert_eq!(unset.options.input_guard_typing, None);
+    for (kdl, ms, typing) in [
+        ("input_guard_ms 0", Some(0), None),
+        ("input_guard_ms 750", Some(750), None),
+        ("input_guard_typing \"drop\"", None, Some("drop")),
+        (
+            "input_guard_ms 500\ninput_guard_typing \"previous\"",
+            Some(500),
+            Some("previous"),
+        ),
+    ] {
+        let config = read(kdl);
+        assert_eq!(config.options.input_guard_ms, ms, "{}", kdl);
+        assert_eq!(
+            config.options.input_guard_typing.as_deref(),
+            typing,
+            "{}",
+            kdl
+        );
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        let again = read(&config.to_string(false));
+        assert_eq!(again.options, config.options);
+    }
+    // a negative span or an unknown word: the default, with a warning
+    for kdl in ["input_guard_ms -1", "input_guard_typing \"elsewhere\""] {
+        let config = read(kdl);
+        assert_eq!(config.options.input_guard_ms, None, "{}", kdl);
+        assert_eq!(config.options.input_guard_typing, None, "{}", kdl);
+        assert_eq!(config.warnings.len(), 1, "{} {:?}", kdl, config.warnings);
+    }
+    assert!(Config::from_kdl("input_guard_ms \"500\"", None).is_err());
 }
 
 #[test]

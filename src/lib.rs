@@ -77,8 +77,9 @@ fn main() {
 
     {
         let config = Config::try_from(&opts).ok();
-        if let Some(Command::Action(cli_action)) = opts.command {
-            commands::send_action_to_session(*cli_action, opts.session, config);
+            now,
+            // fork addition: `action --now` rides on every action this process sends
+            zellij_utils::ipc::set_focus_now(now);
             std::process::exit(0);
         }
         if let Some(Command::Subscribe(subscribe_cli)) = opts.command {
@@ -115,11 +116,12 @@ fn main() {
             block_until_exit,
             near_current_pane,
             no_focus,
+            now,
             borderless,
             border_style,
-            tab_id,
-        })) = opts.command
         {
+            // fork addition: `--now` rides on the action this sends
+            zellij_utils::ipc::set_focus_now(now);
             let cwd = cwd.or_else(|| std::env::current_dir().ok());
             let skip_plugin_cache = false; // N/A for this action
 
@@ -188,6 +190,14 @@ fn main() {
             pinned,
             no_focus,
             focus,
+            now,
+            borderless,
+            border_style,
+            tab_id,
+        })) = opts.command
+        {
+            // fork addition: `--now` rides on the action this sends
+            zellij_utils::ipc::set_focus_now(now);
             let cwd = None;
             let stacked = false;
             let blocking = false;

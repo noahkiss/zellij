@@ -243,6 +243,32 @@ context_menu {
 //
 // pane_frame_handle false
 
+// How long, in milliseconds, your input is held after a coding agent's CLI or MCP call moves your
+// focused pane, tab or input mode. While it holds, typing goes to the pane you were in, keys bound to
+// an action and mouse clicks are dropped, and the wheel passes. Typing that keeps coming keeps it up
+// until you pause this long, at most 3 seconds. 0 turns it off. A reload applies it
+// Default: 500
+//
+// input_guard_ms 500
+
+// Where typing goes while the input guard holds: "previous" (the pane you were in) or "drop"
+// Default: "previous"
+//
+// input_guard_typing "previous"
+
+// How long your input must have been idle before a coding agent's change of your focused pane or tab
+// applies. Until then the agent's new pane or tab is made in the background and the move waits;
+// `zellij action --now` skips the wait. 0 applies at once. A span up to 60s. A reload applies it
+// Default: "2s"
+//
+// focus_wait_idle "2s"
+
+// The longest an agent's focus change waits for that pause; then it applies anyway. 0 applies at
+// once. A span up to 1h. A reload applies it
+// Default: "5m"
+//
+// focus_wait_max "5m"
+
 // Set the pane frame style when pane_frames is enabled
 // Options:
 //   - titles (default - draw a title above each pane)

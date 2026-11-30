@@ -784,6 +784,29 @@ pub struct Options {
     #[clap(skip)]
     #[serde(default)]
     pub pane_frame_handle: Option<bool>,
+    /// How long, in milliseconds, a client's input is held after an agent's CLI or MCP call moves
+    /// its focused pane, tab or input mode: typing goes to the pane it was in, bound keys and clicks
+    /// are dropped. 0 turns the guard off. Read by the session server, at start and on reload.
+    /// Unset means 500
+    #[clap(skip)]
+    #[serde(default)]
+    pub input_guard_ms: Option<u64>,
+    /// Where typing goes while the input guard holds: "previous" (the pane the person was in) or
+    /// "drop". Read by the session server, at start and on reload. Unset means "previous"
+    #[clap(skip)]
+    #[serde(default)]
+    pub input_guard_typing: Option<String>,
+    /// How long a client's input must have been idle before an agent's focus change applies to
+    /// it: a span up to 60 s, or 0 to apply at once. Read by the session server, at start and on
+    /// reload. Unset means 2 s (`focus_wait::DEFAULT_IDLE_MS`)
+    #[clap(skip)]
+    #[serde(default)]
+    pub focus_wait_idle: Option<String>,
+    /// The longest an agent's focus change waits for that idle: a span up to an hour, or 0 to
+    /// apply at once. Read by the session server, at start and on reload. Unset means 5 min
+    #[clap(skip)]
+    #[serde(default)]
+    pub focus_wait_max: Option<String>,
 }
 
 #[derive(ValueEnum, Deserialize, Serialize, Debug, Clone, Copy, PartialEq)]
@@ -1029,6 +1052,14 @@ impl Options {
             .mode_hints_when_bars_hidden
             .or(self.mode_hints_when_bars_hidden);
         let pane_frame_handle = other.pane_frame_handle.or(self.pane_frame_handle);
+        let input_guard_ms = other.input_guard_ms.or(self.input_guard_ms);
+        let input_guard_typing = other
+            .input_guard_typing
+            .or_else(|| self.input_guard_typing.clone());
+        let focus_wait_idle = other
+            .focus_wait_idle
+            .or_else(|| self.focus_wait_idle.clone());
+        let focus_wait_max = other.focus_wait_max.or_else(|| self.focus_wait_max.clone());
 
         Options {
             stacked_pane_list_orientation,
@@ -1111,6 +1142,10 @@ impl Options {
             input_while_scrolled,
             command_pane_on_clean_exit,
             pane_frame_handle,
+            input_guard_ms,
+            input_guard_typing,
+            focus_wait_idle,
+            focus_wait_max,
         }
     }
 
@@ -1295,6 +1330,14 @@ impl Options {
             self.mode_hints_when_bars_hidden,
         );
         let pane_frame_handle = other.pane_frame_handle.or(self.pane_frame_handle);
+        let input_guard_ms = other.input_guard_ms.or(self.input_guard_ms);
+        let input_guard_typing = other
+            .input_guard_typing
+            .or_else(|| self.input_guard_typing.clone());
+        let focus_wait_idle = other
+            .focus_wait_idle
+            .or_else(|| self.focus_wait_idle.clone());
+        let focus_wait_max = other.focus_wait_max.or_else(|| self.focus_wait_max.clone());
 
         Options {
             stacked_pane_list_orientation,
@@ -1377,6 +1420,10 @@ impl Options {
             input_while_scrolled,
             command_pane_on_clean_exit,
             pane_frame_handle,
+            input_guard_ms,
+            input_guard_typing,
+            focus_wait_idle,
+            focus_wait_max,
         }
     }
 

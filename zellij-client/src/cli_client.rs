@@ -237,6 +237,9 @@ impl PipeRequest {
             terminal_id: self.pane_id,
             client_id: None,
             is_cli_client: true,
+            caller: Default::default(),
+        }
+    }
 }
 
 impl PipeRequest {
@@ -984,6 +987,7 @@ fn ask(
         terminal_id: None,
         client_id: None,
         is_cli_client: true,
+        caller: Default::default(),
     });
     let answer = loop {
         match os_input.recv_from_server() {
@@ -1155,6 +1159,19 @@ enum ActionOutcome {
     Done(i32),
 }
 
+    // fork addition: the server holds the person's input briefly when an agent's call moves
+    // their focus, so it needs to know which this is
+    let caller = zellij_utils::ipc::ActionCaller::from_env(|name| os_input.env_variable(name));
+    let msg = ClientToServerMsg::Action {
+        action,
+        terminal_id: pane_id,
+        client_id: None,
+        is_cli_client: true,
+        caller,
+    };
+    os_input.send_to_server(msg);
+    loop {
+        match os_input
 /// The pane a creating command's report says it made.
 /// A creation report with `--wait-ready`'s two lines added: which signal said the pane was ready,
 /// and how long after it was made.
@@ -1367,6 +1384,7 @@ pub fn start_wait_client(
     }
 }
 
+        caller: Default::default(),
 /// A wait that ended without its condition: the sentence to print, and which exit code it is.
 enum WaitMiss {
     Missed(String),
