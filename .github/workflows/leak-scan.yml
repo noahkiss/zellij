@@ -1,0 +1,68 @@
+name: Leak scan
+
+# Fails a change that ADDS a local-context leak: a home directory path, a private or Tailscale
+# CGNAT IPv4 address, a tailnet name, or a term on the private deny list. Only added lines and the
+# range's commit messages are scanned, so upstream content already in the tree never fails. A
+# base that cannot be fetched fails the job rather than scanning less. The rules and the
+# allowlist live in .github/scripts/.
+#
+# The deny list comes from the HYGIENE_PATTERNS secret. The job fails when the secret is missing
+# or empty, and a hit prints only the rule's number. CI runs after the push, so it is the second
+# gate; a local pre-push hook reading the same list is the first.
+#
+# Every branch and tag push runs it, and a branch's first push scans everything the branch holds
+# that the default branch does not. No paths-ignore: a doc is where such a leak most often lands.
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan added lines
+    runs-on: ubuntu-latest
+    # A deleted branch or tag has nothing to scan.
+    if: github.event.deleted != true
+    steps:
+      # Full history: the scan reads every commit message in the range, not only the diff.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Test the scanner
+        run: .github/scripts/leak-scan-test.sh
+
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          LEAK_SCAN_DENY: ${{ secrets.HYGIENE_PATTERNS }}
+          LEAK_SCAN_REQUIRE_DENY: 1
+        run: |
+          base=HEAD^1
+          if [[ $EVENT == push ]]; then
+            if [[ -n $BEFORE && ! $BEFORE =~ ^0+$ ]]; then
+              # The commit before the push. A forced push scans the whole rewrite, a rebase onto
+              # upstream included; add upstream's own fixtures to the allowlist when it flags them.
+              if ! git fetch --quiet origin "$BEFORE"; then
+                echo "::error::cannot fetch the push base $BEFORE; refusing to scan less"
+                exit 1
+              fi
+              base=$BEFORE
+            else
+              # A branch's or tag's first push: everything it holds that the default branch does
+              # not.
+              if ! git fetch --quiet origin "$DEFAULT_BRANCH"; then
+                echo "::error::cannot fetch $DEFAULT_BRANCH to scan a first push against"
+                exit 1
+              fi
+              base=$(git merge-base FETCH_HEAD "$AFTER")
+            fi
+          fi
+          .github/scripts/leak-scan.sh "$base" "$AFTER"

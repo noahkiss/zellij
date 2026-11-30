@@ -1,543 +1,546 @@
 name: Release
+
+# Fork release pipeline. Builds only the targets this fork is installed on
+# (glibc linux x86_64, macOS arm64) and publishes the bare `zellij` binary as a
+# tarball for the homebrew tap to pour.
+#
+# The MACOS BINARY IS SIGNED AND NOTARIZED before it is packaged: Developer ID
+# Application for team 2Z88BYP37C, identifier `org.zellij.nkmk`, hardened
+# runtime, submitted to Apple's notary service and required to come back
+# `Accepted`. A candidate goes through the same steps as a final tag — there is
+# no unsigned path — so the binary proved on a Mac is the binary that ships. The
+# secrets live in the Actions environment `release`, whose deployment policy
+# admits `v*` tags only. Only the macOS leg enters it, and only the signing
+# steps see the secrets. A rebuild by `workflow_dispatch` therefore has to run ON
+# the tag (`gh workflow run release.yml --ref <tag> -f tag=<tag>`); dispatched
+# from main, the environment refuses the macOS leg and the release stays a draft.
+#
+# BUILD ONCE, PROMOTE. A release candidate is a tag `v<version>-rc.N`, pushed
+# from the branch whose manifests already read `<version>`. It builds the final
+# version: the binary reports `<version>`, not the candidate. Its release is
+# marked `--prerelease`, its assets are named after the tag, and the tap bump
+# rewrites the separate `zellij-nkmk-rc` formula. Once the candidate is proved,
+# PROMOTE it:
+#
+#   gh workflow run release.yml -f promote=v<version>-rc.N
+#
+# Promotion builds nothing. It creates the tag `v<version>` at the candidate's
+# commit, publishes the final release with the candidate's signed assets under
+# their final names, and bumps `zellij-nkmk`. The tag is created with this
+# workflow's GITHUB_TOKEN, and an event caused by that token starts no workflow
+# run, so the new tag does not come back here as a push.
+#
+# A final tag PUSHED by hand is routed by `gate`: when a published candidate
+# for it sits on the same commit, the push promotes that candidate instead of
+# building. With no candidate on the commit it builds, as before build-once. A
+# dispatch with `tag` always builds: that is the rebuild, and the fallback when
+# promotion fails.
+
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and release (a rebuild; dispatch it with --ref <tag>)'
+        required: false
+      promote:
+        description: 'Published candidate tag v<version>-rc.N to promote to v<version> without a build'
+        required: false
+      tap_only:
+        description: 'Skip the build and only re-fire the tap bump for a tag whose release is already published'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 jobs:
-  create-release:
+  # Decides what this run does, and the exact inputs the tap's bump-zellij.yml
+  # takes. `mode` is one of:
+  #   build     build `tag` and publish it (a push, or a dispatch with `tag`)
+  #   promote   publish `tag` from the candidate `rc` without a build
+  #   tap_only  re-fire the tap bump for `tag`
+  # The formula comes from the tag the release is published under. The tap
+  # re-derives the same rule and refuses a mismatch, so a hand-run dispatch that
+  # forgets the input fails instead of pointing `zellij-nkmk` at a candidate.
+  gate:
     runs-on: ubuntu-latest
     outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
+      mode: ${{ steps.gate.outputs.mode }}
+      tag: ${{ steps.gate.outputs.tag }}
+      rc: ${{ steps.gate.outputs.rc }}
+      tap_inputs: ${{ steps.gate.outputs.tap_inputs }}
     steps:
-      - name: create_release
-        id: create_release
-        uses: actions/create-release@v1
+      - name: Resolve the mode, the tag and its formula
+        id: gate
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && '' || github.ref }}
-          release_name: Release ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
-          draft: true
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PROMOTE: ${{ inputs.promote }}
+          INPUT_TAP_ONLY: ${{ inputs.tap_only }}
+        run: |
+          set -euo pipefail
+          rc=''
+          if [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
+            if [ -n "$INPUT_PROMOTE" ]; then
+              [ -z "$INPUT_TAG" ] || { echo "::error::give promote or tag, not both"; exit 1; }
+              [[ "$INPUT_PROMOTE" =~ ^v[0-9][^[:space:]]*-rc\.[0-9]+$ ]] \
+                || { echo "::error::promote takes a candidate tag v<version>-rc.N, not '${INPUT_PROMOTE}'"; exit 1; }
+              mode='promote'
+              rc="$INPUT_PROMOTE"
+              tag="${INPUT_PROMOTE%-rc.*}"
+            else
+              [ -n "$INPUT_TAG" ] || { echo "::error::a dispatch needs tag or promote"; exit 1; }
+              tag="$INPUT_TAG"
+              if [ "$INPUT_TAP_ONLY" = 'true' ]; then mode='tap_only'; else mode='build'; fi
+            fi
+          else
+            tag="${GITHUB_REF#refs/tags/}"
+            mode='build'
+            # A final tag on a commit that already carries a published candidate
+            # for it promotes that candidate. Rebuilding would publish a second,
+            # unproved binary under the version the candidate was proved as.
+            case "$tag" in
+              *-rc.*) : ;;
+              *)
+                rc="$(gh release list --limit 100 --json tagName,isPrerelease,isDraft \
+                        --jq ".[] | select(.isPrerelease and (.isDraft | not)) | .tagName" \
+                      | { grep -E "^${tag//./\\.}-rc\.[0-9]+$" || true; } \
+                      | while read -r t; do
+                          if [ "$(gh api "repos/${GH_REPO}/commits/${t}" --jq .sha)" = "$GITHUB_SHA" ]; then
+                            echo "$t"
+                          fi
+                        done | sort -V | tail -1)"
+                if [ -n "$rc" ]; then
+                  mode='promote'
+                  echo "${tag} sits on the commit of the published candidate ${rc}: promoting it, not building"
+                fi
+                ;;
+            esac
+          fi
+          case "$tag" in
+            *-rc.*) formula='zellij-nkmk-rc' ;;
+            *)      formula='zellij-nkmk' ;;
+          esac
+          echo "${mode}: ${tag}${rc:+ from ${rc}} -> ${formula}"
+          {
+            echo "mode=${mode}"
+            echo "tag=${tag}"
+            echo "rc=${rc}"
+            echo "tap_inputs=$(jq -cn --arg tag "$tag" --arg formula "$formula" '{tag: $tag, formula: $formula}')"
+          } >> "$GITHUB_OUTPUT"
 
-  desktop-files:
-    needs: create-release
-    name: desktop-files
+  # Created up front so the build jobs only ever upload to it — creating it from
+  # the matrix races and one of the jobs loses. It is created as a DRAFT and
+  # published by `finalize` once every build has uploaded: a draft is invisible
+  # to anonymous readers, so nothing downstream (brew, the tap's bump workflow)
+  # can consume a release that is missing a platform. A leg that fails leaves the
+  # release unpublished rather than permanently half-built.
+  create-release:
+    needs: gate
+    if: needs.gate.outputs.mode == 'build'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v3
-
-      - name: Create desktop files archive
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
         run: |
-          share="desktop-files/share"
-          mkdir -p "$share/applications" "$share/metainfo"
-          cp assets/dev.zellij.Zellij.desktop "$share/applications/"
-          cp assets/dev.zellij.Zellij.metainfo.xml "$share/metainfo/"
-          for size in 128 256 512; do
-            mkdir -p "$share/icons/hicolor/${size}x${size}/apps"
-            cp "zellij-utils/assets/icons/logo${size}.png" "$share/icons/hicolor/${size}x${size}/apps/dev.zellij.Zellij.png"
+          tag="$RELEASE_TAG"
+          # Marked here as well as in `finalize`, so a draft that never gets
+          # published is already labelled for anyone who looks at it.
+          args=(--title "$tag" --notes "" --draft)
+          case "$tag" in
+            *-rc.*) args+=(--prerelease) ;;
+          esac
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" "${args[@]}"
+
+  build:
+    needs: [gate, create-release]
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    # Only the macOS leg names an environment; the linux leg's is empty, which
+    # runs it outside any environment, so it never waits on the tag policy and
+    # never has the signing secrets in reach.
+    environment: ${{ matrix.environment }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            environment: ''
+          - os: macos-26
+            target: aarch64-apple-darwin
+            environment: release
+    # Not secrets: the identity the macOS steps sign with and then assert.
+    env:
+      SIGNING_IDENTITY: 'Developer ID Application: NKMK Digital Co. (2Z88BYP37C)'
+      SIGNING_TEAM: 2Z88BYP37C
+      SIGNING_ID: org.zellij.nkmk
+    steps:
+      - name: Resolve tag
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          tag="$TAG"
+          echo "RELEASE_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${tag#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      # The tag has to name the version the checkout is bumped to: `v<version>`
+      # for a release, `v<version>-rc.N` for a candidate. A candidate builds the
+      # checkout untouched, so its binary reports `<version>`, the version it is
+      # promoted to. A tag cut before the bump fails here, not after a build.
+      - name: Check the tag against the workspace version
+        run: |
+          set -euo pipefail
+          current="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          [ -n "$current" ] || { echo "::error::no workspace version in Cargo.toml"; exit 1; }
+          want="${RELEASE_VERSION%-rc.*}"
+          [ "$current" = "$want" ] \
+            || { echo "::error::${RELEASE_TAG} is not a tag for ${current}, the version in Cargo.toml"; exit 1; }
+          echo "building ${current} for ${RELEASE_TAG}"
+
+      - name: Install build dependencies (linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: ${{ matrix.target }}
+          cache: false
+          rustflags: ""
+
+      # Restore only: a tag's cache entry is never read again, and it evicts main's.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: false
+
+      # ZELLIJ_BUILD_DATE is what `zellij --version` reports as the build date. It is deliberately
+      # set here and nowhere else: a local `cargo build` leaves it unset and stays reproducible.
+      - name: Build
+        env:
+          OPENSSL_NO_VENDOR: '1'
+        run: |
+          ZELLIJ_BUILD_DATE="$(date -u +%Y-%m-%d)"
+          export ZELLIJ_BUILD_DATE
+          cargo build --release --locked --bin zellij --target ${{ matrix.target }}
+
+      # A throwaway keychain, so the identity never lands in the runner's login
+      # keychain and dies with the cleanup step below. Its password is random and
+      # used only inside this step. `set-key-partition-list` lets codesign use the
+      # key without a GUI prompt, which would otherwise hang the job.
+      # `security import` takes the p12 password on argv only; on an ephemeral
+      # runner nobody else can read `ps`.
+      - name: Import the signing identity (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "$MACOS_CERT_P12" ] && [ -n "$MACOS_CERT_PASSWORD" ] \
+            || { echo "::error::MACOS_CERT_P12 / MACOS_CERT_PASSWORD are empty — is the job in the release environment?"; exit 1; }
+
+          kc="${RUNNER_TEMP}/signing.keychain-db"
+          p12="${RUNNER_TEMP}/signing.p12"
+          echo "SIGNING_KEYCHAIN=${kc}" >> "$GITHUB_ENV"
+          kc_pw="$(openssl rand -base64 24)"
+
+          security create-keychain -p "$kc_pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_pw" "$kc"
+
+          ( umask 077; printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$p12" )
+          security import "$p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pw" "$kc" >/dev/null
+          # shellcheck disable=SC2046 # one keychain path per word, by design
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+
+          security find-identity -v -p codesigning "$kc" | grep -qF "$SIGNING_IDENTITY" \
+            || { echo "::error::the imported p12 does not hold ${SIGNING_IDENTITY}"; exit 1; }
+
+      # Hardened runtime (`--options runtime`) and a secure timestamp are what
+      # the notary service requires. The identifier is fixed rather than left to
+      # default to the file name, so the designated requirement every TCC grant
+      # records is the same on every release. `codesign -dv` prints no secret —
+      # it is left in the log so a run shows the Authority chain it produced.
+      - name: Sign (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/zellij"
+          codesign --force --options runtime --timestamp --identifier "$SIGNING_ID" \
+            --entitlements assets/macos/zellij.entitlements \
+            --keychain "$SIGNING_KEYCHAIN" --sign "$SIGNING_IDENTITY" "$bin"
+          codesign --verify --strict --verbose=2 "$bin"
+
+          # the microphone needs both: the embedded Info.plist (src/build.rs) and the entitlement
+          otool -s __TEXT __info_plist "$bin" | grep -q 'Contents of (__TEXT,__info_plist)' \
+            || { echo "::error::the binary carries no embedded Info.plist"; exit 1; }
+          codesign -d --entitlements - "$bin" 2>/dev/null | grep -q 'com.apple.security.device.audio-input' \
+            || { echo "::error::the signature lacks the audio-input entitlement"; exit 1; }
+
+          info="$(codesign -dv --verbose=4 "$bin" 2>&1)"
+          printf '%s\n' "$info"
+          printf '%s\n' "$info" | grep -qx "TeamIdentifier=${SIGNING_TEAM}" \
+            || { echo "::error::signature does not carry TeamIdentifier=${SIGNING_TEAM}"; exit 1; }
+          printf '%s\n' "$info" | grep -qx "Identifier=${SIGNING_ID}" \
+            || { echo "::error::signature does not carry Identifier=${SIGNING_ID}"; exit 1; }
+          printf '%s\n' "$info" | grep -q 'flags=.*runtime' \
+            || { echo "::error::signature lacks the hardened runtime flag"; exit 1; }
+
+      # The notary service takes a zip, pkg or dmg, never a bare Mach-O, so the
+      # binary goes up wrapped in a zip and the zip is thrown away. The ticket
+      # cannot be stapled to a bare binary either: Gatekeeper fetches it online
+      # the first time the binary runs. So nothing about the binary changes here,
+      # and `Package` tars the same signed file `Sign` produced.
+      - name: Notarize (macOS)
+        if: runner.os == 'macOS'
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "$ASC_KEY_P8" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] \
+            || { echo "::error::ASC_KEY_P8 / ASC_KEY_ID / ASC_ISSUER_ID are empty — is the job in the release environment?"; exit 1; }
+
+          bin="target/${{ matrix.target }}/release/zellij"
+          key="${RUNNER_TEMP}/AuthKey.p8"
+          zip="${RUNNER_TEMP}/notarize.zip"
+          ( umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key" )
+          auth=(--key "$key" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID")
+
+          ditto -c -k --keepParent "$bin" "$zip"
+          # notarytool exits non-zero for an `Invalid` verdict as well as for a
+          # transport failure; either way the JSON, if any, says which.
+          out="$(xcrun notarytool submit "$zip" "${auth[@]}" --wait --timeout 30m --output-format json)" || true
+          printf '%s\n' "$out"
+          id="$(printf '%s' "$out" | jq -r '.id // empty' 2>/dev/null || true)"
+          status="$(printf '%s' "$out" | jq -r '.status // empty' 2>/dev/null || true)"
+
+          if [ "$status" != 'Accepted' ]; then
+            echo "::error::notarization ${id:-<no submission id>} ended '${status:-<no status>}', not Accepted"
+            [ -z "$id" ] || xcrun notarytool log "$id" "${auth[@]}" || true
+            exit 1
+          fi
+          echo "notarized: submission ${id}"
+
+      # The final check runs against the file `Package` is about to tar. spctl's
+      # verdict is printed, not gated: for a bare command-line binary it depends
+      # on whether Gatekeeper reached the ticket online, which a runner does not
+      # promise. codesign's check is local and is the gate.
+      - name: Verify the signed binary (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/zellij"
+          codesign --verify --strict --verbose=2 "$bin"
+          spctl -a -vv -t install "$bin" || echo "spctl did not accept ${bin}; not gating on it (see the step comment)"
+
+      # Runs whatever happened above, so a failed sign or notarize still takes
+      # the keychain and the decoded secrets with it.
+      - name: Clean up the signing keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "${RUNNER_TEMP}/signing.p12" "${RUNNER_TEMP}/AuthKey.p8" "${RUNNER_TEMP}/notarize.zip"
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+
+      - name: Package
+        run: |
+          asset="zellij-nkmk-${RELEASE_VERSION}-${{ matrix.target }}.tar.gz"
+          tar czf "${asset}" -C "target/${{ matrix.target }}/release" zellij
+          shasum -a 256 "${asset}" > "${asset}.sha256"
+
+      # `gh release upload` attaches assets without touching the release's draft
+      # state. The action this replaced PATCHed the release on every upload with
+      # a `draft` input defaulting to false, so the first leg to finish would
+      # publish the draft out from under the one still building.
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          asset="zellij-nkmk-${RELEASE_VERSION}-${{ matrix.target }}.tar.gz"
+          gh release upload "$RELEASE_TAG" "$asset" "${asset}.sha256" --clobber
+
+  # Every leg uploaded, so the release is complete and safe to expose. `needs`
+  # requires all matrix legs to have succeeded, and `fail-fast: false` means a
+  # failed leg still gets here as a skip, leaving the draft unpublished.
+  finalize:
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          tag="$RELEASE_TAG"
+          # Set explicitly in both directions: a rebuild of an existing tag must
+          # not inherit whatever the release was marked as last time.
+          case "$tag" in
+            *-rc.*) prerelease=true ;;
+            *)      prerelease=false ;;
+          esac
+          gh release edit "$tag" --draft=false --prerelease="$prerelease"
+
+  # Publishes a proved candidate as the release, without a build. The binary a
+  # Mac proved is the binary that ships, byte for byte: the candidate's assets
+  # are downloaded, checked against their own .sha256 files, renamed from
+  # `<version>-rc.N` to `<version>`, and attached to the final release.
+  #
+  # It refuses unless:
+  #   - the candidate's release is published and marked a prerelease;
+  #   - main holds the candidate's commit, or main's tree is the candidate's
+  #     tree (a squash-merge): main must hold what ships;
+  #   - the candidate's linux binary reports `<version>` with no `-rc.`, which
+  #     no candidate built before build-once does;
+  #   - an existing `v<version>` tag points at the candidate's commit.
+  #
+  # Each step checks before it writes, so a failed run can be dispatched again.
+  # It never enters the `release` environment and needs no secret beyond
+  # GITHUB_TOKEN, so it runs from main.
+  promote:
+    needs: gate
+    if: needs.gate.outputs.mode == 'promote'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the candidate as the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RC: ${{ needs.gate.outputs.rc }}
+          FINAL: ${{ needs.gate.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          rc_version="${RC#v}"
+          version="${FINAL#v}"
+          targets=(aarch64-apple-darwin x86_64-unknown-linux-gnu)
+
+          info="$(gh release view "$RC" --json isDraft,isPrerelease)" \
+            || { echo "::error::${RC} has no release"; exit 1; }
+          [ "$(jq -r .isDraft <<<"$info")" = 'false' ] \
+            || { echo "::error::${RC} is still a draft: its build did not finish"; exit 1; }
+          [ "$(jq -r .isPrerelease <<<"$info")" = 'true' ] \
+            || { echo "::error::${RC} is not a prerelease"; exit 1; }
+
+          # `commits/<ref>` resolves a tag to its commit, annotated or not.
+          sha="$(gh api "repos/${GH_REPO}/commits/${RC}" --jq .sha)"
+          branch="${DEFAULT_BRANCH:-main}"
+          held="$(gh api "repos/${GH_REPO}/compare/${sha}...${branch}" --jq .status)"
+          case "$held" in
+            ahead|identical) echo "${branch} holds ${sha}" ;;
+            *)
+              rc_tree="$(gh api "repos/${GH_REPO}/git/commits/${sha}" --jq .tree.sha)"
+              main_tree="$(gh api "repos/${GH_REPO}/commits/${branch}" --jq .commit.tree.sha)"
+              [ "$rc_tree" = "$main_tree" ] \
+                || { echo "::error::${branch} does not hold ${RC} (${sha}): land it on ${branch} first"; exit 1; }
+              echo "${branch}'s tree is ${RC}'s tree"
+              ;;
+          esac
+
+          dir="$(mktemp -d)"
+          for t in "${targets[@]}"; do
+            from="zellij-nkmk-${rc_version}-${t}.tar.gz"
+            to="zellij-nkmk-${version}-${t}.tar.gz"
+            gh release download "$RC" -D "$dir" -p "$from" -p "${from}.sha256"
+            ( cd "$dir" && sha256sum -c "${from}.sha256" )
+            want="$(awk '{print $1}' "${dir}/${from}.sha256")"
+            mv "${dir}/${from}" "${dir}/${to}"
+            rm "${dir}/${from}.sha256"
+            # The same digest, written beside the new name, in the shape the
+            # build writes (`shasum -a 256` prints `<sha>  <file>`).
+            ( cd "$dir" && sha256sum "$to" > "${to}.sha256" )
+            [ "$(awk '{print $1}' "${dir}/${to}.sha256")" = "$want" ] \
+              || { echo "::error::${to} changed while it was renamed"; exit 1; }
           done
-          tar cvzf zellij-desktop-files.tar.gz -C desktop-files share
-          sha256sum zellij-desktop-files.tar.gz > zellij-desktop-files.sha256sum
 
-      - name: Upload desktop files archive
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: zellij-desktop-files.tar.gz
-          asset_name: zellij-desktop-files.tar.gz
-          asset_content_type: application/octet-stream
-
-      - name: Upload desktop files checksum
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: zellij-desktop-files.sha256sum
-          asset_name: zellij-desktop-files.sha256sum
-          asset_content_type: text/plain
-
-  build-release-normal:
-    needs: create-release
-    name: build-release-normal
-    runs-on: ${{ matrix.os }}
-    env:
-      RUST_BACKTRACE: 1
-    strategy:
-      fail-fast: false
-      matrix:
-        build:
-          - linux musl x64
-          - linux musl aarch64
-          - linux gnu x64
-          - linux gnu aarch64
-          #- linux musl riscv64
-          - macos x64
-          - macos aarch64
-          - windows x64
-        include:
-          - build: linux musl x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - build: linux musl aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-          - build: linux gnu x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - build: linux gnu aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-#          - build: linux musl riscv64
-#            os: ubuntu-latest
-#            target: riscv64gc-unknown-linux-musl
-          - build: macos x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-          - build: macos aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - build: windows x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-    steps:
-      - name: Set release tag (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          if [ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]; then
-            echo "RELEASE_TAG=main" >> "$GITHUB_ENV"
-          else
-            echo "RELEASE_TAG=${GITHUB_REF#refs/tags/}"  >> "$GITHUB_ENV"
-          fi
-
-      - name: Set release tag (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            echo "RELEASE_TAG=main" >> $env:GITHUB_ENV
-          } else {
-            $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
-            echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
-          }
-
-      - name: Checkout repository
-        uses: actions/checkout@v3
-
-      - name: Install Protoc
-        shell: bash
-        run: |
-          case "${{ runner.os }}" in
-            Linux)   asset=protoc-23.4-linux-x86_64.zip ;;
-            macOS)   asset=protoc-23.4-osx-universal_binary.zip ;;
-            Windows) asset=protoc-23.4-win64.zip ;;
+          # The candidate must already be the release: a candidate built before
+          # build-once reports `-rc.N` and can only be rebuilt.
+          mkdir "${dir}/x"
+          tar xzf "${dir}/zellij-nkmk-${version}-x86_64-unknown-linux-gnu.tar.gz" -C "${dir}/x" zellij
+          reported="$("${dir}/x/zellij" --version)"
+          echo "the candidate reports: ${reported}"
+          case "$reported" in
+            *-rc.*) echo "::error::${RC} reports a candidate version; rebuild ${FINAL} instead"; exit 1 ;;
+            *"$version"*) : ;;
+            *) echo "::error::${RC} does not report ${version}"; exit 1 ;;
           esac
-          curl -sSfL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v23.4/$asset"
-          unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
-          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          rm -rf "${dir}/x"
 
-      - name: Install musl-tools
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get install -y --no-install-recommends musl-tools
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: "${{ matrix.target }},wasm32-wasip1"
-          cache: false
-          rustflags: ""
-
-      - name: Install Zig and cargo-zigbuild (GNU)
-        if: endsWith(matrix.target, '-unknown-linux-gnu')
-        env:
-          ZIG_VERSION: "0.17.0"
-          ZIG_SHA256: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
-          CARGO_ZIGBUILD_VERSION: "0.24.1"
-        run: |
-          curl -sSfL --retry 5 --retry-all-errors --retry-delay 10 \
-            -o "$RUNNER_TEMP/zig.tar.xz" \
-            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/zig/zig" version
-          cargo install --locked "cargo-zigbuild@${CARGO_ZIGBUILD_VERSION}"
-
-      - name: Install NASM (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
-
-      - name: Build release binary (cross-compiled)
-        if: matrix.build != 'windows x64'
-        run: cargo xtask ci cross ${{ matrix.target }}
-
-      - name: Check the GNU binary
-        if: endsWith(matrix.target, '-unknown-linux-gnu')
-        run: bash .github/scripts/check-gnu-binary.sh "target/${{ matrix.target }}/release/zellij" 2.17
-
-      - name: Run the GNU binary
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: '"target/${{ matrix.target }}/release/zellij" --version'
-
-      - name: Build release binary (Windows native)
-        if: matrix.build == 'windows x64'
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo xtask ci build-release
-
-      - name: Create artifact (Unix)
-        if: runner.os != 'Windows'
-        id: make-artifact-unix
-        run: |
-          asset_name="zellij-${{ matrix.target }}.tar.gz"
-          tar cvzf "${asset_name}" -C "target/${{ matrix.target }}/release" zellij
-          echo "asset_name=${asset_name}" >> "$GITHUB_OUTPUT"
-
-      - name: Create artifact (Windows)
-        if: runner.os == 'Windows'
-        id: make-artifact-windows
-        run: |
-          $asset_name = "zellij-${{ matrix.target }}.zip"
-          Compress-Archive -Path "target/release/zellij.exe", "target/release/zellij-terminal.exe" -DestinationPath $asset_name
-          echo "asset_name=$asset_name" >> $env:GITHUB_OUTPUT
-
-      - name: Create checksum (Unix)
-        if: runner.os != 'Windows'
-        id: make-checksum-unix
-        run: |
-          checksum_name="zellij-${{ matrix.target }}.sha256sum"
-          if [[ "$RUNNER_OS" != "macOS" ]]; then
-            sha256sum "target/${{ matrix.target }}/release/zellij" > "${checksum_name}"
+          # Created with GITHUB_TOKEN, so the new tag starts no push run here.
+          if have="$(gh api "repos/${GH_REPO}/commits/${FINAL}" --jq .sha 2>/dev/null)"; then
+            [ "$have" = "$sha" ] \
+              || { echo "::error::${FINAL} exists at ${have}, not at ${RC}'s ${sha}"; exit 1; }
+            echo "${FINAL} already points at ${sha}"
           else
-            shasum -a 256 "target/${{ matrix.target }}/release/zellij" > "${checksum_name}"
-          fi
-          echo "checksum_name=${checksum_name}" >> "$GITHUB_OUTPUT"
-
-      - name: Create checksum (Windows)
-        if: runner.os == 'Windows'
-        id: make-checksum-windows
-        run: |
-          $checksum_name = "zellij-${{ matrix.target }}.sha256sum"
-          $lines = foreach ($file in "target/release/zellij.exe", "target/release/zellij-terminal.exe") {
-            $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
-            "$hash  $file"
-          }
-          $lines | Out-File -Encoding ascii $checksum_name
-          echo "checksum_name=$checksum_name" >> $env:GITHUB_OUTPUT
-
-      - name: Upload release archive
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ${{ steps.make-artifact-unix.outputs.asset_name || steps.make-artifact-windows.outputs.asset_name }}
-          asset_name: ${{ runner.os == 'Windows' && format('zellij-{0}.zip', matrix.target) || format('zellij-{0}.tar.gz', matrix.target) }}
-          asset_content_type: application/octet-stream
-
-      - name: Upload checksum
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ${{ steps.make-checksum-unix.outputs.checksum_name || steps.make-checksum-windows.outputs.checksum_name }}
-          asset_name: zellij-${{matrix.target}}.sha256sum
-          asset_content_type: text/plain
-
-      # ===== Windows MSI installer =====
-      - name: Install WiX v6
-        if: runner.os == 'Windows'
-        run: dotnet tool install --global wix --version 6.0.2
-
-      - name: Add WiX UI extension
-        if: runner.os == 'Windows'
-        run: wix extension add WixToolset.UI.wixext/6.0.2
-
-      - name: Build MSI installer
-        if: runner.os == 'Windows'
-        run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          New-Item -ItemType Directory -Force -Path target\wix
-          wix build wix\main.wxs wix\Zellij.wxl `
-            -d Version=$version `
-            -arch x64 `
-            -ext WixToolset.UI.wixext `
-            -o target\wix\zellij-x86_64-pc-windows-msvc-installer.msi
-
-      - name: Create MSI checksum
-        if: runner.os == 'Windows'
-        id: make-checksum-msi
-        run: |
-          $checksum_name = "zellij-${{ matrix.target }}-installer.sha256sum"
-          $hash = (Get-FileHash "target\wix\zellij-${{ matrix.target }}-installer.msi" -Algorithm SHA256).Hash.ToLower()
-          "$hash  zellij-${{ matrix.target }}-installer.msi" | Out-File -Encoding ascii $checksum_name
-          echo "checksum_name=$checksum_name" >> $env:GITHUB_OUTPUT
-
-      - name: Upload MSI installer
-        if: runner.os == 'Windows'
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: target\wix\zellij-${{ matrix.target }}-installer.msi
-          asset_name: zellij-${{ matrix.target }}-installer.msi
-          asset_content_type: application/octet-stream
-
-      - name: Upload MSI checksum
-        if: runner.os == 'Windows'
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ${{ steps.make-checksum-msi.outputs.checksum_name }}
-          asset_name: zellij-${{ matrix.target }}-installer.sha256sum
-          asset_content_type: text/plain
-
-  build-release-noweb:
-    needs: create-release
-    name: build-release-noweb
-    runs-on: ${{ matrix.os }}
-    env:
-      RUST_BACKTRACE: 1
-    strategy:
-      fail-fast: false
-      matrix:
-        build:
-          - linux musl x64
-          - linux musl aarch64
-          - linux gnu x64
-          - linux gnu aarch64
-          #- linux musl riscv64
-          - macos x64
-          - macos aarch64
-          - windows x64
-        include:
-          - build: linux musl x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - build: linux musl aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-          - build: linux gnu x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - build: linux gnu aarch64
-            os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-#          - build: linux musl riscv64
-#            os: ubuntu-latest
-#            target: riscv64gc-unknown-linux-musl
-          - build: macos x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-          - build: macos aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - build: windows x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-    steps:
-      - name: Set release tag (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          if [ "$GITHUB_EVENT_NAME" == 'workflow_dispatch' ]; then
-            echo "RELEASE_TAG=main" >> "$GITHUB_ENV"
-          else
-            echo "RELEASE_TAG=${GITHUB_REF#refs/tags/}"  >> "$GITHUB_ENV"
+            gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${FINAL}" -f sha="$sha" >/dev/null
+            echo "tagged ${FINAL} at ${sha}"
           fi
 
-      - name: Set release tag (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            echo "RELEASE_TAG=main" >> $env:GITHUB_ENV
-          } else {
-            $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
-            echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
-          }
+          # Draft first, published last, as `finalize` does: nothing downstream
+          # sees a release that is missing an asset.
+          gh release view "$FINAL" >/dev/null 2>&1 \
+            || gh release create "$FINAL" --verify-tag --title "$FINAL" --notes "" --draft
+          for t in "${targets[@]}"; do
+            asset="${dir}/zellij-nkmk-${version}-${t}.tar.gz"
+            gh release upload "$FINAL" "$asset" "${asset}.sha256" --clobber
+          done
+          gh release edit "$FINAL" --draft=false --prerelease=false --latest
+          echo "published ${FINAL} from ${RC}"
 
-      - name: Checkout repository
-        uses: actions/checkout@v3
-
-      - name: Install Protoc
-        shell: bash
-        run: |
-          case "${{ runner.os }}" in
-            Linux)   asset=protoc-23.4-linux-x86_64.zip ;;
-            macOS)   asset=protoc-23.4-osx-universal_binary.zip ;;
-            Windows) asset=protoc-23.4-win64.zip ;;
-          esac
-          curl -sSfL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v23.4/$asset"
-          unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
-          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
-
-      - name: Install musl-tools
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get install -y --no-install-recommends musl-tools
-
-      - name: Install Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: "${{ matrix.target }},wasm32-wasip1"
-          cache: false
-          rustflags: ""
-
-      - name: Install Zig and cargo-zigbuild (GNU)
-        if: endsWith(matrix.target, '-unknown-linux-gnu')
-        env:
-          ZIG_VERSION: "0.17.0"
-          ZIG_SHA256: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
-          CARGO_ZIGBUILD_VERSION: "0.24.1"
-        run: |
-          curl -sSfL --retry 5 --retry-all-errors --retry-delay 10 \
-            -o "$RUNNER_TEMP/zig.tar.xz" \
-            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/zig"
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/zig/zig" version
-          cargo install --locked "cargo-zigbuild@${CARGO_ZIGBUILD_VERSION}"
-
-      - name: Install NASM (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
-
-      - name: Build release binary (cross-compiled, no-web)
-        if: matrix.build != 'windows x64'
-        run: cargo xtask ci cross ${{ matrix.target }} --no-web
-
-      - name: Check the GNU binary
-        if: endsWith(matrix.target, '-unknown-linux-gnu')
-        run: bash .github/scripts/check-gnu-binary.sh "target/${{ matrix.target }}/release/zellij" 2.17
-
-      - name: Run the GNU binary
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: '"target/${{ matrix.target }}/release/zellij" --version'
-
-      - name: Build release binary (Windows native, no-web)
-        if: matrix.build == 'windows x64'
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo xtask ci build-release --no-web
-
-      - name: Create artifact (Unix)
-        if: runner.os != 'Windows'
-        id: make-artifact-unix
-        run: |
-          asset_name="zellij-no-web-${{ matrix.target }}.tar.gz"
-          tar cvzf "${asset_name}" -C "target/${{ matrix.target }}/release" zellij
-          echo "asset_name=${asset_name}" >> "$GITHUB_OUTPUT"
-
-      - name: Create artifact (Windows)
-        if: runner.os == 'Windows'
-        id: make-artifact-windows
-        run: |
-          $asset_name = "zellij-no-web-${{ matrix.target }}.zip"
-          Compress-Archive -Path "target/release/zellij.exe", "target/release/zellij-terminal.exe" -DestinationPath $asset_name
-          echo "asset_name=$asset_name" >> $env:GITHUB_OUTPUT
-
-      - name: Create checksum (Unix)
-        if: runner.os != 'Windows'
-        id: make-checksum-unix
-        run: |
-          checksum_name="zellij-no-web-${{ matrix.target }}.sha256sum"
-          if [[ "$RUNNER_OS" != "macOS" ]]; then
-            sha256sum "target/${{ matrix.target }}/release/zellij" > "${checksum_name}"
-          else
-            shasum -a 256 "target/${{ matrix.target }}/release/zellij" > "${checksum_name}"
-          fi
-          echo "checksum_name=${checksum_name}" >> "$GITHUB_OUTPUT"
-
-      - name: Create checksum (Windows)
-        if: runner.os == 'Windows'
-        id: make-checksum-windows
-        run: |
-          $checksum_name = "zellij-no-web-${{ matrix.target }}.sha256sum"
-          $lines = foreach ($file in "target/release/zellij.exe", "target/release/zellij-terminal.exe") {
-            $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
-            "$hash  $file"
-          }
-          $lines | Out-File -Encoding ascii $checksum_name
-          echo "checksum_name=$checksum_name" >> $env:GITHUB_OUTPUT
-
-      - name: Upload release archive
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ${{ steps.make-artifact-unix.outputs.asset_name || steps.make-artifact-windows.outputs.asset_name }}
-          asset_name: ${{ runner.os == 'Windows' && format('zellij-no-web-{0}.zip', matrix.target) || format('zellij-no-web-{0}.tar.gz', matrix.target) }}
-          asset_content_type: application/octet-stream
-
-      - name: Upload checksum
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ${{ steps.make-checksum-unix.outputs.checksum_name || steps.make-checksum-windows.outputs.checksum_name }}
-          asset_name: zellij-no-web-${{matrix.target}}.sha256sum
-          asset_content_type: text/plain
-
-      # ===== Windows MSI installer (no-web) =====
-      - name: Install WiX v6
-        if: runner.os == 'Windows'
-        run: dotnet tool install --global wix --version 6.0.2
-
-      - name: Add WiX UI extension
-        if: runner.os == 'Windows'
-        run: wix extension add WixToolset.UI.wixext/6.0.2
-
-      - name: Build MSI installer (no-web)
-        if: runner.os == 'Windows'
-        run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          New-Item -ItemType Directory -Force -Path target\wix
-          wix build wix\main.wxs wix\Zellij.wxl `
-            -d Version=$version `
-            -arch x64 `
-            -ext WixToolset.UI.wixext `
-            -o target\wix\zellij-no-web-${{ matrix.target }}-installer.msi
-
-      - name: Create MSI checksum (no-web)
-        if: runner.os == 'Windows'
-        id: make-checksum-msi
-        run: |
-          $checksum_name = "zellij-no-web-${{ matrix.target }}-installer.sha256sum"
-          $hash = (Get-FileHash "target\wix\zellij-no-web-${{ matrix.target }}-installer.msi" -Algorithm SHA256).Hash.ToLower()
-          "$hash  zellij-no-web-${{ matrix.target }}-installer.msi" | Out-File -Encoding ascii $checksum_name
-          echo "checksum_name=$checksum_name" >> $env:GITHUB_OUTPUT
-
-      - name: Upload MSI installer (no-web)
-        if: runner.os == 'Windows'
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: target\wix\zellij-no-web-${{ matrix.target }}-installer.msi
-          asset_name: zellij-no-web-${{ matrix.target }}-installer.msi
-          asset_content_type: application/octet-stream
-
-      - name: Upload MSI checksum (no-web)
-        if: runner.os == 'Windows'
-        uses: actions/upload-release-asset@v1.0.2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ${{ steps.make-checksum-msi.outputs.checksum_name }}
-          asset_name: zellij-no-web-${{ matrix.target }}-installer.sha256sum
-          asset_content_type: text/plain
-
+  # The last step in a release: firing the tap's bump and failing unless it
+  # lands. It runs after `finalize` or `promote`, never beside them — the tap
+  # asserts every asset is attached before it rewrites a formula, and a draft
+  # release is invisible to that check.
+  #
+  # A dispatch that is merely accepted proves nothing: a bump that fails its
+  # own `brew install` leaves the formula on the previous version and `brew
+  # upgrade` quietly does nothing. The shared workflow injects a request_id,
+  # finds the tap run by it, and waits for its verdict. The tap installs on two
+  # runners before it commits, so this takes minutes, not seconds.
+  #
+  # Needs a PAT in HOMEBREW_TAP_TOKEN with `workflow` scope on the tap. This
+  # repo's GITHUB_TOKEN is scoped to this repo and cannot dispatch another one.
+  # With `tap_only` the build is skipped and only this hop re-runs, for a tag
+  # whose release is already published — a failed bump, or a tap outage.
+  # The fallback when no token is at hand:
+  #
+  #   gh workflow run bump-zellij.yml -R noahkiss/homebrew-tap -f tag=<tag> -f formula=<formula>
+  bump-tap:
+    needs: [gate, finalize, promote]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' &&
+      (needs.finalize.result == 'success' || needs.promote.result == 'success' ||
+       needs.gate.outputs.mode == 'tap_only')
+    uses: noahkiss/workflows/.github/workflows/dispatch-and-wait.yml@main
+    with:
+      repo: noahkiss/homebrew-tap
+      workflow: bump-zellij.yml
+      inputs_json: ${{ needs.gate.outputs.tap_inputs }}
+      timeout_minutes: 60
+    secrets:
+      token: ${{ secrets.HOMEBREW_TAP_TOKEN }}

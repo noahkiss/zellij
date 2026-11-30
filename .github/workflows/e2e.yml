@@ -1,13 +1,45 @@
 name: End to End tests
 
+# Documentation-only pushes are skipped - see the note in rust.yml. No crate pulls a
+# `.md` into the build, so markdown cannot affect what these tests exercise.
+#
+# The same branches as rust.yml, and no pull_request trigger: the fork opens no pull request, so
+# the branch push is the gate. The release rule needs this green on the tagged commit.
 on:
   push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
+    branches:
+      - main
+      - 'feat/**'
+      - 'fix/**'
+      - 'ci/**'
+      - 'chore/**'
+      - 'docs/**'
+      - 'perf/**'
+      - 'refactor/**'
+      - 'style/**'
+      - 'test/**'
+      - 'rc/**'
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE.md'
+      - 'docs/**'
+      - 'assets/**.md'
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  # These tests never run the shipped binary (they build for musl), so the release profile's fat
+  # LTO only costs link time here. release.yml keeps it.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+# A superseded push cancels its stale run; without this, manual cancellations
+# accumulate and read as failures in `gh run list`. A push to main or a tag is
+# never cancelled: the release rule needs a green run on the exact commit that
+# was tagged, and a second push to main must not erase the first one's verdict.
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test-e2e:
@@ -50,6 +82,7 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@v1
       with:
         rustflags: ""
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Create target folder
       run: mkdir -p ${{ github.workspace }}/target
@@ -66,5 +99,40 @@ jobs:
       uses: docker://docker
       with:
         args: docker restart ssh
+    # `cargo xtask ci e2e --test` would also run the plugin-system suite; the plugin-system job
+    # runs that in parallel. These two steps are the rest of it (xtask/src/ci.rs, e2e_test).
+    - name: Build
+      run: cargo xtask ci e2e --build
     - name: Test
-      run: cargo xtask ci e2e --test
+      run: cargo test --no-default-features -- --ignored --nocapture --test-threads 1
+
+  # zellij-server's `--ignored` plugin-system suite. It needs the plugins built, not Docker.
+  plugin-system:
+    name: Plugin system tests
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Protoc
+      shell: bash
+      run: |
+        curl -sSfL -o "$RUNNER_TEMP/protoc.zip" "https://github.com/protocolbuffers/protobuf/releases/download/v23.4/protoc-23.4-linux-x86_64.zip"
+        unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+        echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+    - name: Install Rust
+      uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        rustflags: ""
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    # What `cargo xtask ci e2e --build` does for these tests, without the musl binary: build the
+    # plugins, then copy them where the suite looks (zellij-server/src/plugins/unit/plugin_tests.rs).
+    - name: Build plugins
+      run: |
+        cargo xtask build --plugins-only --release
+        mkdir -p target/e2e-data/plugins
+        cp zellij-utils/assets/plugins/*.wasm target/e2e-data/plugins/
+    - name: Test
+      working-directory: zellij-server
+      run: cargo test -- --ignored --nocapture --test-threads 1
