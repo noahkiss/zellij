@@ -10881,17 +10881,19 @@ Capability: `agent-project-tiers`.
 
 ```text
 zellij_message_agent {"to": "handbook", "text": "Rebase onto main, please."}
-  # every searchable host runs: zellij action find-agent handbook --json
+  # this host answers first; a project word or a miss asks the others, from their cached index
+  # where it is fresh and with zellij action find-agent handbook --json where it is not
 picked boxb/work/sunny-otter  tab=docs  kind=claude  project=handbook  dir=handbook
 also answers to 'handbook' (pass one as `to` to reach it instead):
   to=boxa/brisk-heron  boxa/main/brisk-heron  tab=pair  kind=codex  project=handbook  dir=handbook-wt
-boxc did not answer within 2 s; skipped
+boxc did not answer 2m ago; skipped for 3m more
 ```
 
 - **What searches.** `zellij_message_agent` with a one-word `to`, no host and no `session`, and
-  `send-message --all-sessions --to <word>` with no `--host`. Every host in `remote_hosts` is
-  asked, this one included, except those `search_exclude` names. A word that is a pane handle
-  here is an address here, and nothing else is asked.
+  `send-message --all-sessions --to <word>` with no `--host`. This host answers first. A word
+  that is a pane handle here, or an agent's exact name or tab here (one agent or several), is
+  sent here at once, and no other host is asked. A project word, a waiting resume, a tab with no
+  agent, or a miss asks every host in `remote_hosts`, except those `search_exclude` names.
 - **`action find-agent <word> --json`** answers for one machine and sends nothing: the tier the
   word matched (`handle`, `name`, `project`, `pending`, `place`, `several`, `not_agent`, `none`),
   the agents with their sessions and handles, the tab a default harness would start in, a waiting
@@ -10909,7 +10911,19 @@ boxc did not answer within 2 s; skipped
 - **Bounded.** Each host has 2 s. A host that does not answer is skipped, and the answer says so.
   The MCP server asks each host's `setup --check --json` once for its life, beside the first
   question; a build without `agent-project-search`, or one that refuses `find-agent`, is skipped
-  from then on with a line saying so. A timeout is not remembered.
+  from then on with a line saying so. A host that ran out of time is written down in the state
+  directory (`fleet-timeouts/<host>`), and every search skips it for 5 minutes, saying so. A
+  file, not memory: `send-message` is a new process each time. A host that answers the word in
+  time is never noted, even when its index runs out of time; an answer clears the note.
+- **A cached index per host.** `action find-agent --index --json` prints one machine's answer for
+  every agent handle, agent name, tab name and project there, keyed by the word in lower case.
+  When a host is asked live, its index is fetched beside the question and kept in the cache
+  directory (`fleet-index/<host>.json`, mode 0600), holding what the host printed and nothing
+  else. For 10 minutes the index answers for its host with no ssh; past 5 minutes the MCP server
+  refreshes it in the background. A stale or missing index means the host is asked live. When
+  the cached answers reach nothing or refuse, those hosts are asked live once before the search
+  says so, so a tab made or an agent resumed since the fetch is found. A failed send to a host its index picked drops that index (MCP
+  server only). A build without `--index` keeps being asked live.
 - **No second hop.** Every remote line, and every command the MCP server runs locally, sets
   `ZELLIJ_FLEET_HOP=1`. A command run with it never searches: a host-qualified or remotely run
   send stays on its machine. An older build ignores the variable, and never searched anyway. A
@@ -10933,6 +10947,15 @@ across hosts, a pick that names the others by handle, a name several agents answ
 resume, a place, nothing anywhere with a folder, `search_exclude` over a `from` table, the hop
 variable on a remote line, and a stand-in ssh with a host that answers, one too old and one that
 never answers. Capability: `agent-project-search`.
+
+`src/mcp/host_index.rs` (the cached index and the timeouts), `search` in `src/mcp/project_search.rs`
+(the order: here, the skip, the cache, live), `find_agent_index` in
+`zellij-client/src/cli_client.rs`. Tests: which local tiers settle a word, a missing index asked
+live and kept, a fresh one answering with no ssh, an aging one named for a refresh, a stale one
+asked again, a cached miss or refusal asked live once, a timed-out host skipped and then asked
+again, an index timeout not skipping a host that answered, an answer clearing a timeout, the index
+file whole and private, and the index holding the live answer for each word. Capability:
+`agent-host-index`.
 
 #### The host where the project is used most is picked
 

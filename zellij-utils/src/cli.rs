@@ -3353,8 +3353,10 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
     /// agent name or a tab name, then a project (`project_markers`). A handle, name or tab must
     /// match exactly one agent; none or several is a miss, exit 2, with the candidates on stderr.
     /// Several agents in one project are a pick, and stderr names the others. With
-    /// --all-sessions and no session in the target, a word that is not a handle here is looked
-    /// for on every host in `remote_hosts` too, except those it lists in `search_exclude`.
+    /// --all-sessions and no session in the target, a word that is not a handle, agent name or
+    /// tab here is looked for on every host in `remote_hosts` too, except those it lists in
+    /// `search_exclude`. A host's cached `find-agent --index` answers for it for 10 minutes, and
+    /// a host that timed out is skipped for 5.
     ///
     /// The session types the message in - one bracketed paste, then Enter - only when the agent
     /// reported `idle`, `done` or `error`, nothing typed into its prompt is waiting there, and no
@@ -3452,10 +3454,22 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
     /// not_agent or none), the agents it reached with their sessions and handles, the tab a
     /// default harness would start in, a waiting resume line, or a folder of that name, and the
     /// project's recent use on this machine (usage: score, age_s). Exit 0 whatever it found.
+    ///
+    /// With --index and no word: the answer for every agent handle, agent name, tab name and
+    /// project here, keyed by the word in lower case, as JSON. Another machine caches it, so its
+    /// next bare-word send reads the cache instead of asking again.
     FindAgent {
         /// The word, as `send-message --to` takes it
-        #[clap(value_parser)]
-        word: String,
+        #[clap(
+            value_parser,
+            required_unless_present = "index",
+            conflicts_with = "index"
+        )]
+        word: Option<String>,
+
+        /// Answer for every word that reaches something here, as JSON
+        #[clap(long, value_parser)]
+        index: bool,
 
         /// Output as JSON
         #[clap(short, long, value_parser)]
@@ -4460,6 +4474,24 @@ mod tests {
             Some(Command::Action { action, .. }) => *action,
             other => panic!("Expected Action, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn find_agent_takes_a_word_or_the_index_but_not_both() {
+        assert!(matches!(
+            parse_action(&["find-agent", "handbook", "--json"]),
+            CliAction::FindAgent { word: Some(word), index: false, json: true } if word == "handbook"
+        ));
+        assert!(matches!(
+            parse_action(&["find-agent", "--index", "--json"]),
+            CliAction::FindAgent {
+                word: None,
+                index: true,
+                json: true,
+            }
+        ));
+        assert!(try_parse(&["action", "find-agent"]).is_err());
+        assert!(try_parse(&["action", "find-agent", "handbook", "--index"]).is_err());
     }
 
     #[test]

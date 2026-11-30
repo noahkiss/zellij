@@ -1,10 +1,13 @@
 //! A bare word looked for on every host: "the handbook agent", wherever it runs.
 //!
 //! `zellij_message_agent` with no host and no session, and `send-message --all-sessions` with a
-//! one-word target, ask every host that `remote_hosts` lists - this one included, and none that
-//! `search_exclude` names - which agent the word reaches there (`action find-agent --json`). Each
-//! host gets [`SEARCH_BUDGET`]; one that does not answer in time, or runs a build without
-//! `find-agent`, is skipped, and the answer says so. The best tier wins: a handle, then a name or
+//! one-word target, ask this host first. A handle, or an agent's exact name or tab, here is sent
+//! here at once ([`settled_here`]). Any other word asks every host that `remote_hosts` lists -
+//! none that `search_exclude` names - which agent the word reaches there ([`search`]): from the
+//! host's cached index while it is fresh, live otherwise (`action find-agent --json`, with the
+//! index fetched beside it). Each host gets [`SEARCH_BUDGET`]; one that does not answer in time,
+//! or runs a build without `find-agent`, is skipped, and the answer says so. One that timed out is
+//! skipped for a while after ([`super::host_index`]). The best tier wins: a handle, then a name or
 //! tab, then a project, then a tab whose agent waits to be resumed, then a tab a default harness
 //! would start in. Several hosts at that tier are a pick, and the others are named with the
 //! address that reaches each one (`to=<host>/<handle>`). The message then goes to the pick by its
@@ -14,12 +17,15 @@
 //! [`HOP_ENV`], and so does every command this server runs locally.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use zellij_client::cli_client::FindAgentAnswer;
+use zellij_client::cli_client::{FindAgentAnswer, FindAgentIndex};
 
+use super::host_index;
 use super::invoke;
 use super::remote::{RemoteHosts, Target};
 
@@ -111,6 +117,27 @@ pub async fn ask(
     word: &str,
     capabilities: Option<&HostCapabilities>,
 ) -> HostAnswer {
+    ask_live(name, target, word, capabilities).await.answer
+}
+
+/// What one host said when it was asked, and whether it ran out of time.
+#[derive(Debug, Clone)]
+pub struct Live {
+    pub answer: HostAnswer,
+    pub timed_out: bool,
+}
+
+/// [`ask`], saying whether the host ran out of time.
+pub async fn ask_live(
+    name: &str,
+    target: &Target,
+    word: &str,
+    capabilities: Option<&HostCapabilities>,
+) -> Live {
+    let answered = |answer: HostAnswer| Live {
+        answer,
+        timed_out: false,
+    };
     let older = || {
         HostAnswer::Skipped(format!(
             "{} runs an older zellij without find-agent; skipped",
@@ -119,7 +146,7 @@ pub async fn ask(
     };
     if target.is_remote() {
         if let Some(false) = capabilities.and_then(|known| known.known(name)) {
-            return older();
+            return answered(older());
         }
     }
     let probe = async {
@@ -141,13 +168,21 @@ pub async fn ask(
     let ((), said) = tokio::join!(probe, question);
     let said = match said {
         Err(_) => {
-            return HostAnswer::Skipped(format!(
-                "{} did not answer within {} s; skipped",
-                name,
-                SEARCH_BUDGET.as_secs()
-            ))
+            return Live {
+                answer: HostAnswer::Skipped(format!(
+                    "{} did not answer within {} s; skipped",
+                    name,
+                    SEARCH_BUDGET.as_secs()
+                )),
+                timed_out: true,
+            }
         },
-        Ok(Err(message)) => return HostAnswer::Skipped(format!("{}: {}; skipped", name, message)),
+        Ok(Err(message)) => {
+            return answered(HostAnswer::Skipped(format!(
+                "{}: {}; skipped",
+                name, message
+            )))
+        },
         Ok(Ok(said)) => said,
     };
     if said.is_error() {
@@ -155,7 +190,7 @@ pub async fn ask(
             if let Some(known) = capabilities {
                 known.learn(name, false);
             }
-            return older();
+            return answered(older());
         }
         let line = said
             .stderr
@@ -164,43 +199,17 @@ pub async fn ask(
             .unwrap_or("no answer")
             .trim()
             .to_owned();
-        return HostAnswer::Skipped(format!("{}: {}; skipped", name, line));
+        return answered(HostAnswer::Skipped(format!("{}: {}; skipped", name, line)));
     }
-    match serde_json::from_str::<FindAgentAnswer>(said.stdout.trim()) {
-        Ok(answer) => HostAnswer::Found(answer),
-        Err(_) => HostAnswer::Skipped(format!(
-            "{} gave an answer this build cannot read; skipped",
-            name
-        )),
-    }
-}
-
-/// Ask every target at once; the answers come back in target order.
-pub async fn ask_all(
-    targets: Vec<(String, Target)>,
-    word: &str,
-    capabilities: Option<&HostCapabilities>,
-) -> Vec<(String, Target, HostAnswer)> {
-    let mut asking = tokio::task::JoinSet::new();
-    for (index, (name, target)) in targets.into_iter().enumerate() {
-        let word = word.to_owned();
-        let capabilities = capabilities.cloned();
-        asking.spawn(async move {
-            let answer = ask(&name, &target, &word, capabilities.as_ref()).await;
-            (index, name, target, answer)
-        });
-    }
-    let mut answers = Vec::new();
-    while let Some(joined) = asking.join_next().await {
-        if let Ok(answer) = joined {
-            answers.push(answer);
-        }
-    }
-    answers.sort_by_key(|(index, ..)| *index);
-    answers
-        .into_iter()
-        .map(|(_, name, target, answer)| (name, target, answer))
-        .collect()
+    answered(
+        match serde_json::from_str::<FindAgentAnswer>(said.stdout.trim()) {
+            Ok(answer) => HostAnswer::Found(answer),
+            Err(_) => HostAnswer::Skipped(format!(
+                "{} gave an answer this build cannot read; skipped",
+                name
+            )),
+        },
+    )
 }
 
 /// The hosts a bare word is looked for on besides this one, as (name, target).
@@ -210,6 +219,251 @@ pub fn remote_targets(hosts: &RemoteHosts, local: &str) -> Vec<(String, Target)>
         .into_iter()
         .map(|host| (host.name.clone(), Target::Remote(host.clone())))
         .collect()
+}
+
+/// Whether this host's own answer settles where the word goes, so no other host is asked: the
+/// word is a handle here, or an agent's exact name or tab here (one agent, or several to pick
+/// from). A project, a miss, a waiting resume or a tab with no agent asks the other hosts.
+pub fn settled_here(answer: &HostAnswer) -> bool {
+    matches!(
+        answer,
+        HostAnswer::Found(found)
+            if matches!(found.tier.as_str(), "handle" | "not_agent" | "name" | "several")
+    )
+}
+
+/// The command line that asks a host for its whole index.
+pub fn index_argv() -> Vec<String> {
+    ["action", "find-agent", "--index", "--json"]
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect()
+}
+
+/// What asking a host for its index gave.
+#[derive(Debug, Clone)]
+pub enum IndexFetch {
+    Got(FindAgentIndex),
+    TimedOut,
+    /// Any other failure, an older build without `--index` among them.
+    Failed,
+}
+
+pub type Asking<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// How a host is asked over the wire. Tests put a stand-in here.
+pub trait Asker: Send + Sync {
+    fn word(&self, name: String, target: Target, word: String) -> Asking<Live>;
+    fn index(&self, name: String, target: Target) -> Asking<IndexFetch>;
+}
+
+/// The asker that runs `zellij` on each host, over ssh for a remote one.
+#[derive(Clone, Debug, Default)]
+pub struct Ssh {
+    pub capabilities: Option<HostCapabilities>,
+}
+
+impl Asker for Ssh {
+    fn word(&self, name: String, target: Target, word: String) -> Asking<Live> {
+        let capabilities = self.capabilities.clone();
+        Box::pin(async move { ask_live(&name, &target, &word, capabilities.as_ref()).await })
+    }
+
+    fn index(&self, name: String, target: Target) -> Asking<IndexFetch> {
+        let older = self
+            .capabilities
+            .as_ref()
+            .is_some_and(|known| known.known(&name) == Some(false));
+        Box::pin(async move {
+            if older {
+                return IndexFetch::Failed;
+            }
+            match tokio::time::timeout(SEARCH_BUDGET, invoke::run_on(&target, &index_argv())).await
+            {
+                Err(_) => IndexFetch::TimedOut,
+                Ok(Ok(said)) if !said.is_error() => {
+                    match serde_json::from_str::<FindAgentIndex>(said.stdout.trim()) {
+                        Ok(index) => IndexFetch::Got(index),
+                        Err(_) => IndexFetch::Failed,
+                    }
+                },
+                Ok(_) => IndexFetch::Failed,
+            }
+        })
+    }
+}
+
+/// The answers of a fleet search: this host first, then the others in the order given.
+#[derive(Debug, Clone)]
+pub struct Searched {
+    pub answers: Vec<(String, Target, HostAnswer)>,
+    /// The hosts whose answer came from a cached index.
+    pub from_cache: Vec<String>,
+    /// The hosts whose cached index is past half its life: refresh them when there is time.
+    pub aging: Vec<(String, Target)>,
+}
+
+/// Ask the other hosts where `word` goes, after this host's own answer did not settle it.
+///
+/// A host that timed out within [`host_index::TIMEOUT_SKIP`] is skipped, and the answer says so.
+/// A host with a fresh index ([`host_index::INDEX_FRESH`]) answers from it, with no ssh. Every
+/// other host is asked live, its index fetched beside the question, both within
+/// [`SEARCH_BUDGET`]. When the cached answers reach nothing, the hosts behind them are asked live
+/// once more before the search says so: a tab made since the index was fetched is found that way.
+pub async fn search(
+    local: (String, Target, HostAnswer),
+    remote: Vec<(String, Target)>,
+    word: &str,
+    asker: Arc<dyn Asker>,
+    store: &host_index::Store,
+    now_ms: u64,
+) -> Searched {
+    let local_name = local.0.clone();
+    let mut answers: Vec<Option<HostAnswer>> = vec![None; remote.len()];
+    let mut from_cache: Vec<String> = Vec::new();
+    let mut aging: Vec<(String, Target)> = Vec::new();
+    let mut live: Vec<usize> = Vec::new();
+    for (at, (name, target)) in remote.iter().enumerate() {
+        if let Some(when) = store.timed_out_at(name) {
+            let since = now_ms.saturating_sub(when);
+            if since < host_index::TIMEOUT_SKIP.as_millis() as u64 {
+                answers[at] = Some(HostAnswer::Skipped(format!(
+                    "{} did not answer {} ago; skipped for {} more",
+                    name,
+                    age(since / 1000),
+                    age((host_index::TIMEOUT_SKIP.as_millis() as u64 - since) / 1000)
+                )));
+                continue;
+            }
+        }
+        match store.index(name) {
+            Some((index, fetched_at_ms))
+                if now_ms.saturating_sub(fetched_at_ms)
+                    < host_index::INDEX_FRESH.as_millis() as u64 =>
+            {
+                let old_ms = now_ms.saturating_sub(fetched_at_ms);
+                answers[at] = Some(HostAnswer::Found(host_index::answer_from(
+                    &index,
+                    word,
+                    old_ms / 1000,
+                )));
+                from_cache.push(name.clone());
+                if old_ms >= host_index::INDEX_FRESH.as_millis() as u64 / 2 {
+                    aging.push((name.clone(), target.clone()));
+                }
+            },
+            _ => live.push(at),
+        }
+    }
+    ask_live_hosts(&remote, &live, word, &asker, store, now_ms, &mut answers).await;
+    let assemble = |answers: &[Option<HostAnswer>]| {
+        let mut all = vec![local.clone()];
+        all.extend(remote.iter().zip(answers).map(|((name, target), answer)| {
+            (
+                name.clone(),
+                target.clone(),
+                answer
+                    .clone()
+                    .unwrap_or_else(|| HostAnswer::Skipped(format!("{}: not asked", name))),
+            )
+        }));
+        all
+    };
+    let mut all = assemble(&answers);
+    // a cached miss or refusal is confirmed live: a tab made, or an agent resumed, since the fetch
+    if !from_cache.is_empty()
+        && matches!(
+            decide(&all, &local_name),
+            Decision::Nothing(_) | Decision::Refuse(_)
+        )
+    {
+        let again: Vec<usize> = remote
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| from_cache.contains(name))
+            .map(|(at, _)| at)
+            .collect();
+        ask_live_hosts(&remote, &again, word, &asker, store, now_ms, &mut answers).await;
+        from_cache.clear();
+        aging.clear();
+        all = assemble(&answers);
+    }
+    Searched {
+        answers: all,
+        from_cache,
+        aging,
+    }
+}
+
+/// Ask the hosts at `which` live, each with its index fetched beside the question, and keep what
+/// they said: the index in the cache, a timeout in the state directory.
+async fn ask_live_hosts(
+    remote: &[(String, Target)],
+    which: &[usize],
+    word: &str,
+    asker: &Arc<dyn Asker>,
+    store: &host_index::Store,
+    now_ms: u64,
+    answers: &mut [Option<HostAnswer>],
+) {
+    let mut asking = tokio::task::JoinSet::new();
+    for &at in which {
+        let (name, target) = remote[at].clone();
+        let question = asker.word(name.clone(), target.clone(), word.to_owned());
+        let fetch = asker.index(name, target);
+        asking.spawn(async move {
+            let (said, index) = tokio::join!(question, fetch);
+            (at, said, index)
+        });
+    }
+    while let Some(joined) = asking.join_next().await {
+        let Ok((at, said, index)) = joined else {
+            continue;
+        };
+        let name = &remote[at].0;
+        if let IndexFetch::Got(index) = &index {
+            store.save_index(name, index, now_ms);
+        }
+        // any answer within the budget is proof of life; only a host that gave nothing is noted
+        let index_timed_out = matches!(index, IndexFetch::TimedOut);
+        if said.timed_out && index_timed_out {
+            store.note_timeout(name, now_ms);
+        } else if !said.timed_out || matches!(index, IndexFetch::Got(_)) {
+            store.clear_timeout(name);
+        }
+        answers[at] = Some(said.answer);
+    }
+}
+
+/// Fetch the indexes of `hosts` in the background, for a long-lived caller with a runtime.
+pub fn refresh_in_background(
+    hosts: Vec<(String, Target)>,
+    asker: Arc<dyn Asker>,
+    store: host_index::Store,
+) {
+    for (name, target) in hosts {
+        let asker = asker.clone();
+        let store = store.clone();
+        tokio::spawn(async move {
+            let fetched = asker.index(name.clone(), target).await;
+            let now_ms = now_ms();
+            match fetched {
+                IndexFetch::Got(index) => {
+                    store.save_index(&name, &index, now_ms);
+                    store.clear_timeout(&name);
+                },
+                IndexFetch::TimedOut => store.note_timeout(&name, now_ms),
+                IndexFetch::Failed => {},
+            }
+        });
+    }
+}
+
+/// Now, in milliseconds since the epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// Where a bare word goes.
@@ -715,16 +969,19 @@ mod tests {
         };
         let known = HostCapabilities::default();
         let started = std::time::Instant::now();
-        let answers = ask_all(
-            vec![
-                ("boxb".into(), remote("boxb", &up)),
-                ("boxc".into(), remote("boxc", &old)),
-                ("boxd".into(), remote("boxd", &slow)),
-            ],
-            "handbook",
-            Some(&known),
-        )
-        .await;
+        let (up_at, old_at, slow_at) = (
+            remote("boxb", &up),
+            remote("boxc", &old),
+            remote("boxd", &slow),
+        );
+        let (b, c, d) = tokio::join!(
+            ask("boxb", &up_at, "handbook", Some(&known)),
+            ask("boxc", &old_at, "handbook", Some(&known)),
+            ask_live("boxd", &slow_at, "handbook", Some(&known)),
+        );
+        assert!(d.timed_out);
+        let answers = [("boxb", b), ("boxc", c), ("boxd", d.answer)]
+            .map(|(name, answer)| (name.to_owned(), remote(name, &slow), answer));
         std::env::remove_var(super::super::remote::SSH_PROGRAM_ENV);
         assert!(started.elapsed() < SEARCH_BUDGET + Duration::from_secs(3));
         match &answers[0].2 {
@@ -739,5 +996,265 @@ mod tests {
         // known older: skipped without asking
         let again = ask("boxc", &remote("boxc", &slow), "handbook", Some(&known)).await;
         assert!(matches!(again, HostAnswer::Skipped(l) if l.contains("older zellij")));
+    }
+
+    /// A stand-in for ssh: each host's answer and index, and a count of what was asked.
+    #[derive(Default)]
+    struct Fake {
+        answers: HashMap<String, Live>,
+        indexes: HashMap<String, IndexFetch>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn with(mut self, name: &str, answer: HostAnswer, index: IndexFetch) -> Self {
+            let timed_out =
+                matches!(&answer, HostAnswer::Skipped(l) if l.contains("did not answer"));
+            self.answers
+                .insert(name.to_owned(), Live { answer, timed_out });
+            self.indexes.insert(name.to_owned(), index);
+            self
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Asker for Arc<Fake> {
+        fn word(&self, name: String, _: Target, _: String) -> Asking<Live> {
+            self.asked.lock().unwrap().push(format!("{} word", name));
+            let live = self.answers.get(&name).cloned().unwrap();
+            Box::pin(async move { live })
+        }
+
+        fn index(&self, name: String, _: Target) -> Asking<IndexFetch> {
+            self.asked.lock().unwrap().push(format!("{} index", name));
+            let fetched = self
+                .indexes
+                .get(&name)
+                .cloned()
+                .unwrap_or(IndexFetch::Failed);
+            Box::pin(async move { fetched })
+        }
+    }
+
+    fn index_with(word: &str, answer: HostAnswer) -> FindAgentIndex {
+        let mut index = FindAgentIndex::default();
+        if let HostAnswer::Found(found) = answer {
+            index.words.insert(word.to_owned(), found);
+        }
+        index
+    }
+
+    fn remotes(names: &[&str]) -> Vec<(String, Target)> {
+        names
+            .iter()
+            .map(|name| {
+                let (n, t, _) = host(name, HostAnswer::Skipped(String::new()));
+                (n, t)
+            })
+            .collect()
+    }
+
+    const MINUTE_MS: u64 = 60_000;
+
+    async fn run(
+        fake: &Arc<Fake>,
+        store: &host_index::Store,
+        remote: &[&str],
+        here: HostAnswer,
+        now_ms: u64,
+    ) -> Searched {
+        let asker: Arc<dyn Asker> = Arc::new(fake.clone());
+        search(
+            ("boxa".into(), Target::Local, here),
+            remotes(remote),
+            "handbook",
+            asker,
+            store,
+            now_ms,
+        )
+        .await
+    }
+
+    #[test]
+    fn an_exact_handle_name_or_tab_here_settles_it_and_a_project_or_miss_does_not() {
+        for tier in ["handle", "not_agent", "name", "several"] {
+            assert!(settled_here(&found(tier, vec![])), "{}", tier);
+        }
+        for tier in ["project", "none", "pending", "place"] {
+            assert!(!settled_here(&found(tier, vec![])), "{}", tier);
+        }
+        assert!(!settled_here(&HostAnswer::Skipped(
+            "boxa: no answer".into()
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_missing_index_is_asked_live_and_kept_and_a_fresh_one_answers_without_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = host_index::Store::new(dir.path().join("cache"), dir.path().join("state"));
+        let there = found("name", vec![agent("main", "brisk-heron")]);
+        let fake = Arc::new(Fake::default().with(
+            "boxb",
+            there.clone(),
+            IndexFetch::Got(index_with("handbook", there.clone())),
+        ));
+        let here = found("project", vec![agent("work", "sunny-otter")]);
+        let first = run(&fake, &store, &["boxb"], here.clone(), 1_000 * MINUTE_MS).await;
+        assert_eq!(fake.asked(), vec!["boxb word", "boxb index"]);
+        assert!(first.from_cache.is_empty());
+        assert!(
+            matches!(decide(&first.answers, "boxa"), Decision::Send { host, .. } if host == "boxb")
+        );
+        assert_eq!(store.index("boxb").unwrap().1, 1_000 * MINUTE_MS);
+        // a minute later: the index answers, and nothing is asked
+        let second = run(&fake, &store, &["boxb"], here.clone(), 1_001 * MINUTE_MS).await;
+        assert_eq!(fake.asked().len(), 2, "{:?}", fake.asked());
+        assert_eq!(second.from_cache, vec!["boxb"]);
+        assert!(second.aging.is_empty());
+        assert!(
+            matches!(decide(&second.answers, "boxa"), Decision::Send { host, .. } if host == "boxb")
+        );
+        // past half its life it still answers, and is named for a refresh
+        let third = run(&fake, &store, &["boxb"], here.clone(), 1_006 * MINUTE_MS).await;
+        assert_eq!(fake.asked().len(), 2);
+        assert_eq!(third.aging.len(), 1);
+        // stale: asked live again
+        run(&fake, &store, &["boxb"], here, 1_011 * MINUTE_MS).await;
+        assert_eq!(fake.asked().len(), 4, "{:?}", fake.asked());
+        assert_eq!(store.index("boxb").unwrap().1, 1_011 * MINUTE_MS);
+    }
+
+    #[tokio::test]
+    async fn a_cached_miss_is_asked_live_once_before_nothing_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = host_index::Store::new(dir.path().join("cache"), dir.path().join("state"));
+        // the index was fetched before the tab was made
+        store.save_index("boxb", &FindAgentIndex::default(), 0);
+        let there = found("name", vec![agent("main", "brisk-heron")]);
+        let fake = Arc::new(Fake::default().with(
+            "boxb",
+            there.clone(),
+            IndexFetch::Got(index_with("handbook", there)),
+        ));
+        let searched = run(&fake, &store, &["boxb"], found("none", vec![]), MINUTE_MS).await;
+        assert_eq!(fake.asked(), vec!["boxb word", "boxb index"]);
+        assert!(searched.from_cache.is_empty());
+        assert!(
+            matches!(decide(&searched.answers, "boxa"), Decision::Send { host, .. } if host == "boxb")
+        );
+        assert!(store
+            .index("boxb")
+            .unwrap()
+            .0
+            .words
+            .contains_key("handbook"));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_timed_out_is_skipped_for_a_while_then_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = host_index::Store::new(dir.path().join("cache"), dir.path().join("state"));
+        let slow = HostAnswer::Skipped("boxc did not answer within 2 s; skipped".into());
+        let there = found("project", vec![agent("main", "brisk-heron")]);
+        let fake = Arc::new(
+            Fake::default()
+                .with("boxb", there.clone(), IndexFetch::Failed)
+                .with("boxc", slow, IndexFetch::TimedOut),
+        );
+        let here = found("none", vec![]);
+        run(
+            &fake,
+            &store,
+            &["boxb", "boxc"],
+            here.clone(),
+            100 * MINUTE_MS,
+        )
+        .await;
+        assert_eq!(store.timed_out_at("boxc"), Some(100 * MINUTE_MS));
+        assert_eq!(store.timed_out_at("boxb"), None);
+        assert!(store.index("boxb").is_none(), "an older build has no index");
+        // two minutes later: boxc is skipped without ssh, and the answer says so
+        let before = fake.asked().len();
+        let searched = run(
+            &fake,
+            &store,
+            &["boxb", "boxc"],
+            here.clone(),
+            102 * MINUTE_MS,
+        )
+        .await;
+        let asked: Vec<String> = fake.asked()[before..].to_vec();
+        assert!(asked.iter().all(|a| a.starts_with("boxb")), "{:?}", asked);
+        let lines = skipped(&searched.answers);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("boxc did not answer 2m ago; skipped for 3m more"),
+            "{:?}",
+            lines
+        );
+        // past the skip: asked again
+        let before = fake.asked().len();
+        run(&fake, &store, &["boxb", "boxc"], here, 106 * MINUTE_MS).await;
+        assert!(fake.asked()[before..].iter().any(|a| a.starts_with("boxc")));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_answers_but_runs_out_of_time_for_its_index_is_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = host_index::Store::new(dir.path().join("cache"), dir.path().join("state"));
+        let there = found("project", vec![agent("main", "brisk-heron")]);
+        let fake = Arc::new(Fake::default().with("boxb", there, IndexFetch::TimedOut));
+        run(&fake, &store, &["boxb"], found("none", vec![]), MINUTE_MS).await;
+        assert_eq!(store.timed_out_at("boxb"), None);
+    }
+
+    #[tokio::test]
+    async fn a_cached_refusal_is_asked_live_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = host_index::Store::new(dir.path().join("cache"), dir.path().join("state"));
+        let mut pending = FindAgentAnswer {
+            word: "handbook".into(),
+            tier: "pending".into(),
+            ..Default::default()
+        };
+        pending.pane = Some(zellij_client::cli_client::FoundPane {
+            session: "work".into(),
+            name: "quiet-heron".into(),
+            prefill: Some("claude --resume 1a".into()),
+        });
+        store.save_index(
+            "boxb",
+            &index_with("handbook", HostAnswer::Found(pending)),
+            0,
+        );
+        // the agent was resumed since the fetch
+        let there = found("name", vec![agent("main", "quiet-heron")]);
+        let fake = Arc::new(Fake::default().with("boxb", there, IndexFetch::Failed));
+        let searched = run(&fake, &store, &["boxb"], found("none", vec![]), MINUTE_MS).await;
+        assert_eq!(fake.asked(), vec!["boxb word", "boxb index"]);
+        assert!(
+            matches!(decide(&searched.answers, "boxa"), Decision::Send { host, .. } if host == "boxb")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_clears_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = host_index::Store::new(dir.path().join("cache"), dir.path().join("state"));
+        store.note_timeout("boxb", 0);
+        let there = found("project", vec![agent("main", "brisk-heron")]);
+        let fake = Arc::new(Fake::default().with("boxb", there, IndexFetch::Failed));
+        run(
+            &fake,
+            &store,
+            &["boxb"],
+            found("none", vec![]),
+            10 * MINUTE_MS,
+        )
+        .await;
+        assert_eq!(store.timed_out_at("boxb"), None);
     }
 }

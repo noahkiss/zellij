@@ -754,30 +754,44 @@ pub(crate) fn send_action_to_session(
         }
     }
     // `find-agent` answers for the whole machine, as `send-message --all-sessions` searches it
-    if let zellij_utils::cli::CliAction::FindAgent { word, json } = &cli_action {
+    if let zellij_utils::cli::CliAction::FindAgent { word, index, json } = &cli_action {
         let mut names: Vec<String> = get_sessions()
             .unwrap_or_default()
             .into_iter()
             .map(|(name, _)| name)
             .collect();
         names.sort();
-        process::exit(zellij_client::cli_client::start_find_agent_client(
-            &|| {
-                Box::new(get_os_input(
-                    zellij_client::os_input_output::get_cli_client_os_input,
+        let markers = zellij_utils::project::ProjectMarkers::load(
+            CONFIG_PATH.get().cloned().flatten().as_deref(),
+        );
+        let default_harness = CONFIG_PATH
+            .get()
+            .cloned()
+            .flatten()
+            .and_then(default_harness)
+            .is_some();
+        let make_os_input = || -> Box<dyn zellij_client::os_input_output::ClientOsApi> {
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            ))
+        };
+        let word = match (word, index) {
+            (_, true) | (None, _) => {
+                process::exit(zellij_client::cli_client::start_find_agent_index_client(
+                    &make_os_input,
+                    &names,
+                    &markers,
+                    default_harness,
                 ))
             },
+            (Some(word), false) => word,
+        };
+        process::exit(zellij_client::cli_client::start_find_agent_client(
+            &make_os_input,
             &names,
             word,
-            &zellij_utils::project::ProjectMarkers::load(
-                CONFIG_PATH.get().cloned().flatten().as_deref(),
-            ),
-            CONFIG_PATH
-                .get()
-                .cloned()
-                .flatten()
-                .and_then(default_harness)
-                .is_some(),
+            &markers,
+            default_harness,
             *json || output_json,
         ));
     }
@@ -2388,7 +2402,9 @@ fn search_the_fleet(
         // the local send says the same, and says it better
         Err(_) => return Ok(None),
     };
-    if matches!(here.tier.as_str(), "handle" | "not_agent") {
+    // an exact handle, name or tab here is sent here at once: nothing elsewhere is asked
+    let here = HostAnswer::Found(here);
+    if project_search::settled_here(&here) {
         return Ok(None);
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -2399,8 +2415,16 @@ fn search_the_fleet(
         Err(_) => return Ok(None),
     };
     let local_name = hosts.local_name(local);
-    let mut answers = vec![(local_name.clone(), Target::Local, HostAnswer::Found(here))];
-    answers.extend(runtime.block_on(project_search::ask_all(remote, word, None)));
+    let answers = runtime
+        .block_on(project_search::search(
+            (local_name.clone(), Target::Local, here),
+            remote,
+            word,
+            std::sync::Arc::new(project_search::Ssh::default()),
+            &crate::mcp::host_index::Store::user_dirs(),
+            project_search::now_ms(),
+        ))
+        .answers;
     for line in project_search::skipped(&answers) {
         eprintln!("{}", line);
     }
