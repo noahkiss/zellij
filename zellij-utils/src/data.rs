@@ -3711,6 +3711,141 @@ pub struct PaneInfo {
     pub tab_id: usize,
 }
 
+/// What a shell's OSC 133 markers say about the pane's command right now.
+///
+/// A shell that emits the markers (`PS1`/`precmd` hooks in bash, zsh, fish, nushell) reports where
+/// its prompt starts, where a command's output starts, and where the command ended. That is the
+/// only exact answer to "is this pane busy" there is: everything else - a foreground process group,
+/// a child process, output arriving - infers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneCommandState {
+    /// The shell has drawn a prompt and no command has started. Nothing is running.
+    Prompt,
+    /// A command has started producing output and has not reported an end.
+    Running,
+    /// The last command reported an end.
+    Done,
+}
+
+impl PaneCommandState {
+    /// fork: the string for a pane whose shell writes no OSC 133 markers, from upstream's
+    /// foreground-process tracker. A foreground program is `running`; back at the shell is `done`.
+    /// The tracker cannot see a prompt without markers, so it never answers `prompt` here, and
+    /// nothing before the first command: `None`. Also `None` for a pane that reports markers, whose
+    /// string comes from the markers alone.
+    pub fn from_tracker(state: &crate::attention::CommandState) -> Option<Self> {
+        use crate::attention::CommandPhase;
+        if state.reports_markers {
+            return None;
+        }
+        match state.phase {
+            CommandPhase::Running => Some(PaneCommandState::Running),
+            CommandPhase::Finished => Some(PaneCommandState::Done),
+            // upstream sets these two only from the markers, which returned above; and without
+            // markers there is no prompt to see
+            CommandPhase::AtPrompt | CommandPhase::Typing | CommandPhase::Unknown => None,
+        }
+    }
+}
+
+impl PaneListEntry {
+    /// fork: `command_state` when it comes from the pane's own OSC 133 markers, and `None` when it
+    /// was filled from the foreground-process tracker ([`PaneCommandState::from_tracker`]). A
+    /// reader that needs the shell's exact word - "a prompt is drawn", or "a command is between its
+    /// markers" - reads this; a reader that wants the best answer reads `command_state`. A row from
+    /// a build without the tracker carries no detail, and its string is the markers'.
+    pub fn command_state_from_markers(&self) -> Option<PaneCommandState> {
+        // the tracker had a word of its own and the shell wrote no markers: whatever the row says
+        // is not the markers'
+        let detail = &self.pane_info.command_state;
+        if !detail.reports_markers && detail.phase != crate::attention::CommandPhase::Unknown {
+            None
+        } else {
+            self.command_state
+        }
+    }
+}
+
+#[cfg(test)]
+mod command_state_fill_tests {
+    use super::*;
+    use crate::attention::{CommandPhase, CommandState};
+
+    fn tracker(phase: CommandPhase, reports_markers: bool) -> CommandState {
+        CommandState {
+            phase,
+            reports_markers,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_shell_without_markers_reads_running_or_done_from_the_tracker() {
+        assert_eq!(
+            PaneCommandState::from_tracker(&tracker(CommandPhase::Running, false)),
+            Some(PaneCommandState::Running)
+        );
+        assert_eq!(
+            PaneCommandState::from_tracker(&tracker(CommandPhase::Finished, false)),
+            Some(PaneCommandState::Done)
+        );
+        // nothing has run yet: no word, as before; and never `prompt`, which takes markers
+        for phase in [
+            CommandPhase::Unknown,
+            CommandPhase::AtPrompt,
+            CommandPhase::Typing,
+        ] {
+            assert_eq!(PaneCommandState::from_tracker(&tracker(phase, false)), None);
+        }
+        // a shell that writes markers is answered by its markers alone
+        for phase in [
+            CommandPhase::Running,
+            CommandPhase::Finished,
+            CommandPhase::AtPrompt,
+            CommandPhase::Unknown,
+        ] {
+            assert_eq!(PaneCommandState::from_tracker(&tracker(phase, true)), None);
+        }
+    }
+
+    #[test]
+    fn the_markers_word_is_told_apart_from_the_filled_one() {
+        let mut row = PaneListEntry {
+            pane_info: PaneInfo::default(),
+            tab_position: 0,
+            tab_name: String::new(),
+            agent: None,
+            command_state: Some(PaneCommandState::Done),
+            last_command_exit_code: None,
+            input_since_prompt: false,
+            input_since_state: false,
+            prefilled_command: None,
+            queued_messages: 0,
+            program_status: None,
+        };
+        // a row from a build without the tracker: the string is the markers'
+        assert_eq!(
+            row.command_state_from_markers(),
+            Some(PaneCommandState::Done)
+        );
+        row.pane_info.command_state = tracker(CommandPhase::Finished, false);
+        assert_eq!(row.command_state_from_markers(), None);
+        // a prompt the tracker saw without markers is not the markers' word either
+        row.pane_info.command_state = tracker(CommandPhase::AtPrompt, false);
+        assert_eq!(row.command_state_from_markers(), None);
+        row.pane_info.command_state = tracker(CommandPhase::Finished, true);
+        assert_eq!(
+            row.command_state_from_markers(),
+            Some(PaneCommandState::Done)
+        );
+    }
+}
+
+    /// For a shell that emits no markers, upstream's foreground-process tracker fills it:
+    /// `running` or `done`, never `prompt` ([`PaneCommandState::from_tracker`]). Absent for a
+    /// plugin pane, and for a marker-less shell that has run nothing yet. Like `agent`, it lives on
+    /// this CLI-only row rather than on `PaneInfo`, whose readers would each cost a protobuf tag.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ClientInfo {
     pub client_id: ClientId,

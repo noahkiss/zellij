@@ -7651,6 +7651,14 @@ impl Screen {
             pane_info.is_selectable || show_all
         }
 
+            // fork: a shell that writes no OSC 133 markers still gets a word, from upstream's
+            // foreground-process tracker: `running` or `done`, never an exit code. A shell that
+            // does write markers keeps the markers' answer, absent included
+            let command_state = if command_state.is_none() && !pane_info.is_plugin {
+                zellij_utils::data::PaneCommandState::from_tracker(&pane_info.command_state)
+            } else {
+                command_state
+            };
     /// Which pane, if any, a CLI target names.
     ///
     /// The handle and uuid forms are resolved here because here is where the live panes are - the
