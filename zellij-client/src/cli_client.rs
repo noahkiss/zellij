@@ -1701,6 +1701,531 @@ pub fn start_last_reply_client(
     }
 }
 
+/// What `agent-restart` prints: the restarted pane, or with `--detach` the pane that runs it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AgentRestartReport {
+    pub pane: String,
+    pub handle: String,
+    pub kind: String,
+    pub mode: String,
+    /// The command line typed into the shell, or to be typed by the runner.
+    pub command: String,
+    /// The new agent's session id, when it reported one in time.
+    pub agent_id: Option<String>,
+    /// With `--detach`: the floating pane the restart runs in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// Where the run writes what it did, step by step.
+    pub log: PathBuf,
+}
+
+impl AgentRestartReport {
+    fn print(&self, json: bool) {
+        if json {
+            println!("{}", serde_json::to_string(self).unwrap_or_default());
+            return;
+        }
+        println!("pane: {}", self.pane);
+        println!("handle: {}", self.handle);
+        println!("kind: {}", self.kind);
+        println!("mode: {}", self.mode);
+        println!("command: {}", self.command);
+        if let Some(agent_id) = &self.agent_id {
+            println!("agent_id: {}", agent_id);
+        }
+        if let Some(runner) = &self.runner {
+            println!("runner: {}", runner);
+        }
+        println!("log: {}", self.log.display());
+    }
+}
+
+/// How often a restart looks at the pane while it waits.
+const RESTART_POLL: Duration = Duration::from_millis(500);
+/// How long a started agent has to report its session id before the restart answers without it.
+const RESTART_ID_WAIT: Duration = Duration::from_secs(60);
+
+/// fork addition: `zellij action agent-restart`. Exit codes are the `agent_restart::EXIT_*`
+/// constants; 1 is a session that could not be asked.
+pub fn start_agent_restart_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    target: &str,
+    request: crate::agent_restart::Request,
+    detach: bool,
+    runner: bool,
+) -> i32 {
+    use crate::agent_restart as restart;
+    let log = RestartLog::default();
+    // a runner is aimed at `terminal_<id>`, so its log is known before anything is asked: a
+    // refusal in a pane that closes on exit is written there too
+    if let Some(id) = runner.then(|| restart::runner_target(target)).flatten() {
+        log.start(restart::log_path(&restart::restart_dir(session_name), id));
+    }
+    let code = agent_restart(
+        make_os_input,
+        session_name,
+        target,
+        request,
+        detach,
+        runner,
+        &log,
+    );
+    if code != 0 && runner {
+        use std::io::IsTerminal;
+        if io::stdin().is_terminal() {
+            eprintln!("Press Enter to close.");
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }
+    }
+    code
+}
+
+/// Where a restart says what it did: stderr, and its log file once it has one.
+#[derive(Default)]
+struct RestartLog {
+    path: std::cell::RefCell<Option<PathBuf>>,
+}
+
+impl RestartLog {
+    /// Begin the log at `path`, empty.
+    fn start(&self, path: PathBuf) {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(&path, "");
+        *self.path.borrow_mut() = Some(path);
+    }
+
+    fn write(&self, line: &str) {
+        if let Some(path) = self.path.borrow().as_ref() {
+            if let Ok(mut file) = fs::OpenOptions::new().append(true).open(path) {
+                let _ = writeln!(file, "{}", line);
+            }
+        }
+    }
+
+    fn say(&self, line: &str) {
+        eprintln!("{}", line);
+        self.write(line);
+    }
+}
+
+fn agent_restart(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    target: &str,
+    request: crate::agent_restart::Request,
+    detach: bool,
+    runner: bool,
+    log: &RestartLog,
+) -> i32 {
+    use crate::agent_restart as restart;
+    let timeout = match prompt::parse_duration(&request.timeout) {
+        Ok(timeout) if !timeout.is_zero() => timeout,
+        Ok(_) => {
+            log.say("--timeout must be longer than 0.");
+            return restart::EXIT_REFUSED;
+        },
+        Err(e) => {
+            log.say(&format!("--timeout: {}", e));
+            return restart::EXIT_REFUSED;
+        },
+    };
+    let pane = match resolve_pane_target(make_os_input(), session_name, target) {
+        Ok(pane) => pane,
+        Err(message) => {
+            log.say(&message);
+            return restart::EXIT_REFUSED;
+        },
+    };
+    let PaneId::Terminal(terminal_id) = pane else {
+        log.say(&format!("{}: a plugin pane runs no coding agent.", target));
+        return restart::EXIT_REFUSED;
+    };
+    let row = match terminal_row(make_os_input, session_name, terminal_id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            log.say(&format!("{}: the pane closed.", target));
+            return restart::EXIT_REFUSED;
+        },
+        Err(message) => {
+            log.say(&message);
+            return 1;
+        },
+    };
+    if let Some(why) = restart::refusal(&row) {
+        log.say(&format!("{}: {}", target, why));
+        return restart::EXIT_REFUSED;
+    }
+    let Some(agent) = row.agent.clone() else {
+        return restart::EXIT_REFUSED;
+    };
+    let program = restart::program_of(row.pane_info.pane_command.as_deref(), &agent.kind);
+    let line = match restart::launch_line(
+        request.mode,
+        &agent.kind,
+        &program,
+        request.launch.as_deref(),
+        agent.agent_id.as_deref(),
+        request.seed.as_deref(),
+    ) {
+        Ok(line) => line,
+        Err(message) => {
+            log.say(&format!("{}: {}", target, message));
+            return restart::EXIT_REFUSED;
+        },
+    };
+    let dir = restart::restart_dir(session_name);
+    let mut report = AgentRestartReport {
+        pane: pane.to_string(),
+        handle: row.pane_info.handle.clone(),
+        kind: agent.kind.clone(),
+        mode: request.mode.as_str().to_owned(),
+        command: line.clone(),
+        agent_id: None,
+        runner: None,
+        log: restart::log_path(&dir, terminal_id),
+    };
+    let own = restart::is_own_pane(
+        terminal_id,
+        session_name,
+        std::env::var("ZELLIJ_PANE_ID").ok().as_deref(),
+        std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref(),
+    );
+    if (detach || own) && !runner {
+        return match spawn_restart_runner(
+            make_os_input,
+            session_name,
+            terminal_id,
+            row.pane_info.tab_id,
+            &request,
+        ) {
+            Ok(runner_pane) => {
+                report.runner = Some(runner_pane);
+                report.print(request.json);
+                0
+            },
+            Err(message) => {
+                log.say(&message);
+                1
+            },
+        };
+    }
+    if !runner {
+        log.start(report.log.clone());
+    }
+    let say = |line: &str| log.say(line);
+    let marker = restart::Marker::write(
+        &dir,
+        terminal_id,
+        restart::marker_ttl(timeout),
+        restart::now_s(),
+    );
+    if let Err(e) = &marker {
+        say(&format!(
+            "warning: could not write the restart marker in {} ({}); a watchdog restart of \
+             the session could land mid-restart.",
+            dir.display(),
+            e
+        ));
+    }
+    let code = match run_agent_restart(
+        make_os_input,
+        session_name,
+        terminal_id,
+        &agent,
+        &line,
+        &request,
+        timeout,
+        &say,
+    ) {
+        Ok(agent_id) => {
+            report.agent_id = agent_id;
+            log.write(&serde_json::to_string(&report).unwrap_or_default());
+            report.print(request.json);
+            0
+        },
+        Err((code, message)) => {
+            say(&message);
+            code
+        },
+    };
+    drop(marker);
+    code
+}
+
+/// One terminal pane's row, or `None` when the pane is gone.
+fn terminal_row(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+) -> Result<Option<PaneListEntry>, String> {
+    Ok(panes_of_session(make_os_input(), session_name)?
+        .into_iter()
+        .find(|pane| !pane.pane_info.is_plugin && pane.pane_info.id == terminal_id))
+}
+
+/// Start the same restart in a floating pane of the target's tab that closes when it succeeds.
+fn spawn_restart_runner(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    tab_id: usize,
+    request: &crate::agent_restart::Request,
+) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not find this zellij's own executable: {}", e))?;
+    let lines = ask(
+        make_os_input(),
+        session_name,
+        Action::NewFloatingPane {
+            command: Some(zellij_utils::input::command::RunCommandAction {
+                command: exe,
+                args: crate::agent_restart::runner_args(session_name, terminal_id, request),
+                hold_on_close: false,
+                ..Default::default()
+            }),
+            pane_name: Some(crate::agent_restart::RUNNER_PANE_NAME.to_owned()),
+            coordinates: None,
+            near_current_pane: false,
+            no_focus: true,
+            tab_id: Some(tab_id),
+        },
+        "the restart's floating pane",
+    )?;
+    lines
+        .iter()
+        .find_map(|line| {
+            let (_, id) = line.split_once("terminal_")?;
+            id.trim()
+                .parse::<u32>()
+                .ok()
+                .map(|id| format!("terminal_{}", id))
+        })
+        .ok_or_else(|| format!("The session did not say which pane it made: {:?}", lines))
+}
+
+/// Paste `text` into the pane as one bracketed paste, then press Enter.
+fn paste_and_enter(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    text: &str,
+) -> Result<(), String> {
+    let pane_id = PaneId::Terminal(terminal_id);
+    ask(
+        make_os_input(),
+        session_name,
+        Action::WriteCharsToPaneId {
+            chars: crate::agent_restart::as_paste(text),
+            pane_id,
+        },
+        "the paste",
+    )?;
+    // the same pause the session leaves between a message's paste and its Enter
+    std::thread::sleep(Duration::from_millis(150));
+    ask(
+        make_os_input(),
+        session_name,
+        Action::WriteCharsToPaneId {
+            chars: "\r".to_owned(),
+            pane_id,
+        },
+        "the Enter",
+    )?;
+    Ok(())
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// The steps of one restart, run in this process. `Ok` carries the new agent's session id when
+/// it reported one; `Err` the exit status and what to say.
+fn run_agent_restart(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    agent: &agent_detect::PaneAgent,
+    line: &str,
+    request: &crate::agent_restart::Request,
+    timeout: Duration,
+    say: &dyn Fn(&str),
+) -> Result<Option<String>, (i32, String)> {
+    use crate::agent_restart as restart;
+    use zellij_utils::agent_mail::Decision;
+    let started = std::time::SystemTime::now();
+    let begun = Instant::now();
+    let failed = |code: i32| move |message: String| (code, message);
+    let row = |code: i32| -> Result<PaneListEntry, (i32, String)> {
+        terminal_row(make_os_input, session_name, terminal_id)
+            .map_err(failed(code))?
+            .ok_or_else(|| (code, format!("terminal_{} closed.", terminal_id)))
+    };
+    // Waits until the agent may be typed into, then for `done` on top of that.
+    let wait_typable = |what: &str, done: &dyn Fn(&PaneListEntry) -> bool| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let row = row(restart::EXIT_NOT_IDLE)?;
+            if row.agent.is_none() {
+                return Err((
+                    restart::EXIT_NOT_IDLE,
+                    format!(
+                        "the agent left terminal_{} on its own while the restart waited for {}; \
+                         nothing more was typed. To start it: {}",
+                        terminal_id, what, line
+                    ),
+                ));
+            }
+            match restart::may_type(&row, begun.elapsed().as_millis() as u64) {
+                Decision::Deliver if done(&row) => return Ok(()),
+                Decision::Refuse(reason) => {
+                    return Err((
+                        restart::EXIT_NOT_IDLE,
+                        format!(
+                            "the agent cannot be typed into ({:?}); it still runs, untouched.",
+                            reason
+                        ),
+                    ))
+                },
+                _ => {},
+            }
+            if Instant::now() >= deadline {
+                return Err((
+                    restart::EXIT_NOT_IDLE,
+                    format!(
+                        "timed out after {}s waiting for {}; the agent still runs, untouched.",
+                        timeout.as_secs(),
+                        what
+                    ),
+                ));
+            }
+            std::thread::sleep(RESTART_POLL);
+        }
+    };
+    let file_written = |_: &PaneListEntry| {
+        request
+            .expect_file
+            .as_deref()
+            .map_or(true, |path| restart::written_since(path, started))
+    };
+
+    let expect_what = request
+        .expect_file
+        .as_deref()
+        .map_or_else(String::new, |path| {
+            format!("{} to be written while the agent is idle", path.display())
+        });
+    let after_what = match request.expect_file.as_deref() {
+        Some(path) => format!(
+            "the agent to finish the --before turn and write {}",
+            path.display()
+        ),
+        None => "the agent to finish the --before turn".to_owned(),
+    };
+    // 1 and 2: the hand-off request, and the file it writes
+    if let Some(before) = request.before.as_deref() {
+        wait_typable("the agent to be idle before --before", &|_| true)?;
+        let typed_at = epoch_ms();
+        paste_and_enter(make_os_input, session_name, terminal_id, before)
+            .map_err(failed(restart::EXIT_NOT_IDLE))?;
+        say(&format!("typed --before into terminal_{}", terminal_id));
+        wait_typable(&after_what, &|row| {
+            restart::turn_over_since(row, typed_at, begun.elapsed().as_millis() as u64)
+                && file_written(row)
+        })?;
+    } else if request.expect_file.is_some() {
+        wait_typable(&expect_what, &file_written)?;
+    } else {
+        wait_typable("the agent to be idle before the exit", &|_| true)?;
+    }
+    if let Some(path) = request.expect_file.as_deref() {
+        say(&format!("{} was written", path.display()));
+    }
+
+    // 3: the exit, seen as the agent row gone and a fresh prompt
+    let exit = restart::exit_command(&agent.kind).unwrap_or("/exit");
+    paste_and_enter(make_os_input, session_name, terminal_id, exit)
+        .map_err(failed(restart::EXIT_DID_NOT_EXIT))?;
+    say(&format!("typed {} into terminal_{}", exit, terminal_id));
+    let deadline = Instant::now() + timeout;
+    loop {
+        let row = row(restart::EXIT_DID_NOT_EXIT)?;
+        if restart::back_at_shell(&row) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err((
+                restart::EXIT_DID_NOT_EXIT,
+                format!(
+                    "{} did not exit within {}s of {}; it may still run.",
+                    agent.kind,
+                    timeout.as_secs(),
+                    exit
+                ),
+            ));
+        }
+        std::thread::sleep(RESTART_POLL);
+    }
+    say(&format!("{} exited; the shell is back", agent.kind));
+
+    // 4: the new agent, in the same pane
+    let relaunch_failed = |why: String| {
+        (
+            restart::EXIT_RELAUNCH_FAILED,
+            format!(
+                "{} To start it by hand, type in terminal_{}: {}",
+                why, terminal_id, line
+            ),
+        )
+    };
+    paste_and_enter(make_os_input, session_name, terminal_id, line).map_err(relaunch_failed)?;
+    say(&format!("typed `{}`", line));
+    let deadline = Instant::now() + timeout;
+    let started_at = loop {
+        let row = terminal_row(make_os_input, session_name, terminal_id)
+            .map_err(relaunch_failed)?
+            .ok_or_else(|| relaunch_failed(format!("terminal_{} closed.", terminal_id)))?;
+        if row.agent.as_ref().is_some_and(|new| new.kind == agent.kind) {
+            break Instant::now();
+        }
+        if Instant::now() >= deadline {
+            return Err(relaunch_failed(format!(
+                "no {} showed up within {}s.",
+                agent.kind,
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(RESTART_POLL);
+    };
+    say(&format!("{} is running again", agent.kind));
+    // its session id, once it reports one: a fresh agent's must be a new one
+    let old_id = match request.mode {
+        restart::Mode::Fresh => agent.agent_id.clone(),
+        restart::Mode::Resume => None,
+    };
+    loop {
+        if let Ok(Some(row)) = terminal_row(make_os_input, session_name, terminal_id) {
+            if let Some(id) = row
+                .agent
+                .and_then(|new| new.agent_id)
+                .filter(|id| Some(id) != old_id.as_ref())
+            {
+                return Ok(Some(id));
+            }
+        }
+        if started_at.elapsed() >= RESTART_ID_WAIT.min(timeout) {
+            say("the new agent has not reported a session id yet");
+            return Ok(None);
+        }
+        std::thread::sleep(RESTART_POLL);
+    }
+}
+
 /// What `last-reply --json` prints.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LastReplyReport {

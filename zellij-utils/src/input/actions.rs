@@ -2621,6 +2621,10 @@ impl Action {
             CliAction::LastReply { .. } => {
                 Err("`last-reply` is run by the client, not sent as an action".into())
             },
+            // `agent-restart` is a sequence of pastes and waits, each an action of its own
+            CliAction::AgentRestart { .. } => {
+                Err("`agent-restart` is run by the client, not sent as an action".into())
+            },
             // `send-message` resolves its target from the agent list first, and `message-status`
             // waits on a record: both are the client's, which then sends the actions below
             CliAction::SendMessage { .. } => {

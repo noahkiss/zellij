@@ -5288,14 +5288,16 @@ gated per verb - an MCP client allows or denies each tool by name, which on a ma
 pane" and "close a tab" want different answers is the whole point. Hence a server, in the binary, so
 it is version-synced and there is nothing to install.
 
-**Seven tools, not eighty-seven.** `zellij_overview` (panes, agents, or the sessions on this
+**Eight tools, not eighty-seven.** `zellij_overview` (panes, agents, or the sessions on this
 machine), `zellij_read_pane`, `zellij_wait_for`, `zellij_write_input`, `zellij_message_agent`,
-`zellij_create`, `zellij_close`. `zellij_close` is the one that cannot be undone, kept apart so a
-client can allow the others without it. Session lifecycle -
+`zellij_restart_agent`, `zellij_create`, `zellij_close`. `zellij_close` cannot be undone, kept
+apart so a client can allow the others without it; `zellij_restart_agent` ends an agent's process,
+and is marked destructive too. Session lifecycle -
 `up`, `down`, `restart`, `enable` - is deliberately not among them: those start and stop the thing
-the server is talking to. `tools/list` also lists `zellij_send`, the old name of
-`zellij_message_agent`, which runs as that tool and is not counted. A test fails if the table
-grows past seven tools, or a tool past nine parameters (eight until nkmk.32, when `zellij_create`
+the server is talking to. Restarting one agent in its pane leaves the session up. `tools/list` also
+lists `zellij_send`, the old name of `zellij_message_agent`, which runs as that tool and is not
+counted. A test fails if the table grows past eight tools (seven until nkmk.51 added
+`zellij_restart_agent`), or a tool past nine parameters (eight until nkmk.32, when `zellij_create`
 took `run_in` and `wait_ready`); another fails unless the list is exactly the table plus the old
 names.
 
@@ -5343,7 +5345,7 @@ past a day is cut to a day, with a warning. A config that does not parse leaves 
 server starts all the same. An older build warns about an unknown top-level key and keeps 300 s.
 Capability: `mcp-wait-timeout`.
 
-**Every tool declares the shape of what it returns**, and it is the same shape for all seven: the
+**Every tool declares the shape of what it returns**, and it is the same shape for all eight: the
 CLI's exit code, what it printed - parsed when that was JSON - what it wrote to stderr, and on a
 failure whether it was a miss or an error. The per-operation part stays in the `Returns:` line,
 which is generated. A tool that multiplexes several operations says what each of them returns
@@ -10708,6 +10710,75 @@ leaving), `zellij-client/src/cli_client.rs` (a delivered message, `usage` in `fi
 old use, focus moves coalesced, a broken record starting over, a faded project dropped, a
 client's first look against its moves, and the pick by use with the use named.
 Capability: `agent-project-usage`.
+
+### `agent-restart`: exit an agent and start it again in the same pane
+
+From nkmk.51. Restarting an agent - to pick up a new build, MCP server or config, or to hand off to
+a fresh session - meant typing its exit command, waiting, and typing the start command with the
+right session id. An agent could not do it to itself: it dies at the exit, before the start.
+
+```
+zellij action agent-restart --pane <pane> (--fresh | --resume) [--before <text>]
+    [--expect-file <path>] [--seed <text>] [--launch <command line>] [--timeout <span>]
+    [--detach] [--json]
+zellij_restart_agent {"pane": "sunny-otter", "mode": "fresh",
+    "before": "Write a hand-off to /notes/handoff.md.", "expect_file": "/notes/handoff.md",
+    "seed": "Read /notes/handoff.md and continue."}
+```
+
+- **The steps.** With `--before`, wait until the agent may be typed into, paste the text and an
+  Enter, then wait until the agent reported again after the paste and the guard would type into
+  it again. With `--expect-file`, that file must also be written after the restart began. Then
+  paste the harness's exit command (`/exit`; `/quit` for pi). Then wait for the pane's agent row
+  to go and its shell to draw a fresh OSC 133 prompt, and paste the new command line and an Enter.
+  Then wait for the same harness in the pane and, up to a minute, for its session id (a fresh
+  agent's must differ from the old one's).
+- **The guard** is `agent_mail::guard`, fed from the `list-panes` row: the agent's `state`, and
+  `input_since_state` as the draft. The row does not carry the session's quiet window or the
+  hooks' turn end, so typing since the last report holds as a draft instead, and background work
+  that keeps the state at `working` holds the restart until it ends. So does an ended turn with
+  background tasks still counted (`state_working`), as it holds a teardown: they would die at the
+  exit. The look and the paste are
+  two requests, as for `start_default_harness`: a key in between mixes with the paste.
+- **The new command** is `--launch`, typed as given, else the program the pane ran (the first word
+  of its live command, when it is the same harness) with none of its flags. `--resume` adds the
+  harness's resume form for the agent's session id (`claude --resume <id>`, `codex resume <id>`,
+  `opencode --session <id>`, `pi --session <id>`). `--seed` adds the first prompt (`claude
+  "<p>"`, `codex "<p>"`, `pi "<p>"`, `opencode --prompt "<p>"`, `agy -i "<p>"`). Each added word is
+  quoted for a POSIX shell.
+- **Refused before anything is typed, exit 2:** a pane with no agent, a harness whose exit this
+  build does not know (agy), an agent that is the pane's own command (its pane would close or hold
+  at the exit), a shell that writes no OSC 133 markers (the exit cannot be seen), and `--resume`
+  with no session id known.
+- **Exit codes** after that: 4, the agent never became idle or `--expect-file` never came, and it
+  still runs untouched; 5, the exit went in and the agent did not exit; 6, it exited and no new
+  agent showed up - stderr names the command to type. Nothing is ever killed. Each wait takes at
+  most `--timeout` (10m by default).
+- **The agent's own pane, and `--detach`,** run the restart in a floating pane of the target's tab
+  (`agent-restart`, close on exit) and answer at once with `runner` and `log`. That pane runs the
+  same command with a hidden `--runner`, each value glued to its flag (`--seed=...`) so text that
+  starts with a dash still parses. On a failure, a refusal included, it writes the reason to the
+  log, prints it and holds until Enter.
+  The MCP tool always detaches: a restart outlives a request deadline, and a server started by the
+  agent dies with it. So an agent restarts itself by calling the tool and ending its turn.
+- **A marker** (`$XDG_STATE_HOME/zellij/agent-restart/<session>/terminal_<id>.busy`) holds the
+  second it expires at: four timeouts and a minute after the restart began. The watchdog's upgrade
+  restart counts each live marker as one more working agent, so it does not tear the session down
+  while a pane is between two agents and record a bare shell. The marker is written aside and
+  renamed in; an expired one is removed when it is read. `session restart` and `session down` from a shell do not read it. The log beside it
+  (`terminal_<id>.log`) holds each step and the final record.
+- **It is the client's**, like `last-reply`: `list-panes` reads and `write-chars` pastes. No new
+  action and no contract change.
+
+Capability: `agent-restart`. Files: `zellij-client/src/agent_restart.rs` (new: the harness exit
+and seed forms, the launch line, the guard reading, the marker), `cli_client.rs`
+(`start_agent_restart_client`, the runner pane, the steps), `zellij-utils/src/cli.rs`
+(`AgentRestart`), `input/actions.rs`, `cli_surface.rs` (the `mutate` band, the record row),
+`capabilities.rs`; `src/commands.rs`; `src/session_commands.rs` (`working_agents`); `src/mcp/`
+(the tool). Tests: the launch line for each mode, harness and `--launch`; the program carried
+over; the refusals; the own-pane check and the runner's argv; the guard reading and the turn end;
+the shell's return; the paste; the marker's count, expiry and removal; the watchdog's count with a
+marker; the runner's argv through the real parser; the MCP tool's listing, schema and argv.
 
 ## Assessed and deliberately not built
 

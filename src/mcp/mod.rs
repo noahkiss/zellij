@@ -7,8 +7,8 @@
 //!
 //! Three things keep it honest, and each is enforced somewhere rather than promised here:
 //!
-//! * **Seven tools, not eighty-seven.** The table in [`tools`] is the whole surface, and a test
-//!   fails if it grows past seven or if a tool asks for more than nine parameters.
+//! * **Eight tools, not eighty-seven.** The table in [`tools`] is the whole surface, and a test
+//!   fails if it grows past eight or if a tool asks for more than nine parameters.
 //! * **The descriptions are generated.** What a tool returns, and what each of its parameters
 //!   means, come out of the same map `--dump-surface` reads. A renamed flag fails the build.
 //! * **The tools run the CLI.** Every call is a child process of the binary at this one's path, so
@@ -1904,7 +1904,15 @@ mod tests {
 
     #[test]
     fn session_lifecycle_is_not_reachable() {
-        for verb in ["session_up", "session_down", "restart", "kill", "delete"] {
+        // `zellij_restart_agent` restarts one agent in its pane; the session stays up
+        for verb in [
+            "session_up",
+            "session_down",
+            "session_restart",
+            "restart_session",
+            "kill",
+            "delete",
+        ] {
             assert!(
                 !tools::TOOLS.iter().any(|tool| tool.name.contains(verb)),
                 "{} became a tool; lifecycle stays on the command line",

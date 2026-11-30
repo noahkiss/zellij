@@ -1396,6 +1396,49 @@ fn attach_with_cli_client(
         );
         std::process::exit(exit_status);
     }
+    // `agent-restart` never becomes an action: it is pastes and waits on the pane list, each a
+    // request of its own
+    if let zellij_utils::cli::CliAction::AgentRestart {
+        pane,
+        fresh: _,
+        resume,
+        before,
+        expect_file,
+        seed,
+        launch,
+        timeout,
+        detach,
+        runner,
+        json,
+    } = &cli_action
+    {
+        let request = zellij_client::agent_restart::Request {
+            mode: if *resume {
+                zellij_client::agent_restart::Mode::Resume
+            } else {
+                zellij_client::agent_restart::Mode::Fresh
+            },
+            before: before.clone(),
+            expect_file: expect_file.clone(),
+            seed: seed.clone(),
+            launch: launch.clone(),
+            timeout: timeout.clone(),
+            json: *json || output_json,
+        };
+        let exit_status = zellij_client::cli_client::start_agent_restart_client(
+            &|| {
+                Box::new(get_os_input(
+                    zellij_client::os_input_output::get_cli_client_os_input,
+                ))
+            },
+            session_name,
+            pane,
+            request,
+            *detach,
+            *runner,
+        );
+        std::process::exit(exit_status);
+    }
     // `last-reply` never becomes an action: it reads the agent's transcript on this machine,
     // found from the pane list
     if let zellij_utils::cli::CliAction::LastReply { pane_id, json } = &cli_action {
