@@ -102,8 +102,9 @@ is zellij_message_agent to=boxa/develop.";
 /// The server itself. It holds nothing: every answer comes from a child process.
 #[derive(Clone, Debug, Default)]
 pub struct ZellijMcp {
-    /// The session an unqualified call is about, read once at startup.
-    ambient_session: Option<String>,
+    /// The session the server was started for (`--session`). Without it, an unqualified call is
+    /// about the pane's own session, read at each call so a `rename-session` is followed.
+    session: Option<String>,
     /// The config file whose `remote_hosts` block says which other machines a call may reach.
     /// Read on every call that names a host, so an edit needs no restart.
     config_path: Option<PathBuf>,
@@ -112,6 +113,12 @@ pub struct ZellijMcp {
 }
 
 impl ZellijMcp {
+    /// The session an unqualified call is about: the one the server was started for, else the
+    /// pane's own session by its current name.
+    fn ambient_session(&self) -> Option<String> {
+        self.session.clone().or_else(invoke::ambient_session)
+    }
+
     pub fn new(session: Option<String>, config_path: Option<PathBuf>) -> Self {
         // `mcp_wait_timeout`, read once: the tool list a client caches names it. A config that
         // does not parse leaves the default, and the server starts all the same
@@ -124,7 +131,7 @@ impl ZellijMcp {
                 .as_deref(),
         );
         let server = ZellijMcp {
-            ambient_session: session.or_else(invoke::ambient_session),
+            session,
             config_path,
             host_capabilities: project_search::HostCapabilities::default(),
         };
@@ -180,22 +187,22 @@ impl ZellijMcp {
             Ok(target) => target,
             Err(message) => return failed(message, json!({"reason": reason::BAD_ARGUMENTS})),
         };
-        let plan =
-            match invoke::plan(name, &arguments, self.ambient_session.as_deref(), &target).await {
-                Ok(plan) => plan,
-                // a call that could not be turned into a command line never ran, and the caller is
-                // told what was missing rather than being handed an empty result
-                Err(message) => {
-                    return with_host(
-                        failed(message, json!({"reason": reason::BAD_ARGUMENTS})),
-                        &target,
-                    )
-                },
-            };
+        let ambient = self.ambient_session();
+        let plan = match invoke::plan(name, &arguments, ambient.as_deref(), &target).await {
+            Ok(plan) => plan,
+            // a call that could not be turned into a command line never ran, and the caller is
+            // told what was missing rather than being handed an empty result
+            Err(message) => {
+                return with_host(
+                    failed(message, json!({"reason": reason::BAD_ARGUMENTS})),
+                    &target,
+                )
+            },
+        };
         // `zellij_write_input` with `then`: refused here, before anything is typed, when the wait
         // it asks for cannot be built
         let then = if name == "zellij_write_input" {
-            match invoke::then_wait(&arguments, self.ambient_session.as_deref(), &target) {
+            match invoke::then_wait(&arguments, ambient.as_deref(), &target) {
                 Ok(then) => then,
                 Err(message) => {
                     return with_host(
@@ -339,7 +346,7 @@ impl ZellijMcp {
     async fn send(&self, arguments: &Map<String, Value>, local: &str) -> CallToolResult {
         let hosts = self.remote_hosts();
         let local_name = hosts.local_name(local);
-        let ambient = self.ambient_session.clone();
+        let ambient = self.ambient_session();
         let bad = |message: String| failed(message, json!({"reason": reason::BAD_ARGUMENTS}));
         if let Some(id) = arguments.get("cancel").and_then(Value::as_str) {
             return self.cancel(arguments, id, local).await;
@@ -353,7 +360,7 @@ impl ZellijMcp {
             (_, Some(id)) => {
                 // the caller's session: the pane this server runs in, then the one it was started
                 // for; never a default picked from the sessions that happen to be running
-                let caller = invoke::ambient_session().or_else(|| ambient.clone());
+                let caller = invoke::ambient_session().or_else(|| self.session.clone());
                 let argv = match reply_lookup_argv(id, caller.as_deref()) {
                     Ok(argv) => argv,
                     Err(message) => return failed(message, json!({"reason": reason::MISS})),
@@ -631,7 +638,7 @@ impl ZellijMcp {
                 if target.is_remote() {
                     None
                 } else {
-                    self.ambient_session.clone()
+                    self.ambient_session()
                 }
             });
         let rows: Vec<Value> = rows
@@ -665,6 +672,7 @@ impl ZellijMcp {
         target: &remote::Target,
     ) -> Option<String> {
         let pane = arguments.get("pane")?.as_str()?;
+        let ambient = self.ambient_session();
         let session = arguments
             .get("session")
             .and_then(Value::as_str)
@@ -672,7 +680,7 @@ impl ZellijMcp {
                 if target.is_remote() {
                     None
                 } else {
-                    self.ambient_session.as_deref()
+                    ambient.as_deref()
                 }
             });
         let ask = |verb: &str| {

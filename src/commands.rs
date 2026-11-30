@@ -1977,7 +1977,8 @@ pub(crate) fn start_client_with_context(
                 );
             } else {
                 if let Some(session_name) = config_options.session_name.as_ref() {
-                    if let Ok(val) = envs::get_session_name() {
+                    // fork: the pane's own session by its current name, as a rename leaves it
+                    if let Some(val) = zellij_utils::sessions::own_session_name() {
                         // This prevents the same type of recursion as above, only that here we
                         // don't get the command to "attach", but to start a new session instead.
                         // This occurs for example when declaring the session name inside a layout

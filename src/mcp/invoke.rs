@@ -1383,11 +1383,10 @@ fn resolve_cwd(cwd: &str, env: &CallEnv) -> Result<String, String> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-/// The session an unqualified tool call is about: whatever this server was started inside.
+/// The session an unqualified tool call is about: whatever this server was started inside, by its
+/// current name, so a `rename-session` is followed.
 pub fn ambient_session() -> Option<String> {
-    std::env::var("ZELLIJ_SESSION_NAME")
-        .ok()
-        .filter(|name| !name.is_empty())
+    zellij_utils::sessions::own_session_name().filter(|name| !name.is_empty())
 }
 
 /// The environment a tool call reports about itself, for the structured result.

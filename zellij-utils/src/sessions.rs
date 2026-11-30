@@ -729,7 +729,7 @@ pub fn print_sessions(
     reverse: bool,
     live_session_states: &BTreeMap<String, SessionInfo>,
 ) {
-    let curr_session = envs::get_session_name().unwrap_or_else(|_| "".into());
+    let curr_session = own_session_name().unwrap_or_default();
     let rows = session_list_rows(sessions, &curr_session, live_session_states, reverse);
     if short {
         // the name stays the first whitespace-separated field so `zellij ls -s` remains
@@ -799,7 +799,7 @@ pub fn print_sessions(
 }
 
 pub fn print_sessions_with_index(sessions: Vec<String>) {
-    let curr_session = envs::get_session_name().unwrap_or_else(|_| "".into());
+    let curr_session = own_session_name().unwrap_or_default();
     for (i, session) in sessions.iter().enumerate() {
         let suffix = if curr_session == *session {
             " (current)"
@@ -1506,7 +1506,7 @@ pub fn list_sessions(no_formatting: bool, short: bool, reverse: bool, json: bool
                 1
             } else {
                 if json {
-                    let current_session = envs::get_session_name().unwrap_or_else(|_| "".into());
+                    let current_session = own_session_name().unwrap_or_default();
                     let live_session_states =
                         read_live_session_states_default_dirs(&current_session);
                     let entries = session_list_entries(
@@ -1520,7 +1520,7 @@ pub fn list_sessions(no_formatting: bool, short: bool, reverse: bool, json: bool
                         serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string())
                     );
                 } else {
-                    let current_session = envs::get_session_name().unwrap_or_else(|_| "".into());
+                    let current_session = own_session_name().unwrap_or_default();
                     let live_session_states =
                         read_live_session_states_default_dirs(&current_session);
                     print_sessions(

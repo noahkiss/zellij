@@ -5993,7 +5993,10 @@ around it.
   `ZELLIJ_SESSION_NAME`. So `self` in `list-panes` and `list-agents`, `whoami`, `agent-restart`'s
   own-pane check, `agent-send`'s caller exclusion, a reply's session, the sender address, the
   targetless-verb guard, the stacked new-pane anchor, the session lifecycle default name, and the
-  `session down` refusal from inside all name the renamed session.
+  `session down` refusal from inside all name the renamed session. So do three upstream reads:
+  the refusal to attach to, or start a layout's session inside, the caller's own session; the
+  `(current)` mark in `list-sessions` and its JSON `is_current`; and the MCP server's default
+  session, now read at each call rather than once at startup.
 
 ### `zellij events` takes pane handles and does not hang on an older server
 
