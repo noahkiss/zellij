@@ -52,6 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use zellij_utils::agent_detect::{self, PaneAgent, PaneLastAgent};
 use zellij_utils::event_stream::{EventStream, StreamEvent, StreamModel, StreamTab};
 
+use crate::close_tab_or_confirm;
 use crate::closed_panes::{ClosedPane, ClosedPaneKind, ClosedPanes, ClosingPane};
 use crate::last_agents::{AgentReading, LastAgents};
 use zellij_utils::data::{
@@ -575,6 +576,11 @@ pub enum ScreenInstruction {
     SwitchTabPrev(ClientId, Option<NotificationEnd>),
     ToggleActiveSyncTab(ClientId, Option<NotificationEnd>),
     CloseTab(ClientId, Option<NotificationEnd>),
+    /// fork addition: the tab-mode close key. Closes the client's tab if it holds one selectable
+    /// pane at most, and launches the confirmation prompt otherwise.
+    CloseTabOrConfirm(ClientId, Option<NotificationEnd>),
+    GoToTab(u32, Option<ClientId>, Option<NotificationEnd>), // this Option is a hacky workaround, please do not copy this behaviour
+    GoToTabName(
         String,
         Option<TerminalAction>, // default_shell
         bool,                   // create the tab if it does not exist
@@ -1530,6 +1536,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::SwitchTabNext(..) => ScreenContext::SwitchTabNext,
             ScreenInstruction::SwitchTabPrev(..) => ScreenContext::SwitchTabPrev,
             ScreenInstruction::CloseTab(..) => ScreenContext::CloseTab,
+            ScreenInstruction::CloseTabOrConfirm(..) => ScreenContext::CloseTabOrConfirm,
             ScreenInstruction::GoToTab(..) => ScreenContext::GoToTab,
             ScreenInstruction::GoToTabName(..) => ScreenContext::GoToTabName,
             ScreenInstruction::UpdateTabName(..) => ScreenContext::UpdateTabName,
@@ -3586,6 +3593,60 @@ impl Screen {
         }
     }
 
+    /// fork addition: the tab-mode close key. Only the client that pressed it counts: a client
+    /// with no tab of its own has nothing to close, and never falls back to another client's tab.
+    /// A tab that would lose nothing closes here and now, never through the queue, where a tab
+    /// switch already waiting for this client would run first and make it close another tab.
+    fn close_tab_or_confirm(
+        &mut self,
+        client_id: ClientId,
+        mut completion_tx: Option<NotificationEnd>,
+    ) -> Result<()> {
+        let panes = self
+            .get_active_tab(client_id)
+            .ok()
+            .map(close_tab_or_confirm::panes_at_stake);
+        match panes.map(close_tab_or_confirm::decide) {
+            None => {},
+            Some(close_tab_or_confirm::Decision::CloseTabNow) => {
+                // what the `CloseTab` instruction does, for this client's tab only
+                let closed = self.tab_summary_for_client(client_id);
+                let tab_index = *self
+                    .active_tab_ids
+                    .get(&client_id)
+                    .context("a client with an active tab has its id")?;
+                self.close_tab_by_id(tab_index)?;
+                let connected_client_ids: Vec<ClientId> =
+                    self.active_tab_ids.keys().copied().collect();
+                for connected_client_id in connected_client_ids {
+                    self.sync_scroll_mode_on_focus(connected_client_id)?;
+                }
+                self.render(None)?;
+                if let (Some(closed), Some(c)) = (closed, completion_tx.as_mut()) {
+                    c.set_stdout_message(format!("closed: {}", closed));
+                }
+            },
+            Some(close_tab_or_confirm::Decision::Ask) => {
+                self.bus
+                    .senders
+                    .send_to_screen(ScreenInstruction::LaunchOrFocusPlugin(
+                        close_tab_or_confirm::prompt_plugin(),
+                        true,  // floating
+                        true,  // move_to_focused_tab
+                        false, // in place
+                        false, // close_replaced_pane
+                        None,
+                        false, // skip_cache
+                        client_id,
+                        completion_tx,
+                        None,
+                    ))?;
+            },
+        }
+        Ok(())
+    }
+
+    pub fn set_client_size(&mut self, client_id: ClientId, size: Size) {
         self.client_sizes.insert(client_id, size);
         // fork addition: remember it for when this client goes. A zero size is not a terminal
         // anyone is looking at, and adopting one would put the session back where it started
@@ -15616,6 +15677,9 @@ pub(crate) fn screen_thread_main(
             ) => {
                 screen.switch_tab_prev(None, true, client_id)?;
                 screen.render(None)?;
+            },
+            ScreenInstruction::CloseTabOrConfirm(client_id, completion_tx) => {
+                screen.close_tab_or_confirm(client_id, completion_tx)?;
             },
             ScreenInstruction::CloseTab(client_id, mut completion_tx) => {
                 let closed = screen.tab_summary_for_client(client_id);

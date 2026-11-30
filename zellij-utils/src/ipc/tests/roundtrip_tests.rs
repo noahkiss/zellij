@@ -2653,7 +2653,16 @@ fn test_client_messages() {
         is_cli_client: true,
         caller: Default::default(),
     });
+    test_client_roundtrip!(ClientToServerMsg::Action {
+        action: Action::CloseTabOrConfirm,
+        terminal_id: None,
+        client_id: Some(100),
+        is_cli_client: false,
         caller: Default::default(),
+    });
+    test_client_roundtrip!(ClientToServerMsg::Action {
+        action: Action::GoToTab { index: 0 },
+        terminal_id: Some(1),
         client_id: Some(100),
         is_cli_client: true,
         caller: Default::default(),

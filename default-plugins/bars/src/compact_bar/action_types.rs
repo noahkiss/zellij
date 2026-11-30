@@ -140,7 +140,7 @@ impl ActionType {
             Action::ToggleFocusFullscreen => ActionType::ToggleFocusFullscreen,
             Action::ToggleFloatingPanes => ActionType::ToggleFloatingPanes,
             Action::CloseFocus => ActionType::CloseFocus,
-            Action::CloseTab => ActionType::CloseTab,
+            Action::CloseTab | Action::CloseTabOrConfirm => ActionType::CloseTab,
             Action::ToggleActiveSyncTab => ActionType::ToggleActiveSyncTab,
             Action::ToggleTab => ActionType::ToggleTab,
             Action::BreakPane => ActionType::BreakPane,

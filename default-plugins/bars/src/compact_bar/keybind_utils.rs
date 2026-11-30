@@ -463,7 +463,7 @@ impl KeybindProcessor {
                             }
                         )
                     },
-                    |action: &Action| matches!(action, Action::CloseTab),
+                        matches!(action, Action::CloseTab | Action::CloseTabOrConfirm)
                     |action: &Action| {
                         matches!(
                             action,

@@ -872,6 +872,11 @@ pub fn action_key(
         .collect::<Vec<KeyWithModifier>>()
 }
 
+/// binds tab mode's `x` to `[CloseTabOrConfirm, SwitchToMode ..]` instead of to `CloseTab`. An
+/// older config binds it to `[LaunchOrFocusPlugin "zellij:confirm-close-tab", SwitchToMode ..]`.
+/// Neither matches the `CloseTab` pattern, so the close hint dropped out of the tab-mode line.
+                && (matches!(acvec[0], Action::CloseTabOrConfirm)
+                    || acvec[0].launches_plugin(CONFIRM_CLOSE_TAB_PLUGIN))
 pub fn action_key_group(
     keymap: &[(KeyWithModifier, Vec<Action>)],
     actions: &[&[Action]],
