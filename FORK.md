@@ -7755,6 +7755,11 @@ Three neighbours were not, and they are why this read as a fork bug rather than 
 fork addition and carries a `RunCommandAction`), and `new-tab --cwd` works (`Action::NewTab` has
 carried a `cwd` all along). So four of seven ways to name a directory did what they said.
 
+**Upstream 0.46.1 fixes the directory too** (#5961): its CLI sends a default-shell request with the
+directory in every placement. The fork keeps `NewShellPane`, and what it still adds over upstream is
+`--borderless` on `--stacked`, below. The rest moved to
+[docs/removed-patches.md](docs/removed-patches.md).
+
 **The fix is one new action, not a field on four old ones.** `Action::NewShellPane` is the
 command-less half of `new-pane`: a placement, a name, a directory, and the three routing flags.
 `NewPanePlacement` — the enum `NewBlockingPane` already uses — says which of the four this stands
