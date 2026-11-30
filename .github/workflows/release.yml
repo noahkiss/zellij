@@ -8,21 +8,33 @@ name: Release
 # Application for team 2Z88BYP37C, identifier `org.zellij.nkmk`, hardened
 # runtime, submitted to Apple's notary service and required to come back
 # `Accepted`. A candidate goes through the same steps as a final tag — there is
-# no unsigned path — so the binary proved on a Mac is signed the way the release
-# will be. The secrets live in the Actions environment `release`, whose
-# deployment policy admits `v*` tags only. Only the macOS leg enters it, and only
-# the signing steps see the secrets. A rebuild by `workflow_dispatch` therefore
-# has to run ON the tag (`gh workflow run release.yml --ref <tag> -f tag=<tag>`);
-# dispatched from main, the environment refuses the macOS leg and the release
-# stays a draft.
+# no unsigned path — so the binary proved on a Mac is the binary that ships. The
+# secrets live in the Actions environment `release`, whose deployment policy
+# admits `v*` tags only. Only the macOS leg enters it, and only the signing
+# steps see the secrets. A rebuild by `workflow_dispatch` therefore has to run ON
+# the tag (`gh workflow run release.yml --ref <tag> -f tag=<tag>`); dispatched
+# from main, the environment refuses the macOS leg and the release stays a draft.
 #
-# A RELEASE CANDIDATE is any tag carrying `-rc.` — `v0.45.0-nkmk.12-rc.1`, pushed
-# from the patch branch rather than from main. It builds and publishes exactly
-# like a final tag, with three differences: the workspace version is patched to
-# the tag before building, so the binary reports the candidate it is; the GitHub
-# release is marked `--prerelease`; and the tap bump rewrites the SEPARATE
-# `zellij-nkmk-rc` formula instead of `zellij-nkmk`. So a candidate installs beside
-# the release and never replaces the `zellij-nkmk` formula.
+# BUILD ONCE, PROMOTE. A release candidate is a tag `v<version>-rc.N`, pushed
+# from the branch whose manifests already read `<version>`. It builds the final
+# version: the binary reports `<version>`, not the candidate. Its release is
+# marked `--prerelease`, its assets are named after the tag, and the tap bump
+# rewrites the separate `zellij-nkmk-rc` formula. Once the candidate is proved,
+# PROMOTE it:
+#
+#   gh workflow run release.yml -f promote=v<version>-rc.N
+#
+# Promotion builds nothing. It creates the tag `v<version>` at the candidate's
+# commit, publishes the final release with the candidate's signed assets under
+# their final names, and bumps `zellij-nkmk`. The tag is created with this
+# workflow's GITHUB_TOKEN, and an event caused by that token starts no workflow
+# run, so the new tag does not come back here as a push.
+#
+# A final tag PUSHED by hand is routed by `gate`: when a published candidate
+# for it sits on the same commit, the push promotes that candidate instead of
+# building. With no candidate on the commit it builds, as before build-once. A
+# dispatch with `tag` always builds: that is the rebuild, and the fallback when
+# promotion fails.
 
 on:
   push:
@@ -31,8 +43,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to build and release'
-        required: true
+        description: 'Existing tag to build and release (a rebuild; dispatch it with --ref <tag>)'
+        required: false
+      promote:
+        description: 'Published candidate tag v<version>-rc.N to promote to v<version> without a build'
+        required: false
       tap_only:
         description: 'Skip the build and only re-fire the tap bump for a tag whose release is already published'
         required: false
@@ -43,6 +58,82 @@ permissions:
   contents: write
 
 jobs:
+  # Decides what this run does, and the exact inputs the tap's bump-zellij.yml
+  # takes. `mode` is one of:
+  #   build     build `tag` and publish it (a push, or a dispatch with `tag`)
+  #   promote   publish `tag` from the candidate `rc` without a build
+  #   tap_only  re-fire the tap bump for `tag`
+  # The formula comes from the tag the release is published under. The tap
+  # re-derives the same rule and refuses a mismatch, so a hand-run dispatch that
+  # forgets the input fails instead of pointing `zellij-nkmk` at a candidate.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      tag: ${{ steps.gate.outputs.tag }}
+      rc: ${{ steps.gate.outputs.rc }}
+      tap_inputs: ${{ steps.gate.outputs.tap_inputs }}
+    steps:
+      - name: Resolve the mode, the tag and its formula
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PROMOTE: ${{ inputs.promote }}
+          INPUT_TAP_ONLY: ${{ inputs.tap_only }}
+        run: |
+          set -euo pipefail
+          rc=''
+          if [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
+            if [ -n "$INPUT_PROMOTE" ]; then
+              [ -z "$INPUT_TAG" ] || { echo "::error::give promote or tag, not both"; exit 1; }
+              [[ "$INPUT_PROMOTE" =~ ^v[0-9][^[:space:]]*-rc\.[0-9]+$ ]] \
+                || { echo "::error::promote takes a candidate tag v<version>-rc.N, not '${INPUT_PROMOTE}'"; exit 1; }
+              mode='promote'
+              rc="$INPUT_PROMOTE"
+              tag="${INPUT_PROMOTE%-rc.*}"
+            else
+              [ -n "$INPUT_TAG" ] || { echo "::error::a dispatch needs tag or promote"; exit 1; }
+              tag="$INPUT_TAG"
+              if [ "$INPUT_TAP_ONLY" = 'true' ]; then mode='tap_only'; else mode='build'; fi
+            fi
+          else
+            tag="${GITHUB_REF#refs/tags/}"
+            mode='build'
+            # A final tag on a commit that already carries a published candidate
+            # for it promotes that candidate. Rebuilding would publish a second,
+            # unproved binary under the version the candidate was proved as.
+            case "$tag" in
+              *-rc.*) : ;;
+              *)
+                rc="$(gh release list --limit 100 --json tagName,isPrerelease,isDraft \
+                        --jq ".[] | select(.isPrerelease and (.isDraft | not)) | .tagName" \
+                      | { grep -E "^${tag//./\\.}-rc\.[0-9]+$" || true; } \
+                      | while read -r t; do
+                          if [ "$(gh api "repos/${GH_REPO}/commits/${t}" --jq .sha)" = "$GITHUB_SHA" ]; then
+                            echo "$t"
+                          fi
+                        done | sort -V | tail -1)"
+                if [ -n "$rc" ]; then
+                  mode='promote'
+                  echo "${tag} sits on the commit of the published candidate ${rc}: promoting it, not building"
+                fi
+                ;;
+            esac
+          fi
+          case "$tag" in
+            *-rc.*) formula='zellij-nkmk-rc' ;;
+            *)      formula='zellij-nkmk' ;;
+          esac
+          echo "${mode}: ${tag}${rc:+ from ${rc}} -> ${formula}"
+          {
+            echo "mode=${mode}"
+            echo "tag=${tag}"
+            echo "rc=${rc}"
+            echo "tap_inputs=$(jq -cn --arg tag "$tag" --arg formula "$formula" '{tag: $tag, formula: $formula}')"
+          } >> "$GITHUB_OUTPUT"
+
   # Created up front so the build jobs only ever upload to it — creating it from
   # the matrix races and one of the jobs loses. It is created as a DRAFT and
   # published by `finalize` once every build has uploaded: a draft is invisible
@@ -50,19 +141,17 @@ jobs:
   # can consume a release that is missing a platform. A leg that fails leaves the
   # release unpublished rather than permanently half-built.
   create-release:
-    if: ${{ !inputs.tap_only }}
+    needs: gate
+    if: needs.gate.outputs.mode == 'build'
     runs-on: ubuntu-latest
     steps:
       - name: Ensure release exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
-            tag='${{ inputs.tag }}'
-          else
-            tag="${GITHUB_REF#refs/tags/}"
-          fi
+          tag="$RELEASE_TAG"
           # Marked here as well as in `finalize`, so a draft that never gets
           # published is already labelled for anyone who looks at it.
           args=(--title "$tag" --notes "" --draft)
@@ -72,7 +161,7 @@ jobs:
           gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" "${args[@]}"
 
   build:
-    needs: create-release
+    needs: [gate, create-release]
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     # Only the macOS leg names an environment; the linux leg's is empty, which
@@ -96,12 +185,10 @@ jobs:
       SIGNING_ID: org.zellij.nkmk
     steps:
       - name: Resolve tag
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
-            tag='${{ inputs.tag }}'
-          else
-            tag="${GITHUB_REF#refs/tags/}"
-          fi
+          tag="$TAG"
           echo "RELEASE_TAG=${tag}" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=${tag#v}" >> "$GITHUB_ENV"
 
@@ -109,45 +196,19 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      # A candidate has to SAY it is a candidate. The tag is cut from a branch
-      # whose manifests already read the version it is heading for, so `-rc.N`
-      # lives on the tag and nowhere else unless it is baked in here — and the
-      # artifact for `v0.45.0-nkmk.17-rc.1` then reports `0.45.0-nkmk.17`,
-      # indistinguishable from a final release it has not become.
-      #
-      # The four files a `chore: bump version` commit touches, for the same
-      # reason it touches them: the three manifests carry the workspace version
-      # and the path-dependency pins, and `--locked` below reads `Cargo.lock`.
-      # A candidate is the only build that patches its own checkout; a final tag
-      # builds what main says, untouched.
-      - name: Bake the candidate version
-        if: contains(env.RELEASE_TAG, '-rc.')
+      # The tag has to name the version the checkout is bumped to: `v<version>`
+      # for a release, `v<version>-rc.N` for a candidate. A candidate builds the
+      # checkout untouched, so its binary reports `<version>`, the version it is
+      # promoted to. A tag cut before the bump fails here, not after a build.
+      - name: Check the tag against the workspace version
         run: |
           set -euo pipefail
           current="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           [ -n "$current" ] || { echo "::error::no workspace version in Cargo.toml"; exit 1; }
-
-          # The tag has to be a candidate FOR the version the branch is bumped
-          # to. A tag cut before the bump would otherwise silently rewrite every
-          # pin to a version no crate here claims.
-          case "$RELEASE_VERSION" in
-            "${current}"-rc.*) : ;;
-            *) echo "::error::${RELEASE_TAG} is not a candidate for ${current}"; exit 1 ;;
-          esac
-
-          # `sed -i` is spelled differently on the two runners; a temp file is
-          # not. The pattern is a literal version string, so its dots are
-          # escaped rather than left to match anything.
-          pattern="$(printf '%s' "$current" | sed 's/[][\.^$*|]/\\&/g')"
-          for f in Cargo.toml zellij-integration-tests/Cargo.toml zellij-terminal/Cargo.toml Cargo.lock; do
-            sed "s|${pattern}|${RELEASE_VERSION}|g" "$f" > "${f}.rc"
-            mv "${f}.rc" "$f"
-            grep -q -F "$RELEASE_VERSION" "$f" \
-              || { echo "::error::${RELEASE_VERSION} did not reach ${f}"; exit 1; }
-          done
-          grep -qx "version = \"${RELEASE_VERSION}\"" Cargo.toml \
-            || { echo "::error::the workspace version was not rewritten"; exit 1; }
-          echo "building ${current} as ${RELEASE_VERSION}"
+          want="${RELEASE_VERSION%-rc.*}"
+          [ "$current" = "$want" ] \
+            || { echo "::error::${RELEASE_TAG} is not a tag for ${current}, the version in Cargo.toml"; exit 1; }
+          echo "building ${current} for ${RELEASE_TAG}"
 
       - name: Install build dependencies (linux)
         if: runner.os == 'Linux'
@@ -327,19 +388,16 @@ jobs:
   # requires all matrix legs to have succeeded, and `fail-fast: false` means a
   # failed leg still gets here as a skip, leaving the draft unpublished.
   finalize:
-    needs: build
+    needs: [gate, build]
     runs-on: ubuntu-latest
     steps:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
-            tag='${{ inputs.tag }}'
-          else
-            tag="${GITHUB_REF#refs/tags/}"
-          fi
+          tag="$RELEASE_TAG"
           # Set explicitly in both directions: a rebuild of an existing tag must
           # not inherit whatever the release was marked as last time.
           case "$tag" in
@@ -348,37 +406,116 @@ jobs:
           esac
           gh release edit "$tag" --draft=false --prerelease="$prerelease"
 
-  # Which formula the tag owns, and the exact inputs the tap's bump-zellij.yml
-  # takes. The tap re-derives the same rule from the tag and refuses a
-  # mismatch, so a hand-run dispatch that forgets the input fails instead of
-  # pointing `zellij-nkmk` at a candidate.
-  plan:
+  # Publishes a proved candidate as the release, without a build. The binary a
+  # Mac proved is the binary that ships, byte for byte: the candidate's assets
+  # are downloaded, checked against their own .sha256 files, renamed from
+  # `<version>-rc.N` to `<version>`, and attached to the final release.
+  #
+  # It refuses unless:
+  #   - the candidate's release is published and marked a prerelease;
+  #   - main holds the candidate's commit, or main's tree is the candidate's
+  #     tree (a squash-merge): main must hold what ships;
+  #   - the candidate's linux binary reports `<version>` with no `-rc.`, which
+  #     no candidate built before build-once does;
+  #   - an existing `v<version>` tag points at the candidate's commit.
+  #
+  # Each step checks before it writes, so a failed run can be dispatched again.
+  # It never enters the `release` environment and needs no secret beyond
+  # GITHUB_TOKEN, so it runs from main.
+  promote:
+    needs: gate
+    if: needs.gate.outputs.mode == 'promote'
     runs-on: ubuntu-latest
-    outputs:
-      tap_inputs: ${{ steps.plan.outputs.tap_inputs }}
     steps:
-      - name: Resolve the tag and its formula
-        id: plan
+      - name: Publish the candidate as the release
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RC: ${{ needs.gate.outputs.rc }}
+          FINAL: ${{ needs.gate.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = 'workflow_dispatch' ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="${GITHUB_REF#refs/tags/}"
-          fi
-          case "$tag" in
-            *-rc.*) formula='zellij-nkmk-rc' ;;
-            *)      formula='zellij-nkmk' ;;
+          rc_version="${RC#v}"
+          version="${FINAL#v}"
+          targets=(aarch64-apple-darwin x86_64-unknown-linux-gnu)
+
+          info="$(gh release view "$RC" --json isDraft,isPrerelease)" \
+            || { echo "::error::${RC} has no release"; exit 1; }
+          [ "$(jq -r .isDraft <<<"$info")" = 'false' ] \
+            || { echo "::error::${RC} is still a draft: its build did not finish"; exit 1; }
+          [ "$(jq -r .isPrerelease <<<"$info")" = 'true' ] \
+            || { echo "::error::${RC} is not a prerelease"; exit 1; }
+
+          # `commits/<ref>` resolves a tag to its commit, annotated or not.
+          sha="$(gh api "repos/${GH_REPO}/commits/${RC}" --jq .sha)"
+          branch="${DEFAULT_BRANCH:-main}"
+          held="$(gh api "repos/${GH_REPO}/compare/${sha}...${branch}" --jq .status)"
+          case "$held" in
+            ahead|identical) echo "${branch} holds ${sha}" ;;
+            *)
+              rc_tree="$(gh api "repos/${GH_REPO}/git/commits/${sha}" --jq .tree.sha)"
+              main_tree="$(gh api "repos/${GH_REPO}/commits/${branch}" --jq .commit.tree.sha)"
+              [ "$rc_tree" = "$main_tree" ] \
+                || { echo "::error::${branch} does not hold ${RC} (${sha}): land it on ${branch} first"; exit 1; }
+              echo "${branch}'s tree is ${RC}'s tree"
+              ;;
           esac
-          echo "${tag} -> ${formula}"
-          echo "tap_inputs=$(jq -cn --arg tag "$tag" --arg formula "$formula" '{tag: $tag, formula: $formula}')" >> "$GITHUB_OUTPUT"
+
+          dir="$(mktemp -d)"
+          for t in "${targets[@]}"; do
+            from="zellij-nkmk-${rc_version}-${t}.tar.gz"
+            to="zellij-nkmk-${version}-${t}.tar.gz"
+            gh release download "$RC" -D "$dir" -p "$from" -p "${from}.sha256"
+            ( cd "$dir" && sha256sum -c "${from}.sha256" )
+            want="$(awk '{print $1}' "${dir}/${from}.sha256")"
+            mv "${dir}/${from}" "${dir}/${to}"
+            rm "${dir}/${from}.sha256"
+            # The same digest, written beside the new name, in the shape the
+            # build writes (`shasum -a 256` prints `<sha>  <file>`).
+            ( cd "$dir" && sha256sum "$to" > "${to}.sha256" )
+            [ "$(awk '{print $1}' "${dir}/${to}.sha256")" = "$want" ] \
+              || { echo "::error::${to} changed while it was renamed"; exit 1; }
+          done
+
+          # The candidate must already be the release: a candidate built before
+          # build-once reports `-rc.N` and can only be rebuilt.
+          mkdir "${dir}/x"
+          tar xzf "${dir}/zellij-nkmk-${version}-x86_64-unknown-linux-gnu.tar.gz" -C "${dir}/x" zellij
+          reported="$("${dir}/x/zellij" --version)"
+          echo "the candidate reports: ${reported}"
+          case "$reported" in
+            *-rc.*) echo "::error::${RC} reports a candidate version; rebuild ${FINAL} instead"; exit 1 ;;
+            *"$version"*) : ;;
+            *) echo "::error::${RC} does not report ${version}"; exit 1 ;;
+          esac
+          rm -rf "${dir}/x"
+
+          # Created with GITHUB_TOKEN, so the new tag starts no push run here.
+          if have="$(gh api "repos/${GH_REPO}/commits/${FINAL}" --jq .sha 2>/dev/null)"; then
+            [ "$have" = "$sha" ] \
+              || { echo "::error::${FINAL} exists at ${have}, not at ${RC}'s ${sha}"; exit 1; }
+            echo "${FINAL} already points at ${sha}"
+          else
+            gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${FINAL}" -f sha="$sha" >/dev/null
+            echo "tagged ${FINAL} at ${sha}"
+          fi
+
+          # Draft first, published last, as `finalize` does: nothing downstream
+          # sees a release that is missing an asset.
+          gh release view "$FINAL" >/dev/null 2>&1 \
+            || gh release create "$FINAL" --verify-tag --title "$FINAL" --notes "" --draft
+          for t in "${targets[@]}"; do
+            asset="${dir}/zellij-nkmk-${version}-${t}.tar.gz"
+            gh release upload "$FINAL" "$asset" "${asset}.sha256" --clobber
+          done
+          gh release edit "$FINAL" --draft=false --prerelease=false --latest
+          echo "published ${FINAL} from ${RC}"
 
   # The last step in a release: firing the tap's bump and failing unless it
-  # lands. It runs after `finalize`, never beside it — the tap asserts every
-  # asset is attached before it rewrites a formula, and a draft release is
-  # invisible to that check.
+  # lands. It runs after `finalize` or `promote`, never beside them — the tap
+  # asserts every asset is attached before it rewrites a formula, and a draft
+  # release is invisible to that check.
   #
   # A dispatch that is merely accepted proves nothing: a bump that fails its
   # own `brew install` leaves the formula on the previous version and `brew
@@ -394,15 +531,16 @@ jobs:
   #
   #   gh workflow run bump-zellij.yml -R noahkiss/homebrew-tap -f tag=<tag> -f formula=<formula>
   bump-tap:
-    needs: [plan, finalize]
+    needs: [gate, finalize, promote]
     if: >-
-      !cancelled() && needs.plan.result == 'success' &&
-      (needs.finalize.result == 'success' || inputs.tap_only)
+      !cancelled() && needs.gate.result == 'success' &&
+      (needs.finalize.result == 'success' || needs.promote.result == 'success' ||
+       needs.gate.outputs.mode == 'tap_only')
     uses: noahkiss/workflows/.github/workflows/dispatch-and-wait.yml@main
     with:
       repo: noahkiss/homebrew-tap
       workflow: bump-zellij.yml
-      inputs_json: ${{ needs.plan.outputs.tap_inputs }}
+      inputs_json: ${{ needs.gate.outputs.tap_inputs }}
       timeout_minutes: 60
     secrets:
       token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
