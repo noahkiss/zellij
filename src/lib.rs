@@ -72,7 +72,12 @@ fn main() {
     if let Some(problem) = login_environment_problem {
         log::warn!("{}", problem);
     }
-    let opts = double_click::reroute(CliArgs::parse_for_distribution());
+    let opts = double_click::reroute(parse_cli_args());
+    // the flag is the variable for this process, so one check reads both, and every zellij this
+    // process runs - `zellij mcp`'s children, local or over ssh - inherits it
+    if opts.strict_version {
+        std::env::set_var(zellij_utils::session_lifecycle::STRICT_VERSION_ENV, "1");
+    }
     if let Some(socket_dir) = socket_dir_override(&opts) {
         std::env::set_var(zellij_utils::envs::SOCKET_DIR_ENV_KEY, socket_dir);
     }
@@ -91,9 +96,40 @@ fn main() {
 
     {
         let config = Config::try_from(&opts).ok();
+        // every reader of the harness table in this process - list-agents, agent-restart, a
+        // restart's relaunch - reads the config's `harness` blocks over the built-in rows
+        if let Some(rows) = config.as_ref().and_then(|c| c.options.harnesses.as_deref()) {
+            zellij_utils::harness_config::install(rows);
+        }
+        // `send-message` reads `default_harness` from the config file by name
+        commands::record_config_path(Config::config_file_path(&opts));
+        if let Some(Command::Sessions(Sessions::ListAgents {
+            json,
+            report_withheld: _,
+            all_sessions,
+        })) = opts.command
+        {
+            commands::send_action_to_session(
+                CliAction::ListAgents {
+                    json,
+                    report_withheld: false,
+                    all_sessions,
+                },
+                opts.session,
+                config,
+                json,
+            );
+            std::process::exit(0);
+        }
+        if let Some(Command::Action {
+            json,
             now,
+            action: cli_action,
+        }) = opts.command
+        {
             // fork addition: `action --now` rides on every action this process sends
             zellij_utils::ipc::set_focus_now(now);
+            commands::send_action_to_session(*cli_action, opts.session, config, json);
             std::process::exit(0);
         }
         if let Some(Command::Subscribe(subscribe_cli)) = opts.command {
@@ -130,9 +166,13 @@ fn main() {
             block_until_exit,
             near_current_pane,
             no_focus,
+            focus,
             now,
             borderless,
             border_style,
+            tab_id,
+            ready,
+        })) = opts.command
         {
             // fork addition: `--now` rides on the action this sends
             zellij_utils::ipc::set_focus_now(now);

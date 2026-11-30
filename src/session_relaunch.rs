@@ -761,6 +761,7 @@ mod tests {
             },
             tab_position: 0,
             tab_name: "t".to_owned(),
+            last_agent: None,
             agent: None,
             command_state: None,
             last_command_exit_code: None,

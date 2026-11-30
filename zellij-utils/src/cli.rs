@@ -974,19 +974,38 @@ pub enum SessionCommand {
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]
 pub enum Sessions {
     /// List active sessions
+    ///
+    /// Returns: one row per session - NAME, STATUS (live or exited), CURRENT, CLIENTS, CREATED.
+    /// CREATED is last because it is the only column that holds spaces.
     #[clap(visible_alias = "ls")]
     ListSessions {
-        /// Do not add colors and formatting to the list (useful for parsing)
+        /// Do not add colors to the table
         #[clap(short, long)]
         no_formatting: bool,
 
-        /// Print just the session name
+        /// Print just the session name, with ` (EXITED)` after a resurrectable one
         #[clap(short, long)]
         short: bool,
 
         /// List the sessions in reverse order (default is ascending order)
         #[clap(short, long)]
         reverse: bool,
+
+        /// Output as JSON (overrides --short and --no-formatting)
+        #[clap(short, long)]
+        json: bool,
+    },
+    /// List live coding agents with names and pane handles
+    ListAgents {
+        /// Output as JSON
+        #[clap(short, long)]
+        json: bool,
+        /// Accepted and ignored: a retired flag that older callers still pass
+        #[clap(long, hide = true)]
+        report_withheld: bool,
+        /// List agents in every live session
+        #[clap(long)]
+        all_sessions: bool,
     },
     /// List existing plugin aliases
     #[clap(visible_alias = "la")]
@@ -1061,6 +1080,20 @@ pub enum Sessions {
     /// Create, tear down and restart a named session, asserting the result
     #[clap(subcommand)]
     Session(SessionLifecycleCli),
+
+    /// Serve this CLI to an agent over the Model Context Protocol, on stdin and stdout
+    ///
+    /// A few tools shaped around jobs rather than one per verb, each running the zellij binary at
+    /// this one's path, so a tool behaves exactly as the command line does. The client reads the
+    /// list from the server itself. Session lifecycle is deliberately not among them.
+    ///
+    /// Speaks the protocol on stdout, so nothing else may be printed there. Run it from an MCP
+    /// client's server configuration, not from a terminal.
+    Mcp {
+        /// The session an unqualified tool call is about. Defaults to ZELLIJ_SESSION_NAME
+        #[clap(short, long, value_parser)]
+        session: Option<String>,
+    },
 
     /// Stop every session's server, keeping the sessions resurrectable
     ///
@@ -3073,29 +3106,77 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
             help = "What a click outside the --popup does: block (ignore it) or close (close the popup) (e.g. --popup mouse --popup-outside-click close)"
         )]
         popup_outside_click: Option<crate::data::OutsideClick>,
+        /// Seconds the session may say NOTHING before this gives up and exits 2. The window is
+        /// idle time, not a budget for the call: every answer restarts it, and time spent
+        /// waiting on STDIN is outside it, so a `tail -f | zellij pipe` is unaffected. `0` waits
+        /// forever, which only a plugin that received the message can end
+        #[clap(long, value_parser, default_value = "30", display_order(11))]
+        timeout: u64,
     },
-    ListClients,
+    /// List the clients attached to this session
+    ///
+    /// Returns: one row per client - id, focused pane, running command, tty, terminal size, and
+    /// whether the row is the client asking - or the ClientInfo array with --json
+    ListClients {
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
     /// List all panes in the current session
     ///
-    /// Returns: Formatted list of panes (table or JSON) to stdout
+    /// Returns: one row per pane, every column - tab, handle, command, state, geometry - or the
+    /// same information as JSON with --json
     ListPanes {
-        /// Include tab information (name, position, ID)
+        /// Accepted and ignored: tab columns are always printed
         #[clap(short, long, value_parser)]
         tab: bool,
 
-        /// Include running command information
+        /// Accepted and ignored: command columns are always printed
         #[clap(short, long, value_parser)]
         command: bool,
 
-        /// Include pane state (focused, floating, exited, etc.)
+        /// Accepted and ignored: state columns are always printed
         #[clap(short, long, value_parser)]
         state: bool,
 
-        /// Include geometry (position, size)
+        /// Accepted and ignored: geometry columns are always printed
         #[clap(short, long, value_parser)]
         geometry: bool,
 
-        /// Include all available fields
+        /// Also list the panes you cannot select - plugin panes the UI hides, suppressed panes
+        #[clap(short, long, value_parser)]
+        all: bool,
+
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+
+        /// Accepted and ignored: a retired flag that older callers still pass
+        #[clap(long, value_parser, hide = true)]
+        report_withheld: bool,
+    },
+    /// List all tabs with their information
+    ///
+    /// Returns: one row per tab, every column - state, dimensions, pane counts, layout - or the
+    /// same information as JSON with --json
+    ListTabs {
+        /// Accepted and ignored: state columns are always printed
+        #[clap(short, long, value_parser)]
+        state: bool,
+
+        /// Accepted and ignored: dimension columns are always printed
+        #[clap(short, long, value_parser)]
+        dimensions: bool,
+
+        /// Accepted and ignored: pane-count columns are always printed
+        #[clap(short, long, value_parser)]
+        panes: bool,
+
+        /// Accepted and ignored: layout columns are always printed
+        #[clap(short, long, value_parser)]
+        layout: bool,
+
+        /// Accepted and ignored: every column is always printed
         #[clap(short, long, value_parser)]
         all: bool,
 
@@ -3103,29 +3184,343 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
         #[clap(short, long, value_parser)]
         json: bool,
     },
-    /// List all tabs with their information
+    /// List every tab with its panes nested beneath it
     ///
-    /// Returns: Tab information in table or JSON format
-    ListTabs {
-        /// Include state information (active, fullscreen, sync, floating visibility)
+    /// Returns: one line per tab, then its panes indented below it, each line `key: value` pairs
+    /// two spaces apart - or the same tree structured with --json
+    ListTree {
+        /// Output as JSON
         #[clap(short, long, value_parser)]
-        state: bool,
+        json: bool,
+    },
+    /// Show this pane and the agents in its session
+    Whoami {
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
+    /// List the panes running a coding agent, and which agent each one is
+    ///
+    /// A filtered `list-panes`: the panes whose command is a harness this build recognises -
+    /// claude, opencode, codex, pi, agy - with the harness's own session id where it exports one.
+    /// `SOURCE` says what the row rests on: `command` when only the pane's command matched,
+    /// `command+env` when an identity variable was found in the pane's processes as well.
+    /// `STATE` is what the agent last reported over OSC 7501 (`state`, `state_msg`, `state_at`
+    /// and the other `state_*` keys in --json): working, blocked, done, idle or error.
+    ///
+    /// Returns: a table, or the same rows with --json. No agents prints the header alone.
+    ListAgents {
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
 
-        /// Include dimension information (viewport, display area)
-        #[clap(short, long, value_parser)]
-        dimensions: bool,
+        /// Accepted and ignored: a retired flag that older callers still pass
+        #[clap(long, value_parser, hide = true)]
+        report_withheld: bool,
 
-        /// Include pane counts
+        /// Ask every live session, not one. Each row gains `session` (a SESSION column, last).
+        /// A session that does not answer is named on stderr and skipped
+        #[clap(long, value_parser)]
+        all_sessions: bool,
+    },
+    /// Print the last reply of the coding agent in a pane, from its harness's transcript
+    ///
+    /// The text the agent wrote after the last prompt, tool call or tool result - the answer at
+    /// the end of a turn, without the narration between tool calls and without thinking. It is
+    /// read from the transcript file the harness writes, found by the session id `list-agents`
+    /// shows: claude (`~/.claude/projects`), codex (`~/.codex/sessions`) and pi
+    /// (`~/.pi/agent/sessions`), honouring CLAUDE_CONFIG_DIR, CODEX_HOME and PI_CODING_AGENT_DIR
+    /// in this command's environment. opencode is not read.
+    ///
+    ///   zellij action last-reply --pane-id sunny-otter
+    ///
+    /// Returns: the reply text alone, or with --json a record of pane_id, handle, kind,
+    /// agent_id, transcript, state and reply. Exit 2, with the reason on stderr, when the pane
+    /// runs no agent, its session id is not known yet, its harness is not read, no transcript is
+    /// found, or the agent has written nothing since its last prompt.
+    LastReply {
+        /// The pane: terminal_1, a bare integer (3 means terminal_3), a handle like
+        /// sunny-otter, or a pane uuid. `zellij action list-agents` prints the handles of the
+        /// panes running an agent
         #[clap(short, long, value_parser)]
-        panes: bool,
+        pane_id: String,
 
-        /// Include layout information (swap layout name and dirty state)
+        /// Output as JSON
         #[clap(short, long, value_parser)]
-        layout: bool,
+        json: bool,
+    },
+    /// Print the command that resumes the last coding agent a pane ran
+    ///
+    /// After an agent exits back to the shell in a pane, the pane keeps its kind and session id
+    /// until another agent runs there or the pane closes (`last_agent` in `list-panes --json`).
+    /// This prints the line that resumes that session, kept launch flags included: the line a
+    /// reopened pane is prefilled with. A restart of the session forgets it.
+    ///
+    ///   eval "$(zellij action resume-line)"
+    ///   zellij action resume-line --pane sunny-otter
+    ///
+    /// Returns: the command line alone. Exit 2, with the reason on stderr and nothing on stdout,
+    /// when an agent runs in the pane now, the pane has run none, or its session id was never
+    /// known. Exit 1 when the session could not be asked.
+    ResumeLine {
+        /// The pane: terminal_1, a bare integer, a handle like sunny-otter, or a pane uuid.
+        /// Default: the pane this command runs in ($ZELLIJ_PANE_ID)
+        #[clap(long, value_parser)]
+        pane: Option<String>,
+    },
+    /// Restart the coding agent in a pane: exit it, then start it again in the same pane
+    ///
+    /// --fresh starts a new session of the same harness. Before the exit it can type --before
+    /// into the agent (a hand-off request) and wait for --expect-file to be written, and after
+    /// it the new agent gets --seed as its first prompt. --resume starts the same session again
+    /// with the harness's resume form (`claude --resume <id>`, `codex resume <id>`).
+    ///
+    /// Every write goes in as one bracketed paste and an Enter, and only while the agent is idle
+    /// (it reported idle, done or error) and nothing is typed into its prompt. The exit is the
+    /// harness's own command (`/exit`, `/quit` for pi). The exit is seen when the pane's agent
+    /// row is gone and its shell draws a fresh OSC 133 prompt; the new command is typed there.
+    /// The command is --launch, else the program the pane ran, with no flags carried over.
+    ///
+    /// The agent's own pane, and --detach, run the restart in a floating pane that closes when
+    /// it succeeds, and answer at once with that pane and the log it writes. While a restart
+    /// runs, a marker in the state directory keeps the watchdog from restarting the session.
+    ///
+    ///   zellij action agent-restart --pane sunny-otter --resume
+    ///   zellij action agent-restart --pane sunny-otter --fresh --seed 'Read NOTES.md first.'
+    ///
+    /// Returns: a record of pane, handle, kind, mode, agent_id (the new agent's, when it
+    /// reported one) and command; with --detach, a record of pane, runner and log. Exit 2 when
+    /// nothing was done (no agent, a command pane, no session id for --resume), 4 when the agent
+    /// never became idle or the --expect-file never came (it still runs), 5 when it did not exit,
+    /// 6 when it exited and the relaunch failed (stderr names the command to type).
+    #[clap(group(
+        clap::ArgGroup::new("agent_restart_mode")
+            .required(true)
+            .args(&["fresh", "resume"]),
+    ))]
+    AgentRestart {
+        /// The pane: a handle like sunny-otter, terminal_1, a bare integer or a pane uuid
+        #[clap(long, value_parser)]
+        pane: String,
 
-        /// Include all available fields
+        /// Start a new session of the same harness
+        #[clap(long, value_parser)]
+        fresh: bool,
+
+        /// Start the same session again
+        #[clap(long, value_parser)]
+        resume: bool,
+
+        /// Text to type into the agent before it exits, such as a request to write a hand-off
+        #[clap(long, value_parser)]
+        before: Option<String>,
+
+        /// A file that must be written after the restart began before the agent is told to exit
+        #[clap(long, value_parser)]
+        expect_file: Option<PathBuf>,
+
+        /// The new agent's first prompt. With --fresh only
+        #[clap(long, value_parser, conflicts_with = "resume")]
+        seed: Option<String>,
+
+        /// The command line to start the agent with, typed as given: `claude --model opus`.
+        /// Default: the program the pane ran, with none of its flags
+        #[clap(long, value_parser)]
+        launch: Option<String>,
+
+        /// How long each wait may take: for idle, for the file, for the exit, for the new agent.
+        /// A span such as 90s or 10m
+        #[clap(long, value_parser, default_value = "10m")]
+        timeout: String,
+
+        /// Run the restart in a floating pane that closes when it succeeds, and answer at once.
+        /// Implied when the pane is the caller's own
+        #[clap(long, value_parser)]
+        detach: bool,
+
+        /// Set by --detach on the floating pane it starts: this run is that pane's, so a failure
+        /// holds the pane open
+        #[clap(long, value_parser, hide = true, conflicts_with = "detach")]
+        runner: bool,
+
+        /// Output as JSON
         #[clap(short, long, value_parser)]
-        all: bool,
+        json: bool,
+    },
+    /// Send the coding agent in another pane a message, typed in only when it is safe
+    ///
+    /// The target is one word, matched against `list-agents` in tiers: a pane handle, then an
+    /// agent name or a tab name, then a project (`project_markers`). A handle, name or tab must
+    /// match exactly one agent; none or several is a miss, exit 2, with the candidates on stderr.
+    /// Several agents in one project are a pick, and stderr names the others. With
+    /// --all-sessions and no session in the target, a word that is not a handle, agent name or
+    /// tab here is looked for on every host in `remote_hosts` too, except those it lists in
+    /// `search_exclude`. A host's cached `find-agent --index` answers for it for 10 minutes, and
+    /// a host that timed out is skipped for 5.
+    ///
+    /// The session types the message in - one bracketed paste, then Enter - only when the agent
+    /// reported `idle`, `done` or `error`, nothing typed into its prompt is waiting there, and no
+    /// key reached the pane in the last 5 seconds. The check and the typing happen in one step on
+    /// the server, and a key that arrives meanwhile waits behind the Enter. Otherwise the session
+    /// holds the message, tries again every second, and drops it when it expires. A held message
+    /// survives a restart of the session. The message goes in with an envelope that names the
+    /// sender, says whether it relays the person's own words (--from-person), and says how to
+    /// reply. A Claude Code agent gets the text inside a `<cross-session-message>` wrapper whose
+    /// attributes carry the envelope; its UI collapses a short one-line message and shows a longer
+    /// one as the raw wrapper. Every other agent gets a one-line envelope above the text. A
+    /// message whose paste would pass 600 characters goes in as a one-line stub that names
+    /// `zellij action message-show <id>`, which prints the whole text.
+    ///
+    ///   zellij action send-message --to develop -- 'The build is green; go ahead.'
+    ///   zellij action send-message --reply-to 3 -- 'Done.'
+    ///
+    /// Returns: one record of id, status (delivered, queued, refused or expired), reason, pane,
+    /// handle, session, agent and the times; with --wait, the record once the message went in or
+    /// the wait ran out. Exit 0 for delivered and queued, 2 for refused, expired or a target that
+    /// matched no agent or several.
+    SendMessage {
+        /// Who gets it: a pane handle, then an agent or tab name, then a project (the repository a
+        /// pane works in, by `project_markers`); a lower kind is tried only when a higher names none
+        #[clap(long, value_parser, required_unless_present = "reply_to")]
+        to: Option<String>,
+
+        /// Answer a message this session delivered: its sender is the target. With --to, the
+        /// target is --to's and this only names the message answered
+        #[clap(long, value_parser)]
+        reply_to: Option<String>,
+
+        /// The message. `-` reads it from stdin
+        #[clap(value_parser)]
+        text: String,
+
+        /// Seconds a held message waits before it expires. 0 delivers now or refuses. Unset, the
+        /// config's `agent_message_expire` decides, and 1800 without it
+        #[clap(long, value_parser)]
+        expire_s: Option<u64>,
+
+        /// Block until the message is delivered, for at most this many seconds. It waits for
+        /// delivery only, never for an answer: a reply arrives in the sender's own prompt
+        #[clap(long, value_parser)]
+        wait: Option<u64>,
+
+        /// The sender, as host/session/handle. Defaults to this pane on this machine
+        #[clap(long, value_parser)]
+        from: Option<String>,
+
+        /// The sender's agent name, for the envelope
+        #[clap(long, value_parser)]
+        from_name: Option<String>,
+
+        /// The sender's tab name, for the envelope. Defaults to this pane's tab
+        #[clap(long, value_parser)]
+        from_tab: Option<String>,
+
+        /// The text is the person's own words or request, relayed by the sending agent. The
+        /// envelope names that person, by `person_name` in this config (`user` when unset), and
+        /// says the message comes directly from them. Never set it for an agent's own message
+        #[clap(long, value_parser)]
+        from_person: bool,
+
+        /// Tell the sender when a held message is delivered: a one-line notice from zellij, as an
+        /// expiry notice comes. A message delivered at once gets none; its record already says so.
+        /// It costs the sender a turn, so ask only when the timing matters; `message-status <id>`
+        /// polls instead
+        #[clap(long, value_parser)]
+        receipt: bool,
+
+        /// Look for the target in every live session on this machine, not one
+        #[clap(long, value_parser)]
+        all_sessions: bool,
+
+        /// Run this command on another machine, over ssh: a host listed in `remote_hosts` in this
+        /// config. The rest of the command line runs there as given, so that machine's config
+        /// decides an unset --expire-s. A host that names this machine sends here
+        #[clap(long, value_parser)]
+        host: Option<String>,
+
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
+    /// Say which agent a `send-message` target would reach on this machine, and send nothing
+    ///
+    /// Every live session is searched, by the same tiers as `send-message`. Another machine's
+    /// `zellij_message_agent` and `send-message --all-sessions` ask this of each host before they
+    /// pick one; a build without it is skipped.
+    ///
+    ///   zellij action find-agent handbook --json
+    ///
+    /// Returns: the tier the word matched at (handle, name, project, pending, place, several,
+    /// not_agent or none), the agents it reached with their sessions and handles, the tab a
+    /// default harness would start in, a waiting resume line, or a folder of that name, and the
+    /// project's recent use on this machine (usage: score, age_s). Exit 0 whatever it found.
+    ///
+    /// With --index and no word: the answer for every agent handle, agent name, tab name and
+    /// project here, keyed by the word in lower case, as JSON. Another machine caches it, so its
+    /// next bare-word send reads the cache instead of asking again.
+    FindAgent {
+        /// The word, as `send-message --to` takes it
+        #[clap(
+            value_parser,
+            required_unless_present = "index",
+            conflicts_with = "index"
+        )]
+        word: Option<String>,
+
+        /// Answer for every word that reaches something here, as JSON
+        #[clap(long, value_parser)]
+        index: bool,
+
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
+    /// Show the messages this session holds for its agents, or one message by id
+    ///
+    /// Returns: the records `send-message` prints, held ones first, then the ones delivered lately.
+    /// Exit 2 when an id names no message this session knows.
+    MessageStatus {
+        /// One message id
+        #[clap(value_parser)]
+        id: Option<String>,
+
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
+    /// Print the whole text of a message this session holds or delivered
+    ///
+    /// A message longer than a short paste goes into the agent's prompt as a one-line stub that
+    /// names this command; this prints the rest. The id is the one in the message's envelope, and
+    /// it is looked up in this session: ids are counted per receiving session.
+    ///
+    ///   zellij action message-show 7
+    ///
+    /// Returns: the text as sent; with --json, the record `message-status` prints plus `text`.
+    /// Exit 1 when the id names no message this session knows.
+    MessageShow {
+        /// The message id
+        #[clap(value_parser)]
+        id: String,
+
+        /// Output as JSON: the record plus `text`
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
+    /// Cancel a message this session still holds, so it is never typed in
+    ///
+    /// Only a held (queued) message can be cancelled. Its record becomes `cancelled` and stays
+    /// listed by `message-status`. The id is looked up in the session that holds the message,
+    /// the receiver's: pass `--session` from another one.
+    ///
+    ///   zellij --session work action message-cancel 7
+    ///
+    /// Returns: the record, now cancelled. Exit 1 when the message was already delivered, expired
+    /// or refused, or when the id names no message this session knows.
+    MessageCancel {
+        /// The message id
+        #[clap(value_parser)]
+        id: String,
 
         /// Output as JSON
         #[clap(short, long, value_parser)]
@@ -3133,14 +3528,17 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
     },
     /// Get information about the currently active tab
     ///
-    /// Returns: Tab name and ID by default, or full info in JSON
+    /// Returns: `name:`, `id:` and `position:` lines, or the full TabInfo with --json
     CurrentTabInfo {
         /// Output as JSON with full TabInfo
         #[clap(short, long, value_parser)]
         json: bool,
     },
+    /// Toggle whether a floating pane stays on top of the other floating panes
     TogglePanePinned {
-        /// Target a specific pane by ID (eg. terminal_1, plugin_2, or 3)
+        /// The pane: terminal_1, plugin_2, a bare integer (3 means terminal_3), a handle like
+        /// sunny-otter, or a pane uuid. `zellij action list-panes` prints every one of them
+        /// in its PANE_ID and HANDLE columns. Without this, the focused pane
         #[clap(short, long, value_parser)]
         pane_id: Option<String>,
     },
@@ -3220,52 +3618,63 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
         #[clap(long, help = "Only mark the panes of the current session")]
         this_session: bool,
     },
-    /// Stack pane ids
-    /// Ids are a space separated list of pane ids.
-    /// They should either be in the form of `terminal_<int>` (eg. terminal_1), `plugin_<int>` (eg.
-    /// plugin_1) or bare integers in which case they'll be considered terminals (eg. 1 is
-    /// the equivalent of terminal_1)
+    /// Gather panes into one stack, in the order given
     ///
     /// Example: zellij action stack-panes -- terminal_1 plugin_2 3
     StackPanes {
+        /// The panes, after a `--`: terminal_1, plugin_2, a bare integer (3 means terminal_3), a
+        /// handle like sunny-otter, or a pane uuid
         #[clap(last(true), required(true))]
         pane_ids: Vec<String>,
     },
+    /// Move, resize or re-dress a floating pane
+    ///
+    /// Every field is optional and the ones you leave out are left alone.
     ChangeFloatingPaneCoordinates {
-        /// The pane_id of the floating pane, eg.  terminal_1, plugin_2 or 3 (equivalent to
-        /// terminal_3)
+        /// The pane: terminal_1, plugin_2, a bare integer (3 means terminal_3), a handle like
+        /// sunny-otter, or a pane uuid. It must be floating already -
+        /// `toggle-pane-embed-or-floating --pane-id` makes it so
         #[clap(short, long, value_parser)]
         pane_id: String,
-        /// The x coordinates if the pane is floating as a bare integer (eg. 1) or percent (eg. 10%)
+        /// Distance from the left edge, in columns (eg. 1) or percent of the screen (eg. 10%)
         #[clap(short, long)]
         x: Option<String>,
-        /// The y coordinates if the pane is floating as a bare integer (eg. 1) or percent (eg. 10%)
+        /// Distance from the top edge, in rows (eg. 1) or percent of the screen (eg. 10%)
         #[clap(short, long)]
         y: Option<String>,
-        /// The width if the pane is floating as a bare integer (eg. 1) or percent (eg. 10%)
+        /// Width in columns (eg. 80) or percent of the screen (eg. 50%)
         #[clap(long)]
         width: Option<String>,
-        /// The height if the pane is floating as a bare integer (eg. 1) or percent (eg. 10%)
+        /// Height in rows (eg. 24) or percent of the screen (eg. 50%)
         #[clap(long)]
         height: Option<String>,
-        /// Whether to pin a floating pane so that it is always on top
+        /// Whether the pane stays on top of the other floating panes
         #[clap(long)]
         pinned: Option<bool>,
-        /// change this pane to be with/without a border (warning: will make it impossible to move with the
-        /// mouse if without a border)
+        /// Whether the pane is drawn with a frame (warning: a borderless pane cannot be moved with
+        /// the mouse)
         #[clap(short, long, value_parser)]
         borderless: Option<bool>,
         /// Border line style, eg. "double" or "top:double,left:single,rounded"
         #[clap(long, value_parser)]
         border_style: Option<String>,
     },
+    /// Toggle whether a pane is drawn with a frame
+    ///
+    /// Use `set-pane-borderless` to say which state you want rather than flipping whichever one
+    /// the pane is in.
     TogglePaneBorderless {
-        /// The pane_id of the pane, eg. terminal_1, plugin_2 or 3 (equivalent to terminal_3)
+        /// The pane: terminal_1, plugin_2, a bare integer (3 means terminal_3), a handle like
+        /// sunny-otter, or a pane uuid. `zellij action list-panes` prints every one of them
+        /// in its PANE_ID and HANDLE columns
         #[clap(short, long, value_parser)]
         pane_id: String,
     },
+    /// Set whether a pane is drawn with a frame, rather than toggling it
     SetPaneBorderless {
-        /// The pane_id of the pane, eg. terminal_1, plugin_2 or 3 (equivalent to terminal_3)
+        /// The pane: terminal_1, plugin_2, a bare integer (3 means terminal_3), a handle like
+        /// sunny-otter, or a pane uuid. `zellij action list-panes` prints every one of them
+        /// in its PANE_ID and HANDLE columns
         #[clap(short, long, value_parser)]
         pane_id: String,
         /// Whether the pane should be borderless (flag present) or bordered (flag absent)
@@ -3281,38 +3690,41 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
         #[clap(long, value_parser)]
         border_style: Option<String>,
     },
-    /// Detach from the current session
+    /// Detach every client from this session, leaving the session running
     Detach,
-    /// Switch the theme to dark (uses configured `theme_dark`).
+    /// Switch every client to the configured `theme_dark`
     SetDarkTheme,
-    /// Switch the theme to light (uses configured `theme_light`).
+    /// Switch every client to the configured `theme_light`
     SetLightTheme,
-    /// Toggle between dark and light themes (used configured `theme_dark` and `theme_light`)
+    /// Switch every client between the configured `theme_dark` and `theme_light`
     ToggleTheme,
     #[clap(about = "Close the information popups (such as `zellij prompt notify`) shown to you")]
     DismissInfoPopups,
     #[clap(about = "Open the right-click menu for the focused pane, at that pane's position")]
     OpenContextMenu,
-    /// Switch to a different session
+    /// Move the clients of this session to another session, creating it if it is not running
     SwitchSession {
-        /// Name of the session to switch to
+        /// The session to switch to, as `zellij ls` names it
         name: String,
-        /// Optional tab position to focus
+        /// A 1-based tab position to focus in the session being switched to
         #[clap(long)]
         tab_position: Option<usize>,
-        /// Optional pane ID to focus (eg. "terminal_1" for terminal pane with id 1, or "plugin_2" for plugin pane with id 2)
+        /// A pane to focus in the session being switched to: terminal_1, plugin_2, or a bare
+        /// integer. A handle or a uuid is refused here - it names a pane against this session, not
+        /// that one, and there is no way to ask that one
         #[clap(long)]
         pane_id: Option<String>,
-        /// Layout to apply when switching to the session (relative paths start at layout-dir)
+        /// A layout to build the session from, if it is not already running: a name in the layout
+        /// directory, or a path to a file
         #[clap(short, long, value_parser, conflicts_with = "layout_string")]
         layout: Option<PathBuf>,
-        /// Raw KDL layout string to use directly
+        /// A KDL layout as a string, instead of a file to read it from
         #[clap(long, value_parser, conflicts_with = "layout")]
         layout_string: Option<String>,
-        /// Default folder to look for layouts
+        /// Where to look for the --layout name, overriding the configured layout directory
         #[clap(long, value_parser, requires("layout"))]
         layout_dir: Option<PathBuf>,
-        /// Change the working directory when switching
+        /// The working directory the session's panes start in, if it is not already running
         #[clap(short, long, value_parser)]
         cwd: Option<PathBuf>,
         #[clap(
@@ -3321,19 +3733,22 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
         )]
         close_current: bool,
     },
-    /// Set the default foreground/background color of a pane
+    /// Set a pane's default foreground and background colour
+    ///
+    /// The colours a program in the pane sets for itself still win; this is the ground it draws on.
     SetPaneColor {
-        /// The pane_id of the pane, eg. terminal_1, plugin_2 or 3 (equivalent to terminal_3).
-        /// Defaults to $ZELLIJ_PANE_ID if not provided.
+        /// The pane: terminal_1, plugin_2, a bare integer (3 means terminal_3), a handle like
+        /// sunny-otter, or a pane uuid. Without this, the pane named by $ZELLIJ_PANE_ID - which
+        /// is the pane the command runs in, and unset outside a pane
         #[clap(short, long, value_parser)]
         pane_id: Option<String>,
-        /// Foreground color (e.g. "#00e000", "rgb:00/e0/00")
+        /// Foreground colour (e.g. "#00e000", "rgb:00/e0/00")
         #[clap(long, value_parser)]
         fg: Option<String>,
-        /// Background color (e.g. "#001a3a", "rgb:00/1a/3a")
+        /// Background colour (e.g. "#001a3a", "rgb:00/1a/3a")
         #[clap(long, value_parser)]
         bg: Option<String>,
-        /// Reset pane colors to terminal defaults
+        /// Drop both colours, so the pane draws on the terminal's own defaults
         #[clap(long, value_parser, conflicts_with_all(&["fg", "bg"]))]
         reset: bool,
     },
@@ -3476,8 +3891,12 @@ impl CliAction {
             | CliAction::ListAgents { json, .. }
             | CliAction::Whoami { json, .. }
             | CliAction::LastReply { json, .. }
+            | CliAction::AgentRestart { json, .. }
             | CliAction::SendMessage { json, .. }
+            | CliAction::FindAgent { json, .. }
             | CliAction::MessageStatus { json, .. }
+            | CliAction::MessageShow { json, .. }
+            | CliAction::MessageCancel { json, .. }
             | CliAction::CurrentTabInfo { json, .. } => {
                 *json = true;
                 true
@@ -4055,6 +4474,70 @@ mod tests {
             Some(Command::Action { action, .. }) => *action,
             other => panic!("Expected Action, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn find_agent_takes_a_word_or_the_index_but_not_both() {
+        assert!(matches!(
+            parse_action(&["find-agent", "handbook", "--json"]),
+            CliAction::FindAgent { word: Some(word), index: false, json: true } if word == "handbook"
+        ));
+        assert!(matches!(
+            parse_action(&["find-agent", "--index", "--json"]),
+            CliAction::FindAgent {
+                word: None,
+                index: true,
+                json: true,
+            }
+        ));
+        assert!(try_parse(&["action", "find-agent"]).is_err());
+        assert!(try_parse(&["action", "find-agent", "handbook", "--index"]).is_err());
+    }
+
+    #[test]
+    fn send_message_leaves_an_unset_expiry_to_the_config_and_takes_a_host() {
+        match parse_action(&["send-message", "--to", "develop", "--", "Done."]) {
+            CliAction::SendMessage { expire_s, host, .. } => {
+                assert_eq!(expire_s, None);
+                assert_eq!(host, None);
+            },
+            other => panic!("expected send-message, got {:?}", other),
+        }
+        match parse_action(&[
+            "send-message",
+            "--to",
+            "develop",
+            "--expire-s",
+            "0",
+            "--host",
+            "boxa",
+            "--",
+            "Done.",
+        ]) {
+            CliAction::SendMessage { expire_s, host, .. } => {
+                assert_eq!(expire_s, Some(0));
+                assert_eq!(host.as_deref(), Some("boxa"));
+            },
+            other => panic!("expected send-message, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn send_message_takes_reply_to_alone_and_needs_one_of_the_two() {
+        match parse_action(&["send-message", "--reply-to", "3", "--", "Done."]) {
+            CliAction::SendMessage { to, reply_to, .. } => {
+                assert_eq!(to, None);
+                assert_eq!(reply_to.as_deref(), Some("3"));
+            },
+            other => panic!("expected send-message, got {:?}", other),
+        }
+        assert!(parse_cli(
+            ["zellij", "action", "send-message", "--", "Done."]
+                .iter()
+                .map(|word| word.to_string())
+                .collect()
+        )
+        .is_err());
     }
 
     #[test]
@@ -5007,6 +5490,16 @@ mod tests {
         // the negative control: no other verb has a pipe deadline to give up
         let mut other = parse_action(&["new-pane"]);
         assert_eq!(other.take_pipe_timeout(), None);
+    }
+
+    #[test]
+    fn agent_change_wait_accepts_no_target_and_repeated_targets() {
+        assert!(
+            matches!(parse_action(&["wait", "--for", "agent-change"]), CliAction::Wait { wait_for: WaitFor::AgentChange, panes, pane_id, .. } if panes.is_empty() && pane_id.is_empty())
+        );
+        assert!(
+            matches!(parse_action(&["wait", "--for", "agent-change", "--pane", "sunny-otter", "--pane", "quiet-fox"]), CliAction::Wait { panes, .. } if panes == ["sunny-otter", "quiet-fox"])
+        );
     }
 
     fn wait_bounds(args: &[&str]) -> (WaitFor, u64, u64) {

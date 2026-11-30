@@ -49,9 +49,11 @@ mod popups;
 
 use log::{debug, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
+use zellij_utils::agent_detect::{self, PaneAgent, PaneLastAgent};
 use zellij_utils::event_stream::{EventStream, StreamEvent, StreamModel, StreamTab};
 
 use crate::closed_panes::{ClosedPane, ClosedPaneKind, ClosedPanes, ClosingPane};
+use crate::last_agents::{AgentReading, LastAgents};
 use zellij_utils::data::{
     BorderStyle, BorderStyleOverride, CommandOrPlugin, ContextMenuContext, ContextMenuEntry,
     ContextMenuTarget, Direction, EventType, FloatingPaneCoordinates, GetFocusedPaneInfoResponse,
@@ -77,6 +79,10 @@ use zellij_utils::input::options::{
 };
 use zellij_utils::ipc::{
     ExitReason, MobileActivePanePayload, MobilePanePayload, MobileSessionPayload,
+    MobileSizePayload, MobileStatePayload, MobileTabPayload, ServerToClientMsg,
+};
+use zellij_utils::pane_size::{PaneGeom, Size, SizeInPixels};
+use zellij_utils::resurrect_command_hints::{agent_resume_of_kind, prefill_as_paste};
 use zellij_utils::shared::{clean_string_from_control_and_linebreak, detect_theme_hue};
 use zellij_utils::structured_render;
 use zellij_utils::{
@@ -102,6 +108,7 @@ use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::session_layout_metadata::{PaneLayoutMetadata, SessionLayoutMetadata};
 use zellij_utils::data::SessionWarning;
 
+use crate::terminal_progress::ClientProgress;
 use crate::{
     nested_guest::NestedGuestTracker,
     output::{
@@ -113,7 +120,10 @@ use crate::{
     plugins::{
         DumpSessionLayoutResponse, PluginId, PluginInstruction, PluginRenderAsset, PromptCaller,
     },
-    pty::{get_default_shell, ClientTabIndexOrPaneId, PtyInstruction, VteBytes},
+    pty::{
+        get_default_shell, ClientTabIndexOrPaneId, PaneProcessInfo, PtyInstruction, VteBytes,
+        DETECT_AGENTS_DEFAULT,
+    },
     pty_writer::PtyWriteInstruction,
     tab::{GuestChoiceIndicator, Pane, PaneLocation, PaneNotCreatedReason, SuppressedPanes, Tab},
     thread_bus::Bus,
@@ -374,6 +384,21 @@ pub struct TabOverrideResult {
 #[derive(Debug, Clone)]
 pub enum ScreenInstruction {
     PtyBytes(u32, VteBytes),
+    /// `resurrect_commands "prefill"`: put this command line at the restored pane's prompt, once
+    /// its shell is at one, as a bracketed paste. Never run - no newline is sent.
+    PrefillPane(u32, String),
+    /// The pty thread's once-a-second report of what each terminal pane is running, keyed by
+    /// terminal id. Screen keeps it only to stamp `PaneInfo`.
+    ///
+    /// `detect_agents` rides along because the pty thread owns that option and Screen answers the
+    /// question it governs. Sending it with the data it gates is what stops the two halves from
+    /// disagreeing: there is no tick on which Screen has process info and a stale opinion about
+    /// whether it may look at it.
+    UpdatePaneProcessInfo {
+        process_info: HashMap<u32, PaneProcessInfo>,
+        detect_agents: bool,
+        pane_frame_agent_name: bool,
+    },
     PluginBytes(Vec<PluginRenderAsset>),
     Render,
     RenderToClients,
@@ -859,10 +884,80 @@ pub enum ScreenInstruction {
     RenameSession(String, ClientId, Option<NotificationEnd>), // String -> new name
     UpdateSessionNameDraft(Vec<u8>, ClientId, Option<NotificationEnd>),
     UndoRenameSession(ClientId, Option<NotificationEnd>),
-    ListClientsMetadata(Option<PathBuf>, ClientId, Option<NotificationEnd>), // Option<PathBuf> - default shell
+    ListClientsMetadata(Option<PathBuf>, ClientId, bool, Option<NotificationEnd>), // Option<PathBuf> - default shell, bool - render as JSON
     ListPanes {
         show_all: bool,
         response_channel: crossbeam::channel::Sender<ListPanesResponse>,
+    },
+    ResolvePaneTarget {
+        target: PaneTarget,
+        response_channel: crossbeam::channel::Sender<Option<PaneId>>,
+    },
+    /// fork addition: brings back the newest closed terminal pane, or the newest one that had
+    /// `handle`. See `crate::closed_panes`.
+    ReopenPane {
+        handle: Option<String>,
+        default_shell: Option<TerminalAction>,
+        client_id: ClientId,
+        completion_tx: Option<NotificationEnd>,
+    },
+    /// fork addition: the closed panes a reopen can bring back, newest first.
+    ListClosedPanes {
+        response_channel: crossbeam::channel::Sender<Vec<ClosedPane>>,
+    },
+    /// fork addition: `send-message`. Deliver a message to the agent in this terminal pane now,
+    /// or hold it; the record says which. See `crate::agent_mail`.
+    SendAgentMessage {
+        terminal_id: u32,
+        text: String,
+        from: String,
+        from_name: Option<String>,
+        from_tab: Option<String>,
+        from_person: Option<String>,
+        reply_to: Option<String>,
+        expire_s: u64,
+        /// The sender asks to be told when a held message is delivered.
+        receipt: bool,
+        response_channel: crossbeam::channel::Sender<zellij_utils::agent_mail::MessageRecord>,
+    },
+    /// fork addition: `message-status`: one message's record, or every record. `None` answers an
+    /// id this session does not know.
+    AgentMessageStatus {
+        id: Option<String>,
+        response_channel:
+            crossbeam::channel::Sender<Option<Vec<zellij_utils::agent_mail::MessageRecord>>>,
+    },
+    /// fork addition: `message-show`: one message and its whole text. `None` answers an id this
+    /// session does not know.
+    AgentMessageShow {
+        id: String,
+        response_channel: crossbeam::channel::Sender<Option<crate::agent_mail::Stored>>,
+    },
+    /// fork addition: `message-cancel`: take a held message out, never to be typed in. See
+    /// `Mailbox::cancel` for the answer.
+    AgentMessageCancel {
+        id: String,
+        response_channel: crossbeam::channel::Sender<
+            Result<
+                zellij_utils::agent_mail::MessageRecord,
+                Option<zellij_utils::agent_mail::MessageRecord>,
+            >,
+        >,
+    },
+    /// fork addition: try the held messages again, and expire the overdue ones. Sent once a
+    /// second while any are held.
+    DrainAgentMessages,
+    /// fork addition: the answer to a message posted to an OpenCode agent's own server: `Ok`
+    /// with the server's port, or why it did not go in. See `crate::opencode_api`.
+    OpenCodeMessagePosted {
+        id: String,
+        outcome: Result<u16, String>,
+    },
+    /// fork addition: the pty is about to hand over a reopened pane, which takes back this
+    /// handle the moment a tab takes it - before the creation is reported.
+    ExpectReopenedPane {
+        terminal_id: u32,
+        handle: String,
     },
     ListTabs {
         client_id: ClientId,
@@ -1026,6 +1121,12 @@ pub enum ScreenInstruction {
     SetHiddenBarsNotification(bool),
     /// fork addition: the config's `pane_frame_handle`, at a reload.
     SetPaneFrameHandle(bool),
+    /// fork addition: the agent-message guard's windows from the config, at a reload:
+    /// `agent_message_quiet` and `agent_startup_grace`, in milliseconds.
+    SetAgentMailTimings {
+        quiet_ms: u64,
+        startup_ms: u64,
+    },
     /// fork addition: the input guard's settings from the config, at a reload.
     SetInputGuard {
         guard_ms: u64,
@@ -1587,7 +1688,10 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::ListClosedPanes { .. } => ScreenContext::ListClosedPanes,
             ScreenInstruction::SendAgentMessage { .. } => ScreenContext::SendAgentMessage,
             ScreenInstruction::AgentMessageStatus { .. } => ScreenContext::AgentMessageStatus,
+            ScreenInstruction::AgentMessageShow { .. } => ScreenContext::AgentMessageShow,
+            ScreenInstruction::AgentMessageCancel { .. } => ScreenContext::AgentMessageCancel,
             ScreenInstruction::DrainAgentMessages => ScreenContext::DrainAgentMessages,
+            ScreenInstruction::OpenCodeMessagePosted { .. } => ScreenContext::OpenCodeMessagePosted,
             ScreenInstruction::ExpectReopenedPane { .. } => ScreenContext::ReopenPane,
             ScreenInstruction::ListTabs { .. } => ScreenContext::ListTabs,
             ScreenInstruction::GetCurrentTabInfo { .. } => ScreenContext::GetCurrentTabInfo,
@@ -1689,6 +1793,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::SetHiddenBarsNotification(..) => {
                 ScreenContext::SetHiddenBarsNotification
             },
+            ScreenInstruction::SetAgentMailTimings { .. } => ScreenContext::SetAgentMailTimings,
             ScreenInstruction::SetInputGuard { .. } => ScreenContext::SetInputGuard,
             ScreenInstruction::InputGuardSnapshot(..) => ScreenContext::InputGuardSnapshot,
             ScreenInstruction::InputGuardArm(..) => ScreenContext::InputGuardArm,
@@ -2156,6 +2261,56 @@ impl Drop for RowShiftsWhileRendering {
     }
 }
 
+/// fork addition: how a message reaches an OpenCode agent's own server: the pane's shell, under
+/// which `crate::opencode_api` looks for the server, and the session the agent reported.
+#[derive(Debug, Clone)]
+struct OpenCodeRoute {
+    pane_pid: u32,
+    session_id: String,
+}
+
+/// fork addition: a message posted to an OpenCode agent's server, waiting for the answer.
+#[derive(Debug)]
+enum OpenCodeAttempt {
+    /// A new message, not in the mailbox yet. A failed post gives it its first typed try, and
+    /// the sender its answer then.
+    First {
+        terminal_id: u32,
+        expire_s: u64,
+        reply: Option<crossbeam::channel::Sender<zellij_utils::agent_mail::MessageRecord>>,
+        stored: crate::agent_mail::Stored,
+    },
+    /// A held message, still in the mailbox, tried for the pane that now has this id.
+    Held { pane_id: String },
+}
+
+/// The record's `via` for a message posted to an OpenCode agent's server.
+const OPENCODE_VIA: &str = "opencode-api";
+
+/// fork addition: one pane's agent, as the session saw it start. A message to an agent with no
+/// state is held as `starting` until [`zellij_utils::agent_mail::STARTUP_MS`] after `since`, and
+/// refused as `no_state` after it only if the agent never reported a state at all.
+///
+/// The clock starts when the session first sees the agent, and again when the pane's program asks
+/// `OSC 7501 ; ?` (it is starting) or its foreground command changes. A different harness in the
+/// pane is a new agent: its clock starts and its reports are counted afresh.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AgentStart {
+    pub kind: String,
+    pub since: Instant,
+    /// The pane's foreground command at the last look.
+    pub command: Option<Vec<String>>,
+    /// The pane's `OSC 7501` query count at the last look.
+    pub queries: u64,
+    /// The pane's report count when this agent was first seen; one above it means it reported.
+    /// A state the pane already shows at the first look counts as one of this agent's reports.
+    pub reports_before: u64,
+}
+
+pub(crate) struct Screen {
+    /// A Bus for sending and receiving messages with the other threads.
+    pub bus: Bus<ScreenInstruction>,
+    /// An optional maximal amount of panes allowed per [`Tab`] in this [`Screen`] instance.
     max_panes: Option<usize>,
     /// A map between this [`Screen`]'s tabs and their ID/key.
     tabs: BTreeMap<usize, Tab>,
@@ -2355,6 +2510,11 @@ impl Drop for RowShiftsWhileRendering {
     /// What the pty thread last told us each terminal pane is running, keyed by terminal id.
     /// Read only when stamping `PaneInfo`; see `ScreenInstruction::UpdatePaneProcessInfo`.
     pane_process_info: HashMap<u32, PaneProcessInfo>,
+    /// fork addition: terminal_id -> the agent the session saw start in that pane. A message to
+    /// an agent with no state is held as `starting`; see [`AgentStart`].
+    agent_seen_at: HashMap<u32, AgentStart>,
+    /// fork addition: the last agent each terminal pane ran, for a pane whose agent has left.
+    last_agents: LastAgents,
     /// terminal_id -> the command line to type at that pane's first prompt; see
     /// `ScreenInstruction::PrefillPane`.
     pending_prefills: HashMap<u32, String>,
@@ -2365,7 +2525,12 @@ impl Drop for RowShiftsWhileRendering {
     agent_mail: crate::agent_mail::Mailbox,
     /// fork addition: whether the thread that drives `DrainAgentMessages` runs.
     agent_mail_ticking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// fork addition: the guard's quiet window: the config's `agent_message_quiet`, or
+    /// `agent_mail::QUIET_MS`.
     agent_mail_quiet_ms: u64,
+    /// fork addition: how long a new agent has to report a state: the config's
+    /// `agent_startup_grace`, or `agent_mail::STARTUP_MS`.
+    agent_mail_startup_ms: u64,
     /// fork addition: the input guard, shared with the route thread; see `crate::input_guard`.
     input_guards: crate::input_guard::SharedInputGuards,
     /// fork addition: where every client was looking before an agent's call that is still
@@ -2381,6 +2546,11 @@ impl Drop for RowShiftsWhileRendering {
     input_guard_ticking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// fork addition: the guard markers the frames were last drawn with.
     input_guard_markers: HashMap<ClientId, PaneId>,
+    /// fork addition: messages posted to an OpenCode agent's own server whose answer has not come
+    /// back, by id. None of them is typed in while it is here; see `crate::opencode_api`.
+    opencode_in_flight: HashMap<String, OpenCodeAttempt>,
+    /// fork addition: messages whose post to OpenCode failed once; they are typed in from then on.
+    opencode_typed: HashSet<String>,
     /// fork addition: a reopened pane's old handle, waiting for the pane to exist. See
     /// `ScreenInstruction::ExpectReopenedPane`.
     pending_reopen_handles: HashMap<u32, String>,
@@ -2824,15 +2994,20 @@ impl Screen {
             pane_ids_never_created: BTreeSet::new(),
             pane_not_created_reasons: HashMap::new(),
             pane_process_info: HashMap::new(),
+            agent_seen_at: HashMap::new(),
+            last_agents: LastAgents::default(),
             pending_prefills: HashMap::new(),
             closed_panes: ClosedPanes::default(),
             agent_mail: Default::default(),
             agent_mail_ticking: Default::default(),
             agent_mail_quiet_ms: zellij_utils::agent_mail::QUIET_MS,
+            agent_mail_startup_ms: zellij_utils::agent_mail::STARTUP_MS,
             input_guards: Default::default(),
             input_guard_snapshots: HashMap::new(),
             input_guard_ticking: Default::default(),
             input_guard_markers: HashMap::new(),
+            opencode_in_flight: HashMap::new(),
+            opencode_typed: HashSet::new(),
             pending_reopen_handles: HashMap::new(),
             reopen_in_new_tab: HashMap::new(),
             detect_agents: DETECT_AGENTS_DEFAULT,
@@ -6735,6 +6910,7 @@ impl Screen {
             .unwrap_or(true)
     }
 
+    /// The fork's `list-clients --json` reads `rootshell_pane` from here; see `rootshell_pane_of`.
     pub fn set_client_host_terminal_env(
         &mut self,
         client_id: ClientId,
@@ -7463,6 +7639,11 @@ impl Screen {
             self.recently_disconnected_clients.push_back(client_id);
         }
 
+        // fork: the pty thread forgets where this client was, so its next attach is a first look
+        let _ = self
+            .bus
+            .senders
+            .send_to_pty(PtyInstruction::UpdateActivePane(None, client_id));
         self.set_client_dimmed(client_id, false, None);
         self.close_popup_for_client(client_id);
         self.rename_pane_targets.remove(&client_id);
@@ -7937,6 +8118,37 @@ impl Screen {
             pane_info.is_selectable || show_all
         }
 
+        fn create_pane_list_entry(
+            mut pane_info: PaneInfo,
+            tab: &crate::tab::Tab,
+            agent: Option<PaneAgent>,
+            last_agent: Option<PaneLastAgent>,
+            mailbox: &crate::agent_mail::Mailbox,
+        ) -> PaneListEntry {
+            // fork: a CLI row reports focus only for a client that is still connected. A
+            // detached client's remembered focus is not somebody looking at the pane
+            if pane_info.is_focused {
+                let pane_id = if pane_info.is_plugin {
+                    PaneId::Plugin(pane_info.id)
+                } else {
+                    PaneId::Terminal(pane_info.id)
+                };
+                pane_info.is_focused = tab.pane_is_focused_by_connected_client(pane_id);
+            }
+            // the markers are on the pane's own grid, so this is a lookup by id rather than
+            // something `pane_infos_for_tab` could have carried out
+            let (command_state, last_command_exit_code, input_since_prompt) = if pane_info.is_plugin
+            {
+                (None, None, false)
+            } else {
+                tab.get_pane_with_id(PaneId::Terminal(pane_info.id))
+                    .and_then(|pane| {
+                        pane.osc133_command_state().map(|(state, exit_code)| {
+                            (Some(state), exit_code, pane.input_since_prompt())
+                        })
+                    })
+                    .unwrap_or((None, None, false))
+            };
             // fork: a shell that writes no OSC 133 markers still gets a word, from upstream's
             // foreground-process tracker: `running` or `done`, never an exit code. A shell that
             // does write markers keeps the markers' answer, absent included
@@ -7945,6 +8157,188 @@ impl Screen {
             } else {
                 command_state
             };
+            let program_status = if pane_info.is_plugin {
+                None
+            } else {
+                tab.get_pane_with_id(PaneId::Terminal(pane_info.id))
+                    .and_then(|pane| pane.program_status())
+            };
+            // only beside a state: a shell pane somebody typed into has no state to call stale
+            let input_since_state = program_status.is_some()
+                && tab
+                    .get_pane_with_id(PaneId::Terminal(pane_info.id))
+                    .map_or(false, |pane| pane.input_since_state());
+            let queued_messages = if pane_info.is_plugin {
+                0
+            } else {
+                mailbox.held_for(&pane_info.handle)
+            };
+            let prefilled_command = if pane_info.is_plugin {
+                None
+            } else {
+                tab.get_pane_with_id(PaneId::Terminal(pane_info.id))
+                    .and_then(|pane| pane.prefilled_command())
+            };
+            PaneListEntry {
+                pane_info,
+                tab_position: tab.position,
+                tab_name: tab.name.clone(),
+                agent,
+                last_agent,
+                command_state,
+                last_command_exit_code,
+                program_status,
+                input_since_prompt,
+                input_since_state,
+                prefilled_command,
+                queued_messages,
+            }
+        }
+
+        fn sort_panes_by_tab_and_type(pane_entries: &mut [PaneListEntry]) {
+            pane_entries.sort_by_key(|e| (e.tab_position, !e.pane_info.is_plugin, e.pane_info.id));
+        }
+
+        let mut pane_entries = Vec::new();
+
+        for tab in self.tabs.values() {
+            let mut pane_infos = self.pane_infos_for_tab(tab);
+            self.decorate_pane_infos(&mut pane_infos);
+
+            for pane_info in pane_infos {
+                if should_include_pane(&pane_info, show_all) {
+                    let agent = self.agent_in_pane(&pane_info);
+                    // fork: the last agent only for a pane that runs none now
+                    let last_agent =
+                        (self.detect_agents && agent.is_none() && !pane_info.is_plugin)
+                            .then(|| self.last_agents.last_agent(pane_info.id))
+                            .flatten();
+                    pane_entries.push(create_pane_list_entry(
+                        pane_info,
+                        tab,
+                        agent,
+                        last_agent,
+                        &self.agent_mail,
+                    ));
+                }
+            }
+        }
+
+        sort_panes_by_tab_and_type(&mut pane_entries);
+        Ok(pane_entries)
+    }
+
+    /// The coding agent running in a pane, if one is.
+    ///
+    /// Both halves of the answer are already here: the pane's command arrived with the rest of its
+    /// process info, and the harness session-id variables were read by the pty tick - but only for
+    /// a pane whose command had already matched, so a pane running a shell costs one string
+    /// compare and nothing else. A plugin pane has no process and is never an agent.
+    fn agent_in_pane(&self, pane_info: &PaneInfo) -> Option<PaneAgent> {
+        // `detect_agents false` means the question is not asked, not that half of it is skipped.
+        // The pty tick stops reading identity variables; this stops the match that would report a
+        // harness without one, so `list-agents` prints nothing and no pane carries an `agent`
+        if !self.detect_agents {
+            return None;
+        }
+        if pane_info.is_plugin {
+            return None;
+        }
+        let process_info = self.pane_process_info.get(&pane_info.id);
+        let agent_env = process_info
+            .map(|process_info| &process_info.agent_env)
+            .cloned()
+            .unwrap_or_default();
+        // the live argv first, then the command the pane was STARTED with - the second for a pane
+        // the process table has not been asked about yet, since a command pane is only probed once
+        // it produces output and a harness that has printed nothing has no live argv to match.
+        // `list-agents` re-asks which of the two answered, to fill its COMMAND column, so the rule
+        // lives in one place rather than in two that could disagree
+        // and where its session id came from - the pty's own find, the environment, the argv - or
+        // that nothing named it and a restore would offer the agent's picker
+        let live_source = process_info.and_then(|info| info.agent_session_source.as_deref());
+        // the agent's own `OSC 1337` report on this pane beats anything the walk found
+        let osc_session = process_info.and_then(|info| info.osc_agent_session.clone());
+        agent_detect::detect_in_pane(
+            pane_info.pane_command.as_deref(),
+            pane_info.terminal_command.as_deref(),
+            &agent_env,
+        )
+        .map(|(mut agent, command)| {
+            agent.name = if agent.kind == "claude" {
+                process_info.and_then(|info| info.agent_name.clone())
+            } else {
+                None
+            };
+            match osc_session {
+                Some(session_id) => {
+                    agent.agent_id = Some(session_id);
+                    agent_detect::with_session_source(agent, Some("osc"), command)
+                },
+                None => agent_detect::with_session_source(agent, live_source, command),
+            }
+        })
+    }
+
+    /// fork addition: the command a pane was started with, unless it was started as a plain shell.
+    fn pane_started_with(tab: &Tab, pane_id: PaneId) -> Option<RunCommand> {
+        tab.get_pane_with_id(pane_id)
+            .and_then(|pane| match pane.invoked_with() {
+                // a shell opened with a directory of its own still carries it here
+                Some(Run::Command(run)) if !(run.args.is_empty() && run.use_terminal_title) => {
+                    Some(run.clone())
+                },
+                _ => None,
+            })
+    }
+
+    /// fork addition: one look at every terminal pane's agent for [`LastAgents`], on each
+    /// process-info tick. The resume line is the one a reopen of the pane would type.
+    fn note_last_agents(&mut self) {
+        if !self.detect_agents {
+            self.last_agents.clear();
+            return;
+        }
+        let mut readings = vec![];
+        for tab in self.tabs.values() {
+            for info in self.pane_infos_for_tab(tab) {
+                if info.is_plugin {
+                    continue;
+                }
+                let reading = self.agent_in_pane(&info).map(|agent| {
+                    let started_with = Self::pane_started_with(tab, PaneId::Terminal(info.id));
+                    let resumable =
+                        agent.agent_id.is_some() && agent_resume_of_kind(&agent.kind).is_some();
+                    let resume = resumable
+                        .then(|| ClosingPane {
+                            agent: Some((agent.kind.as_str(), agent.agent_id.as_deref())),
+                            live_argv: self
+                                .pane_process_info
+                                .get(&info.id)
+                                .and_then(|process_info| process_info.command.as_deref()),
+                            started_with: started_with
+                                .as_ref()
+                                .map(|run| (run.command.display().to_string(), run.args.clone())),
+                        })
+                        .and_then(|closing| closing.prefill());
+                    AgentReading {
+                        kind: agent.kind,
+                        agent_id: agent.agent_id,
+                        session_source: agent.session_source,
+                        resume,
+                    }
+                });
+                readings.push((info.id, reading));
+            }
+        }
+        let process_info = &self.pane_process_info;
+        self.last_agents
+            .retain_open(|terminal_id| process_info.contains_key(&terminal_id));
+        for (terminal_id, reading) in readings {
+            self.last_agents.observe(terminal_id, reading);
+        }
+    }
+
     /// fork addition: what a reopen needs of each of `pane_ids` that is a live terminal pane,
     /// read before the panes close. See `remember_closed_panes` for the other half.
     ///
@@ -7974,6 +8368,7 @@ impl Screen {
                     continue;
                 }
                 let pane_id = PaneId::Terminal(info.id);
+                let started_with = Self::pane_started_with(tab, pane_id);
                 let process_info = self.pane_process_info.get(&info.id);
                 let agent = self.agent_in_pane(&info);
                 let closing = ClosingPane {
@@ -8065,6 +8460,655 @@ impl Screen {
         Ok(())
     }
 
+    /// fork addition: `send-message`. The message goes in now if the guard passes, is held if the
+    /// agent is busy or a person is typing, and is refused if the pane runs no agent that could
+    /// take it. An `expire_s` of 0 asks for no holding: what would be held is refused instead.
+    ///
+    /// A message for an OpenCode agent whose server can be found goes in through that server
+    /// instead (`crate::opencode_api`); its record is then still `queued` here, and
+    /// [`Screen::send_agent_message_replying`] answers once the post comes back.
+    pub fn send_agent_message(
+        &mut self,
+        terminal_id: u32,
+        text: String,
+        from: String,
+        from_name: Option<String>,
+        from_tab: Option<String>,
+        from_person: Option<String>,
+        reply_to: Option<String>,
+        expire_s: u64,
+        receipt: bool,
+    ) -> zellij_utils::agent_mail::MessageRecord {
+        self.send_agent_message_replying(
+            terminal_id,
+            text,
+            from,
+            from_name,
+            from_tab,
+            from_person,
+            reply_to,
+            expire_s,
+            receipt,
+            None,
+        )
+    }
+
+    /// [`Screen::send_agent_message`], answering on `reply` once the record is final: at once
+    /// for a typed, held or refused message, and when the post comes back for one posted to an
+    /// OpenCode agent's server. Returns the record as it stands now.
+    pub fn send_agent_message_replying(
+        &mut self,
+        terminal_id: u32,
+        text: String,
+        from: String,
+        from_name: Option<String>,
+        from_tab: Option<String>,
+        from_person: Option<String>,
+        reply_to: Option<String>,
+        expire_s: u64,
+        receipt: bool,
+        reply: Option<crossbeam::channel::Sender<zellij_utils::agent_mail::MessageRecord>>,
+    ) -> zellij_utils::agent_mail::MessageRecord {
+        use zellij_utils::agent_mail::{MessageRecord, Status};
+        let now_ms = crate::program_status::now_ms();
+        let pane = self.agent_mail_pane(|info| !info.is_plugin && info.id == terminal_id);
+        // a session's own notice never asks for a receipt, whatever an older client sent
+        let receipt = receipt && !zellij_utils::agent_mail::is_session_sender(&from);
+        let stored = crate::agent_mail::Stored {
+            record: MessageRecord {
+                id: self.agent_mail.new_id(),
+                status: Status::Queued,
+                reason: None,
+                pane_id: format!("terminal_{}", terminal_id),
+                handle: pane
+                    .as_ref()
+                    .map(|(info, _)| info.handle.clone())
+                    .unwrap_or_default(),
+                session: self.session_name.clone(),
+                agent: pane
+                    .as_ref()
+                    .and_then(|(_, agent)| agent.as_ref().map(|a| a.kind.clone())),
+                from,
+                from_name,
+                from_tab,
+                from_person,
+                reply_to,
+                queued_at: now_ms,
+                expires_at: now_ms.saturating_add(expire_s.saturating_mul(1000)),
+                delivered_at: None,
+                via: None,
+            },
+            text,
+            receipt,
+        };
+        if let Some((_, agent)) = &pane {
+            if let Some(route) = self.opencode_route(terminal_id, agent.as_ref(), &stored) {
+                let record = stored.record.clone();
+                self.start_opencode_post(
+                    route,
+                    &stored,
+                    OpenCodeAttempt::First {
+                        terminal_id,
+                        expire_s,
+                        reply,
+                        stored: stored.clone(),
+                    },
+                );
+                return record;
+            }
+        }
+        let record = self.first_typed_attempt(terminal_id, stored, expire_s);
+        if let Some(reply) = reply {
+            let _ = reply.send(record.clone());
+        }
+        record
+    }
+
+    /// The first try of a new message by typing it in: delivered, held, or refused.
+    fn first_typed_attempt(
+        &mut self,
+        terminal_id: u32,
+        mut stored: crate::agent_mail::Stored,
+        expire_s: u64,
+    ) -> zellij_utils::agent_mail::MessageRecord {
+        use zellij_utils::agent_mail::{Decision, Reason, Status};
+        let now_ms = crate::program_status::now_ms();
+        let pane = self.agent_mail_pane(|info| !info.is_plugin && info.id == terminal_id);
+        let decision = match pane {
+            Some((_, agent)) => self.try_deliver_agent_message(terminal_id, agent, &stored),
+            None => Decision::Refuse(Reason::PaneGone),
+        };
+        match decision {
+            Decision::Deliver => {
+                stored.record.status = Status::Delivered;
+                stored.record.delivered_at = Some(now_ms);
+                let record = stored.record.clone();
+                self.agent_mail.remember(stored);
+                record
+            },
+            Decision::Hold(reason) if expire_s > 0 => {
+                stored.record.reason = Some(reason);
+                let record = stored.record.clone();
+                self.agent_mail.hold(stored);
+                self.start_agent_mail_ticker();
+                record
+            },
+            Decision::Hold(reason) | Decision::Refuse(reason) => {
+                stored.record.status = Status::Refused;
+                stored.record.reason = Some(reason);
+                stored.record.expires_at = now_ms;
+                stored.record
+            },
+        }
+    }
+
+    /// fork addition: where to post `stored` for the agent in `terminal_id` instead of typing it:
+    /// the pane's shell pid and the OpenCode session the agent reported over `OSC 1337`. `None`
+    /// for any other agent, an OpenCode agent with no reported session (stock OpenCode, without
+    /// the agent-session plugin), a pane whose pid is unknown, and a message whose post already
+    /// failed once.
+    fn opencode_route(
+        &self,
+        terminal_id: u32,
+        agent: Option<&PaneAgent>,
+        stored: &crate::agent_mail::Stored,
+    ) -> Option<OpenCodeRoute> {
+        let agent = agent.filter(|agent| agent.kind == "opencode")?;
+        if self.opencode_typed.contains(&stored.record.id) {
+            return None;
+        }
+        let session_id = agent
+            .agent_id
+            .clone()
+            .filter(|_| agent.session_source.as_deref() == Some("osc"));
+        let pane_pid = self
+            .pane_process_info
+            .get(&terminal_id)
+            .and_then(|info| info.pid);
+        match (session_id, pane_pid) {
+            (Some(session_id), Some(pane_pid)) => Some(OpenCodeRoute {
+                pane_pid,
+                session_id,
+            }),
+            (session_id, pane_pid) => {
+                log::debug!(
+                    "message {}: typed into the opencode agent in terminal_{}: {}",
+                    stored.record.id,
+                    terminal_id,
+                    if session_id.is_none() {
+                        "it reported no session over OSC 1337"
+                    } else if pane_pid.is_none() {
+                        "the pane's pid is unknown"
+                    } else {
+                        "no route"
+                    }
+                );
+                None
+            },
+        }
+    }
+
+    /// fork addition: posts `stored` to the OpenCode agent's own server on a short-lived thread,
+    /// and keeps `attempt` until the answer comes back as `OpenCodeMessagePosted`. Nothing is
+    /// typed for the message meanwhile. A thread that cannot start is a failed post: the message
+    /// is typed in instead.
+    fn start_opencode_post(
+        &mut self,
+        route: OpenCodeRoute,
+        stored: &crate::agent_mail::Stored,
+        attempt: OpenCodeAttempt,
+    ) {
+        let id = stored.record.id.clone();
+        let body = zellij_utils::agent_mail::opencode_synthetic_at(
+            &stored.record,
+            &stored.text,
+            crate::program_status::now_ms(),
+        );
+        self.opencode_in_flight.insert(id.clone(), attempt);
+        // a unit test drives the answer by hand: it never looks for a real server
+        #[cfg(not(test))]
+        {
+            let senders = self.bus.senders.clone();
+            let thread_id = id.clone();
+            let started = std::thread::Builder::new()
+                .name("opencode_post".to_owned())
+                .spawn(move || {
+                    let outcome =
+                        crate::opencode_api::deliver(route.pane_pid, &route.session_id, &body);
+                    let _ = senders.send_to_screen(ScreenInstruction::OpenCodeMessagePosted {
+                        id: thread_id,
+                        outcome,
+                    });
+                });
+            if let Err(e) = started {
+                self.opencode_message_posted(id, Err(format!("cannot start a thread: {}", e)));
+            }
+        }
+        #[cfg(test)]
+        {
+            let _ = (route.pane_pid, route.session_id, body);
+        }
+    }
+
+    /// fork addition: the answer to a post to an OpenCode agent's server. HTTP 200 delivers the
+    /// message, `via: opencode-api`. Anything else types it in, as if the post had never been
+    /// tried, and every later try of it types too. A message cancelled or expired meanwhile is
+    /// left as it is.
+    pub fn opencode_message_posted(&mut self, id: String, outcome: Result<u16, String>) {
+        use zellij_utils::agent_mail::Status;
+        let now_ms = crate::program_status::now_ms();
+        let Some(attempt) = self.opencode_in_flight.remove(&id) else {
+            return;
+        };
+        if let Err(why) = &outcome {
+            log::debug!(
+                "message {}: the post to opencode failed, typing it in instead: {}",
+                id,
+                why
+            );
+            self.opencode_typed.insert(id.clone());
+        }
+        match (attempt, outcome) {
+            (
+                OpenCodeAttempt::First {
+                    mut stored, reply, ..
+                },
+                Ok(port),
+            ) => {
+                log::info!("message {} posted to opencode on port {}", id, port);
+                stored.record.status = Status::Delivered;
+                stored.record.delivered_at = Some(now_ms);
+                stored.record.via = Some(OPENCODE_VIA.to_owned());
+                let record = stored.record.clone();
+                self.agent_mail.remember(stored);
+                if let Some(reply) = reply {
+                    let _ = reply.send(record);
+                }
+            },
+            (
+                OpenCodeAttempt::First {
+                    terminal_id,
+                    expire_s,
+                    reply,
+                    stored,
+                },
+                Err(_),
+            ) => {
+                let record = self.first_typed_attempt(terminal_id, stored, expire_s);
+                if let Some(reply) = reply {
+                    let _ = reply.send(record);
+                }
+            },
+            (OpenCodeAttempt::Held { pane_id }, Ok(port)) => {
+                if self
+                    .agent_mail
+                    .delivered_via(&id, pane_id, now_ms, OPENCODE_VIA)
+                    .is_some()
+                {
+                    log::info!("message {} posted to opencode on port {}", id, port);
+                    self.send_delivery_receipt(&id);
+                } else {
+                    log::info!(
+                        "message {} posted to opencode on port {} after it was settled here",
+                        id,
+                        port
+                    );
+                }
+            },
+            (OpenCodeAttempt::Held { .. }, Err(_)) => {
+                let Some(stored) = self
+                    .agent_mail
+                    .held()
+                    .iter()
+                    .find(|stored| stored.record.id == id)
+                    .cloned()
+                else {
+                    // cancelled or expired while the post ran: it is not typed in
+                    return;
+                };
+                self.retry_held_message(stored, now_ms);
+            },
+        }
+        if self.agent_mail.is_empty() {
+            self.opencode_typed.clear();
+        }
+    }
+
+    /// fork addition: remember when each pane's agent started, and forget panes that no longer
+    /// run one. See [`AgentStart`] for what starts the clock again.
+    fn note_agent_starts(&mut self, now: Instant) {
+        let kinds: Vec<(u32, String)> = self
+            .tabs
+            .values()
+            .flat_map(|tab| self.pane_infos_for_tab(tab))
+            .filter(|info| !info.is_plugin)
+            .filter_map(|info| Some((info.id, self.agent_in_pane(&info)?.kind)))
+            .collect();
+        let live: HashSet<u32> = kinds.iter().map(|(terminal_id, _)| *terminal_id).collect();
+        self.agent_seen_at
+            .retain(|terminal_id, _| live.contains(terminal_id));
+        for (terminal_id, kind) in kinds {
+            self.agent_start(terminal_id, &kind, now);
+        }
+    }
+
+    /// fork addition: how long `terminal_id` has run `kind` in its current start, and whether it
+    /// ever reported a state, starting or restarting the clock at this look as [`AgentStart`]
+    /// says.
+    fn agent_start(&mut self, terminal_id: u32, kind: &str, now: Instant) -> (u64, bool) {
+        let (reports, queries, shows_state) = self
+            .tabs
+            .values()
+            .find_map(|tab| tab.get_pane_with_id(PaneId::Terminal(terminal_id)))
+            .and_then(|pane| pane.agent_prompt(now))
+            .map_or((0, 0, false), |prompt| {
+                (
+                    prompt.reports,
+                    prompt.queries,
+                    prompt.program_status.is_some(),
+                )
+            });
+        let command = self
+            .pane_process_info
+            .get(&terminal_id)
+            .and_then(|info| info.command.clone());
+        let fresh = AgentStart {
+            kind: kind.to_owned(),
+            since: now,
+            command: command.clone(),
+            queries,
+            reports_before: reports,
+        };
+        let entry = self.agent_seen_at.entry(terminal_id).or_insert_with(|| {
+            // an agent that reported before the session first looked: its state counts as
+            // its report
+            let reports_before = if shows_state {
+                reports.saturating_sub(1)
+            } else {
+                reports
+            };
+            AgentStart {
+                reports_before,
+                ..fresh.clone()
+            }
+        });
+        if entry.kind != kind {
+            *entry = fresh;
+        } else if entry.queries != queries || entry.command != command {
+            // the program is starting again: a new query, or a new foreground process
+            entry.since = now;
+            entry.queries = queries;
+            entry.command = command;
+        }
+        (
+            now.saturating_duration_since(entry.since).as_millis() as u64,
+            reports > entry.reports_before,
+        )
+    }
+
+    /// fork addition: the held messages, tried again in the order they came; the overdue ones
+    /// expire. One message per pane per round: a delivered one leaves the agent's prompt
+    /// submitted, and the next waits for the turn it starts to end. A message being posted to an
+    /// OpenCode agent's server is neither tried nor expired, and holds back the pane's others.
+    pub fn drain_agent_messages(&mut self) {
+        let now_ms = crate::program_status::now_ms();
+        let in_flight: HashSet<String> = self.opencode_in_flight.keys().cloned().collect();
+        for id in self
+            .agent_mail
+            .expire_except(now_ms, |id| in_flight.contains(id))
+        {
+            self.notify_expired_sender(&id);
+        }
+        let held: Vec<crate::agent_mail::Stored> = self.agent_mail.held().to_vec();
+        let mut tried = HashSet::new();
+        for stored in held {
+            if !tried.insert(stored.record.handle.clone()) {
+                continue;
+            }
+            if in_flight.contains(&stored.record.id) {
+                continue;
+            }
+            self.retry_held_message(stored, now_ms);
+        }
+        if self.agent_mail.is_empty() {
+            self.agent_mail_ticking
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.opencode_typed.clear();
+        }
+    }
+
+    /// fork addition: one more try of a held message: posted to an OpenCode agent's server when
+    /// one can be found, typed in otherwise.
+    fn retry_held_message(&mut self, stored: crate::agent_mail::Stored, now_ms: u64) {
+        use zellij_utils::agent_mail::{Decision, Reason};
+        let handle = stored.record.handle.clone();
+        let pane = self.agent_mail_pane(|info| !info.is_plugin && info.handle == handle);
+        let Some((info, agent)) = pane else {
+            // a pane a restore is bringing back gets its handle again: wait for it
+            self.agent_mail
+                .set_reason(&stored.record.id, Reason::PaneGone, None);
+            return;
+        };
+        let pane_id = format!("terminal_{}", info.id);
+        if let Some(route) = self.opencode_route(info.id, agent.as_ref(), &stored) {
+            self.start_opencode_post(route, &stored, OpenCodeAttempt::Held { pane_id });
+            return;
+        }
+        match self.try_deliver_agent_message(info.id, agent, &stored) {
+            Decision::Deliver => {
+                self.agent_mail
+                    .delivered(&stored.record.id, pane_id, now_ms);
+                self.send_delivery_receipt(&stored.record.id);
+            },
+            Decision::Refuse(Reason::NoState) => {
+                // the agent outlived its startup window without a word: it never will say
+                // it is idle, so holding the message to its expiry helps nobody
+                self.agent_mail
+                    .set_reason(&stored.record.id, Reason::NoState, Some(pane_id));
+                self.agent_mail.settle(
+                    &stored.record.id,
+                    zellij_utils::agent_mail::Status::Refused,
+                    now_ms,
+                );
+            },
+            Decision::Hold(reason) | Decision::Refuse(reason) => {
+                // a pane whose agent went away keeps the message until it expires: the agent
+                // may be started again under the same handle
+                self.agent_mail
+                    .set_reason(&stored.record.id, reason, Some(pane_id));
+            },
+        }
+    }
+
+    /// fork addition: tells the sender of message `id`, which just expired, that it never went
+    /// in; see `agent_mail::expiry_notice`. A sender that is an agent's pane in this session gets
+    /// the notice from this session, as a message like any other. A sender in another session, on
+    /// this machine or another, gets it through `send-message` run on a short-lived thread
+    /// (`agent_mail::send_notice_elsewhere`): one try, never retried.
+    fn notify_expired_sender(&mut self, id: &str) {
+        let Some(record) = self.agent_mail.get(id).map(|stored| stored.record.clone()) else {
+            return;
+        };
+        let host = zellij_utils::shared::short_hostname();
+        let Some(notice) =
+            zellij_utils::agent_mail::expiry_notice(&record, host, &self.session_name)
+        else {
+            return;
+        };
+        self.tell_sender(id, &record.from, notice, "expired");
+    }
+
+    /// fork addition: sends the receipt for message `id`, which was held and just delivered, when
+    /// its sender asked for one (`send-message --receipt`); see `agent_mail::delivery_receipt`.
+    /// Called only from the paths that deliver a HELD message: a message delivered at its first
+    /// try gets no receipt, since its send already answered `delivered`.
+    fn send_delivery_receipt(&mut self, id: &str) {
+        let Some(stored) = self.agent_mail.get(id).filter(|stored| stored.receipt) else {
+            return;
+        };
+        let record = stored.record.clone();
+        let host = zellij_utils::shared::short_hostname();
+        let Some(receipt) =
+            zellij_utils::agent_mail::delivery_receipt(&record, host, &self.session_name)
+        else {
+            return;
+        };
+        self.tell_sender(id, &record.from, receipt, "delivered");
+    }
+
+    /// fork addition: hands `notice` about message `id` to its sender `from`: from this session
+    /// when the sender is an agent's pane here, through `send-message` otherwise. `what` names the
+    /// event in the log.
+    fn tell_sender(
+        &mut self,
+        id: &str,
+        from: &str,
+        notice: zellij_utils::agent_mail::Notice,
+        what: &str,
+    ) {
+        use zellij_utils::agent_mail::NoticeTo;
+        let NoticeTo::Here { handle } = &notice.to else {
+            crate::agent_mail::send_notice_elsewhere(id, &notice, what);
+            return;
+        };
+        let sender = self.agent_mail_pane(|info| !info.is_plugin && &info.handle == handle);
+        let Some((info, Some(_))) = sender else {
+            log::info!(
+                "message {} {}; its sender {} runs no agent here to tell",
+                id,
+                what,
+                from
+            );
+            return;
+        };
+        self.send_agent_message(
+            info.id,
+            notice.text,
+            notice.from,
+            Some(zellij_utils::agent_mail::SESSION_SENDER.to_owned()),
+            None,
+            None,
+            None,
+            zellij_utils::agent_mail::DEFAULT_EXPIRE_S,
+            false,
+        );
+    }
+
+    /// fork addition: the guard and the write, in one step on this thread. A key a person presses
+    /// is handled on this same thread, so none can be read between the look and the paste; one
+    /// pressed after it is queued behind the Enter by the pty writer.
+    fn try_deliver_agent_message(
+        &mut self,
+        terminal_id: u32,
+        agent: Option<PaneAgent>,
+        stored: &crate::agent_mail::Stored,
+    ) -> zellij_utils::agent_mail::Decision {
+        use zellij_utils::agent_mail::{self, Decision, GuardFacts};
+        let now = std::time::Instant::now();
+        let start = agent
+            .as_ref()
+            .map(|agent| self.agent_start(terminal_id, &agent.kind, now));
+        let prompt = self
+            .tabs
+            .values()
+            .find_map(|tab| tab.get_pane_with_id(PaneId::Terminal(terminal_id)))
+            .and_then(|pane| pane.agent_prompt(now));
+        // a message this session just typed in is the agent's turn, until it reports one
+        let state = if prompt.as_ref().is_some_and(|prompt| prompt.message_pending) {
+            Some("working".to_owned())
+        } else {
+            prompt
+                .as_ref()
+                .and_then(|prompt| prompt.program_status.as_ref())
+                .map(|status| status.state.clone())
+        };
+        // Claude's own record says whether its main loop takes input, which its report does not
+        // while background work runs. A message just typed in is the agent's turn whatever the
+        // record says yet.
+        let harness_free = if prompt.as_ref().is_some_and(|prompt| prompt.message_pending) {
+            None
+        } else {
+            agent
+                .as_ref()
+                .filter(|agent| agent.kind == "claude")
+                .and_then(|_| self.pane_process_info.get(&terminal_id))
+                .and_then(|info| info.claude_record.as_ref())
+                .and_then(|(pid, dir)| crate::resurrect_hints::claude_record_status(dir, *pid))
+                .and_then(|status| agent_mail::claude_status_free(&status))
+        };
+        let facts = GuardFacts {
+            agent_kind: agent.as_ref().map(|agent| agent.kind.as_str()),
+            state: state.as_deref(),
+            agent_age_ms: start.map(|(age_ms, _)| age_ms),
+            reported_before: start.is_some_and(|(_, reported)| reported),
+            draft_pending: prompt.as_ref().is_some_and(|prompt| prompt.draft_pending),
+            since_input_ms: prompt
+                .as_ref()
+                .and_then(|prompt| prompt.since_input)
+                .map(|since| since.as_millis() as u64),
+            quiet_ms: self.agent_mail_quiet_ms,
+            startup_ms: self.agent_mail_startup_ms,
+            harness_free,
+            // a message just typed in is the agent's turn, whatever the hooks said before it
+            turn_ended: prompt
+                .as_ref()
+                .filter(|prompt| !prompt.message_pending)
+                .and_then(|prompt| prompt.turn_ended),
+        };
+        let decision = agent_mail::guard(&facts);
+        if decision != Decision::Deliver {
+            return decision;
+        }
+        let mut paste = b"\x1b[200~".to_vec();
+        let now_ms = crate::program_status::now_ms();
+        paste.extend_from_slice(
+            agent_mail::pasted_at(&stored.record, &stored.text, now_ms).as_bytes(),
+        );
+        paste.extend_from_slice(b"\x1b[201~");
+        let sent = self
+            .bus
+            .senders
+            .send_to_pty_writer(PtyWriteInstruction::Write(paste, terminal_id, None))
+            .and_then(|_| {
+                self.bus
+                    .senders
+                    .send_to_pty_writer(PtyWriteInstruction::WriteNotBefore(
+                        b"\r".to_vec(),
+                        terminal_id,
+                        now + crate::agent_mail::ENTER_DELAY,
+                    ))
+            });
+        if let Err(e) = sent {
+            log::error!("could not type message {}: {}", stored.record.id, e);
+            return Decision::Hold(agent_mail::Reason::Working);
+        }
+        if let Some(pane) = self
+            .tabs
+            .values_mut()
+            .find_map(|tab| tab.get_pane_with_id_mut(PaneId::Terminal(terminal_id)))
+        {
+            pane.note_message_delivered(now);
+        }
+        Decision::Deliver
+    }
+
+    /// fork addition: the first pane `matches` picks, and the agent in it.
+    fn agent_mail_pane(
+        &self,
+        matches: impl Fn(&PaneInfo) -> bool,
+    ) -> Option<(PaneInfo, Option<PaneAgent>)> {
+        self.tabs
+            .values()
+            .flat_map(|tab| self.pane_infos_for_tab(tab))
+            .find(|info| matches(info))
+            .map(|info| {
+                let agent = self.agent_in_pane(&info);
+                (info, agent)
+            })
+    }
+
+    /// fork addition: a thread that asks for `DrainAgentMessages` once a second, for as long as
+    /// any message is held. Started again by the next held message once it stops.
     /// fork addition: where every attached client is looking, for the input guard.
     fn input_guard_spots(&self) -> HashMap<ClientId, crate::input_guard::Spot> {
         let clients: Vec<ClientId> = self.connected_clients.borrow().keys().copied().collect();
@@ -8251,6 +9295,32 @@ impl Screen {
             });
         if started.is_err() {
             self.input_guard_ticking.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn start_agent_mail_ticker(&self) {
+        use std::sync::atomic::Ordering;
+        if self.agent_mail_ticking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let ticking = self.agent_mail_ticking.clone();
+        let senders = self.bus.senders.clone();
+        let started = std::thread::Builder::new()
+            .name("agent_mail".to_owned())
+            .spawn(move || {
+                while ticking.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    if senders
+                        .send_to_screen(ScreenInstruction::DrainAgentMessages)
+                        .is_err()
+                    {
+                        ticking.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            });
+        if started.is_err() {
+            self.agent_mail_ticking.store(false, Ordering::SeqCst);
         }
     }
 
@@ -12397,6 +13467,25 @@ pub(crate) fn screen_thread_main(
         stacked_pane_list,
         stacked_pane_list_orientation,
         default_editor,
+        default_floating_size,
+        input_while_scrolled,
+        command_pane_on_clean_exit,
+        web_clients_allowed,
+        web_sharing,
+        advanced_mouse_actions,
+        osc133_command_selection,
+        word_separators,
+        mouse_scroll_resize,
+        scroll_mode_sync,
+        mouse_hover_effects,
+        mouse_hover_tips,
+        visual_bell,
+        bell_clear_delay_ms,
+        focus_follows_mouse,
+        mouse_click_through,
+        web_server_ip,
+        web_server_port,
+        nested_session_handling,
         session_id,
     );
     screen.default_keybinds = default_keybinds;
@@ -12416,6 +13505,18 @@ pub(crate) fn screen_thread_main(
     }
     screen.default_context_menu_config = config.context_menu.clone();
     screen.default_mousebinds = config.mousebinds.clone();
+    screen.configured_default_shell = configured_default_shell;
+    screen.update_context_menu_enabled(config_options.context_menu_enabled.unwrap_or(true));
+    // fork addition: the messages an earlier server held for this session's agents
+    screen.agent_mail = crate::agent_mail::Mailbox::open(
+        zellij_utils::consts::ZELLIJ_STATE_DIR
+            .join("messages")
+            .join(&screen.session_name),
+        crate::program_status::now_ms(),
+    );
+    if !screen.agent_mail.is_empty() {
+        screen.start_agent_mail_ticker();
+    }
     screen.host_theme_dark_styling = host_theme_dark_styling;
     screen.host_theme_light_styling = host_theme_light_styling;
     screen.paste_buffer_read_enabled = dangerously_enable_paste_buffer_read;
@@ -12432,6 +13533,12 @@ pub(crate) fn screen_thread_main(
     screen.hidden_bars_notification = config_options.hidden_bars_notification.unwrap_or(true);
     crate::ui::pane_contents_and_ui::set_frame_handle_shown(
         config_options.pane_frame_handle.unwrap_or(true),
+    );
+    screen.agent_mail_quiet_ms = zellij_utils::agent_mail::configured_quiet_ms(
+        config_options.agent_message_quiet.as_deref(),
+    );
+    screen.agent_mail_startup_ms = zellij_utils::agent_mail::configured_startup_ms(
+        config_options.agent_startup_grace.as_deref(),
     );
     screen.mode_hints_when_bars_hidden = config_options.mode_hints_when_bars_hidden.unwrap_or(true);
     screen.set_host_notification_protocol(host_notification_protocol);
@@ -12524,6 +13631,8 @@ pub(crate) fn screen_thread_main(
             } => {
                 screen.pane_process_info = process_info;
                 screen.detect_agents = detect_agents;
+                screen.note_agent_starts(Instant::now());
+                screen.note_last_agents();
                 // an agent's identity comes from here, so a watch looks at once
                 screen.look_for_session_events(true);
                 let names: Vec<_> = screen
@@ -13578,16 +14687,25 @@ pub(crate) fn screen_thread_main(
                 text,
                 from,
                 from_name,
+                from_tab,
+                from_person,
                 reply_to,
                 expire_s,
+                receipt,
                 response_channel,
             } => {
+                // answered here, or once a post to an OpenCode agent's server comes back
+                screen.send_agent_message_replying(
                     terminal_id,
                     text,
                     from,
                     from_name,
+                    from_tab,
+                    from_person,
                     reply_to,
                     expire_s,
+                    receipt,
+                    Some(response_channel),
                 );
             },
             ScreenInstruction::AgentMessageStatus {
@@ -13603,8 +14721,24 @@ pub(crate) fn screen_thread_main(
                 };
                 let _ = response_channel.send(records);
             },
+            ScreenInstruction::AgentMessageShow {
+                id,
+                response_channel,
+            } => {
+                let _ = response_channel.send(screen.agent_mail.get(&id).cloned());
+            },
+            ScreenInstruction::AgentMessageCancel {
+                id,
+                response_channel,
+            } => {
+                let now_ms = crate::program_status::now_ms();
+                let _ = response_channel.send(screen.agent_mail.cancel(&id, now_ms));
+            },
             ScreenInstruction::DrainAgentMessages => {
                 screen.drain_agent_messages();
+            },
+            ScreenInstruction::OpenCodeMessagePosted { id, outcome } => {
+                screen.opencode_message_posted(id, outcome);
             },
             ScreenInstruction::ExpectReopenedPane {
                 terminal_id,
@@ -14696,12 +15830,24 @@ pub(crate) fn screen_thread_main(
 
                 screen.render(None)?;
             },
-            ScreenInstruction::GoToTab(
-                tab_index,
-                client_id,
-                _completion_tx, // the action ends here, dropping this will release anything
-                                // waiting for it
-            ) => {
+            ScreenInstruction::GoToTab(tab_index, client_id, mut completion_tx) => {
+                // fork: a position nothing sits at is a miss, not a silent no-op: the report below
+                // would otherwise name the tab the client never left, and with nobody attached the
+                // switch would be queued for a tab that is never coming. `go-to-tab-name` refuses
+                // in both states already.
+                //
+                // Only asked once the tab list has settled - a pending tab may still be about to
+                // take that position, which is the same reason the switch itself waits for it
+                if pending_tab_ids.is_empty()
+                    && screen
+                        .get_tab_id_at_position(tab_index.saturating_sub(1) as usize)
+                        .is_none()
+                {
+                    if let Some(c) = completion_tx.as_mut() {
+                        c.set_error_message(format!("No tab at position {}", tab_index));
+                    }
+                    continue;
+                }
                 let client_id_to_switch = match client_id {
                     None => None,
                     Some(client_id) if screen.active_tab_ids.contains_key(&client_id) => {
@@ -17291,7 +18437,22 @@ pub(crate) fn screen_thread_main(
                 let _ = screen.render(None);
                 screen.log_and_report_session_state().non_fatal();
             },
-            ScreenInstruction::TogglePaneBorderless(pane_id, _completion_tx) => {
+            ScreenInstruction::TogglePaneBorderless(pane_id, mut completion_tx) => {
+                // an id no live pane answers to is a miss, not a silent no-op - the same answer
+                // `toggle-pane-pinned` and `toggle-pane-embed-or-floating` give
+                if !screen
+                    .tabs
+                    .values()
+                    .any(|tab| tab.has_pane_with_pid(&pane_id))
+                {
+                    if let Some(c) = completion_tx.as_mut() {
+                        c.set_error_message(format!(
+                            "No pane answers to '{}'",
+                            screen.pane_summary(pane_id)
+                        ));
+                    }
+                    continue;
+                }
                 screen.toggle_pane_borderless(pane_id);
                 let _ = screen.render(None);
             },
@@ -17576,6 +18737,13 @@ pub(crate) fn screen_thread_main(
             },
             ScreenInstruction::PersonWrite(..) => {
                 // turned into a `WriteCharacter` or handled where it is received
+            },
+            ScreenInstruction::SetAgentMailTimings {
+                quiet_ms,
+                startup_ms,
+            } => {
+                screen.agent_mail_quiet_ms = quiet_ms;
+                screen.agent_mail_startup_ms = startup_ms;
             },
             ScreenInstruction::SetModeHintsWhenBarsHidden(enabled) => {
                 screen.mode_hints_when_bars_hidden = enabled;
@@ -18275,9 +19443,25 @@ pub(crate) fn screen_thread_main(
                 }
                 screen.render(None)?;
             },
-            ScreenInstruction::EditScrollbackWithPaneId(pane_id, ansi, completion_tx) => {
+            ScreenInstruction::EditScrollbackWithPaneId(pane_id, ansi, mut completion_tx) => {
+                // asked before the loop, because the loop hands the notification to the tab that
+                // takes the pane. An id no live pane answers to is the same miss every other pane
+                // target reports; silence here reads as a scrollback editor that opened
+                if !screen
+                    .tabs
+                    .values()
+                    .any(|tab| tab.has_pane_with_pid(&pane_id))
+                {
+                    log::error!("Pane with id {:?} not found", pane_id);
+                    if let Some(c) = completion_tx.as_mut() {
+                        c.set_error_message(format!(
+                            "No pane answers to '{}'",
+                            screen.pane_summary(pane_id)
+                        ));
+                    }
+                    continue;
+                }
                 let all_tabs = screen.get_tabs_mut();
-                let mut found = false;
                 for tab in all_tabs.values_mut() {
                     if tab.has_pane_with_pid(&pane_id) {
                         if ansi {
@@ -18287,12 +19471,8 @@ pub(crate) fn screen_thread_main(
                             tab.edit_scrollback_for_pane_with_id(pane_id, completion_tx)
                                 .non_fatal();
                         }
-                        found = true;
                         break;
                     }
-                }
-                if !found {
-                    log::error!("Pane with id {:?} not found", pane_id);
                 }
                 screen.render(None)?;
             },

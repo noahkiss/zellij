@@ -250,6 +250,10 @@ context_menu {
 //
 // pane_frames true
 
+// Show the live agent name before the pane title.
+// Defaults to false; Claude Code names are available.
+// pane_frame_agent_name false
+
 // Whether the pane frame shows the pane's handle (sunny-otter) at the right of its title row
 // false gives the title the room in narrow panes; the handle still names the pane everywhere else
 // (list-panes, zellij mcp, --pane). A reload applies it
@@ -763,6 +767,26 @@ context_menu {
 // Default: drop nothing
 //
 // pane_env_drop "FPATH"
+
+// How long a message to a busy coding agent waits before it expires, when its sender gives no
+// Read on the receiving machine. Seconds, a number with s, m, h or d, or "never"
+// Default: 30 minutes
+//
+// agent_message_expire "4h"
+
+// How long a new coding agent has to report its first state before a message to it is refused as
+// no_state, rather than held as starting. Read by the session; a reload applies it
+// A span from 5s to 10m, such as "90s" or "2m"
+// Default: 60 seconds
+//
+// agent_startup_grace "90s"
+
+// How long a coding agent's pane must have had no key before a message goes in. "0" drops this
+// check; unsent text in the agent's prompt still holds a message. Read by the session; a reload
+// applies it. A span up to 60s, such as "10s" or "750ms"
+// Default: 5 seconds
+//
+// agent_message_quiet "10s"
 
 // Extra directives for the init-system unit `zellij session enable` writes
 // A generated unit cannot know the local facts - that this session must start after some other

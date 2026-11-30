@@ -39,6 +39,20 @@ struct PendingCard {
     deadline: Instant,
 }
 
+/// fork: one focus move to `folder`, counted as use of its project. The markers are read from
+/// the config each time, so an edit applies without a restart; moves to one project within a
+/// minute count once (`project_usage::FOCUS_COALESCE_MS`).
+fn count_project_focus(folder: &std::path::Path) {
+    let Some(project) = zellij_utils::project_usage::markers().project_of(folder) else {
+        return;
+    };
+    if let Err(e) =
+        zellij_utils::project_usage::record(&project.name, zellij_utils::project_usage::Use::Focus)
+    {
+        log::warn!("Could not count a focus on project {}: {}", project.name, e);
+    }
+}
+
 pub fn startup_card_should_open(
     rule: StartupCard,
     needs_you: usize,
@@ -88,6 +102,11 @@ pub enum SessionSuggestionsJob {
     FocusedPaneContext {
         folder: Option<PathBuf>,
         trigger: ContextTrigger,
+    },
+    /// fork: a client moved its focus to a pane in `folder`: one use of its project
+    /// (`zellij_utils::project_usage`).
+    ProjectFocus {
+        folder: PathBuf,
     },
     ClientCountChanged(usize),
     Activity,
@@ -400,6 +419,7 @@ impl SessionSuggestionsService {
             SessionSuggestionsJob::FocusedPaneContext { folder, trigger } => {
                 self.focused_pane_context(folder, trigger)
             },
+            SessionSuggestionsJob::ProjectFocus { folder } => count_project_focus(&folder),
             SessionSuggestionsJob::ClientCountChanged(count) => {
                 let previous = self.attached_clients;
                 self.attached_clients = count;

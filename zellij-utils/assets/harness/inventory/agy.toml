@@ -1,0 +1,55 @@
+schema_version = 1
+harness = "agy"
+
+[[facts]]
+key = "process_names"
+value = "agy; antigravity"
+source = "https://formulae.brew.sh/api/cask/antigravity-cli.json"
+revision = "retrieved-2026-11-29"
+verified = true
+notes = "The cask's command_wrapper installs agy, which runs an executable named antigravity. A direct install is the agy binary itself."
+
+[[facts]]
+key = "session_store"
+value = "~/.gemini/antigravity-cli/conversations/<conversation-id>.db, with -wal and -shm siblings; the process holds presence/<conversation-id>.lock open for the conversation it is in"
+source = "agy 1.5.20, observed: /proc/<pid>/fd of a signed-in agy"
+revision = "observed-2026-11-29"
+verified = true
+notes = "The lock is taken at start-up on --conversation, on the first message otherwise; /new and the in-app /resume swap it. The .db closes about a minute after the conversation goes idle, so it names no live conversation."
+
+[[facts]]
+key = "transcript_path"
+value = "~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl"
+source = "https://antigravity.google/docs/hooks.md"
+revision = "retrieved-2026-11-29"
+verified = true
+
+[[facts]]
+key = "transcript_format"
+value = "JSONL; format undocumented"
+source = "https://antigravity.google/docs/hooks.md"
+revision = "retrieved-2026-11-29"
+verified = false
+notes = "The hooks doc names the file and its path, not its entries."
+
+[[facts]]
+key = "resume_command"
+value = "agy --conversation <conversation-id>; -r and --resume are aliases from 1.5.16"
+source = "https://antigravity.google/docs/cli/reference.md"
+revision = "retrieved-2026-11-29"
+verified = true
+notes = "-c/--continue resumes the newest conversation. A bare --resume is a usage error; the picker is the in-app /resume."
+
+[[facts]]
+key = "osc7501"
+value = "Native state reporting once the terminal answers the support check; AGY_CLI_OSC7501=off|on overrides it. It reports app=antigravity."
+source = "https://antigravity.google/docs/changelog.md"
+revision = "retrieved-2026-11-29"
+verified = true
+
+[[facts]]
+key = "hooks"
+value = "~/.gemini/config/hooks.json, keyed by hook name; SessionStart, PreToolUse, PostToolUse, PreInvocation, PostInvocation and Stop. No session-end event. The JSON on stdin carries conversationId and transcriptPath; stdout must be a JSON object."
+source = "https://antigravity.google/docs/hooks.md"
+revision = "retrieved-2026-11-29"
+verified = true

@@ -13,6 +13,7 @@
 //! For a command this build has no session words for, the observed command line is the ground
 //! truth and is never replaced. A hint only ADDS arguments, and adds nothing when the observed
 //! arguments already say how to resume. For a harness this build knows - `claude`, `codex`,
+//! `opencode`, `pi`, `agy` - the recorded command is the bare resume instead: argv0 and the hint's
 //! words, nothing else. A launch prompt kept in the argv would be sent again as a new turn on
 //! Enter. The variable is a detector, not a source: it says the pane really is running that tool.
 //! Its value reaches the recorded command only through an explicit `{}` in `resume_args`.
@@ -94,6 +95,7 @@ impl ResurrectCommandHint {
     /// The whole argument list to record for a pane running `command`, or `None` to leave the
     /// pane as it was.
     ///
+    /// For a harness this build knows - `claude`, `codex`, `opencode`, `pi`, `agy` - the hint's words
     /// REPLACE the whole observed argv: the pane is recorded as the bare resume, argv0 and the
     /// hint's words. Launch flags and a positional prompt are dropped with the old session words;
     /// a kept prompt is sent again as a new turn when Enter re-runs the pane. For any other
@@ -237,6 +239,7 @@ pub enum SessionValue {
 /// directory is wrong whenever two panes share that directory: both come back holding the same
 /// session. A pane whose own session is known resumes it by id; one whose session is not known
 /// opens the agent's picker and lets a person choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentResume {
     /// The harness, as [`crate::agent_detect::AgentHarness::kind`] names it.
     pub kind: &'static str,
@@ -288,9 +291,13 @@ impl SessionSource {
     }
 }
 
+/// The session words of every harness [`crate::agent_detect::BUILTIN_HARNESSES`] knows, from each CLI's
 /// own `--help` (`opencode` from its published CLI reference).
 ///
 /// The pickers: `claude --resume` with no value, `codex resume` with no id, `pi --resume`.
+/// `opencode` and `agy` have no picker flag and come back as the bare command: `agy --resume`
+/// with no id is a usage error, and its picker is the in-app `/resume`.
+pub const BUILTIN_AGENT_RESUMES: &[AgentResume] = &[
     AgentResume {
         kind: "claude",
         picker_args: &["--resume"],
@@ -347,6 +354,19 @@ impl SessionSource {
         ],
         id_words: &["--session", "--session-id"],
     },
+    AgentResume {
+        kind: "agy",
+        picker_args: &[],
+        session_args: &["--conversation", HINT_PLACEHOLDER],
+        session_words: &[
+            ("--continue", SessionValue::None),
+            ("-c", SessionValue::None),
+            ("--conversation", SessionValue::Required),
+            ("--resume", SessionValue::Required),
+            ("-r", SessionValue::Required),
+        ],
+        id_words: &["--conversation", "--resume", "-r"],
+    },
 ];
 
 /// The resume table entry for the harness `command` runs, if this build knows one.
@@ -355,7 +375,13 @@ fn agent_resume_for(command: &str) -> Option<&'static AgentResume> {
     agent_resume_of_kind(harness.kind)
 }
 
+/// The resume table entry for the harness `kind`, if this process knows one: the built-in rows
+/// with the config's `harness` blocks applied ([`crate::harness_config`]).
 pub fn agent_resume_of_kind(kind: &str) -> Option<&'static AgentResume> {
+    crate::harness_config::table()
+        .resumes
+        .iter()
+        .find(|resume| resume.kind == kind)
 }
 
 /// The launch flags of `observed_args` that the resume line of `command` keeps: the harness's
@@ -435,6 +461,8 @@ pub fn builtin_resume_args(command: &str, observed_args: &[String]) -> Option<Ve
 }
 
 /// The bare resume of `session_id` for the harness `command` runs: `claude --resume <id>`,
+/// `codex resume <id>`, `opencode --session <id>`, `pi --session <id>`, `agy --conversation <id>`.
+/// `None` when `command` is
 /// not a harness this build knows.
 ///
 /// The argv names the session the process STARTED with, or none. `/clear`, `/resume` and a new
@@ -665,6 +693,7 @@ mod tests {
 
     #[test]
     fn only_known_agents_and_hinted_commands_are_resurrectable() {
+        for agent in ["claude", "/opt/homebrew/bin/codex", "opencode", "pi", "agy"] {
             assert!(is_resurrectable_agent(agent, None), "{}", agent);
         }
         for other in [
@@ -699,6 +728,7 @@ mod tests {
             builtin_resume_args("opencode", &args(&["--model", "m"])),
             Some(Vec::new())
         );
+        for command in ["claude", "pi", "opencode", "codex", "agy"] {
             let recorded = builtin_resume_args(command, &[]).unwrap();
             assert!(
                 !recorded
@@ -770,6 +800,42 @@ mod tests {
             Some(args(&["--session", "ses_1"]))
         );
         assert_eq!(builtin_resume_args("htop", &[]), None);
+    }
+
+    /// agy takes `--conversation <id>`, with `-r` and `--resume` as aliases; `-c` is the latest
+    /// conversation in the directory. Bare `agy --resume` is a usage error, so with no id the pane
+    /// gets the bare command.
+    #[test]
+    fn agy_resumes_by_conversation_and_falls_back_to_the_bare_command() {
+        let id = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+        assert_eq!(
+            args_for_session("agy", id),
+            Some(args(&["--conversation", id]))
+        );
+        assert_eq!(
+            args_for_session("/opt/homebrew/bin/antigravity", id),
+            Some(args(&["--conversation", id]))
+        );
+        for word in ["--conversation", "--resume", "-r"] {
+            let observed = args(&["--dangerously-skip-permissions", word, id]);
+            assert_eq!(argv_session_id("agy", &observed).as_deref(), Some(id));
+            assert_eq!(
+                builtin_resume_args("agy", &observed),
+                Some(args(&["--conversation", id]))
+            );
+        }
+        assert_eq!(
+            argv_session_id("agy", &args(&[&format!("--conversation={}", id)])).as_deref(),
+            Some(id)
+        );
+        for latest in ["-c", "--continue"] {
+            assert!(picks_a_session("agy", &args(&[latest])));
+            assert_eq!(
+                builtin_resume_args("agy", &args(&[latest, "--model", "m"])),
+                Some(Vec::new())
+            );
+        }
+        assert!(!picks_a_session("agy", &args(&["--model", "m"])));
     }
 
     #[test]

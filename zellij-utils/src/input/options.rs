@@ -591,6 +591,13 @@ pub struct Options {
     #[serde(default)]
     pub resurrect_command_hints: Option<ResurrectCommandHints>,
 
+    /// `harness "<kind>" { ... }` blocks: harness rows over the built-in ones
+    /// ([`crate::harness_config`]). config.kdl only - every process that reads the config
+    /// installs them, and the server again on every reload.
+    #[clap(skip)]
+    #[serde(default)]
+    pub harnesses: Option<Vec<crate::harness_config::HarnessConfig>>,
+
     /// Which recorded commands a restored session offers, and how: "all" (default) offers every
     /// command as a pane waiting to run; "agents" offers only coding agents - `claude`, `codex`,
     /// `opencode`, `pi`, or a command a `resurrect_command_hints` entry names - with how to resume
@@ -600,6 +607,21 @@ pub struct Options {
     #[clap(skip)]
     #[serde(default)]
     pub resurrect_commands: Option<ResurrectCommands>,
+
+    /// Whether to work out which panes are running a coding agent, so that `list-agents` and
+    /// `list-panes` can say so. Default: true. Detection is by the pane's own command first, which
+    /// costs nothing; only a pane that already matched has its processes read, and then only for
+    /// the fixed list of session-id variables the harnesses export. Set it false on a machine
+    /// where reading a process's environment is not wanted at all.
+    /// config.kdl only - it is read by the server when it reports pane state.
+    #[clap(skip)]
+    #[serde(default)]
+    pub detect_agents: Option<bool>,
+
+    /// Show the live agent name before the pane frame title. Defaults to false.
+    #[clap(skip)]
+    #[serde(default)]
+    pub pane_frame_agent_name: Option<bool>,
 
     /// Whether a plain `zellij session up` comes back with the shape the session had. Default:
     /// true. `up` already resurrects from the in-place cache that a crash leaves behind; this is
@@ -904,6 +926,31 @@ pub struct Options {
     #[clap(skip)]
     #[serde(default)]
     pub command_pane_on_clean_exit: Option<CommandPaneOnCleanExit>,
+
+    /// The name of the person at this machine's keyboard. `send-message --from-person` puts it in
+    /// the message, to say the text is that person's own words, relayed by the sending agent.
+    /// Unset, such a message names `user`
+    #[clap(skip)]
+    #[serde(default)]
+    pub person_name: Option<String>,
+    /// How long `send-message` holds a message that does not pass `--expire-s`: `"never"`, a
+    /// whole number of seconds, or a number with `s`, `m`, `h` or `d` (`"4h"`). Read by the CLI
+    /// means 30 minutes
+    #[clap(skip)]
+    #[serde(default)]
+    pub agent_message_expire: Option<String>,
+    /// How long a new coding agent has to report its first state before a message to it is refused as
+    /// `no_state` rather than held as `starting`: a span from 5 s to 10 min. Read by the session server,
+    /// at start and on reload. Unset means 60 s (`agent_mail::STARTUP_MS`)
+    #[clap(skip)]
+    #[serde(default)]
+    pub agent_startup_grace: Option<String>,
+    /// How long an agent's pane must have had no key before a message goes in: a span up to 60 s, or 0
+    /// to drop the typing check (a draft in the prompt still holds a message). Read by the session
+    /// server, at start and on reload. Unset means 5 s (`agent_mail::QUIET_MS`)
+    #[clap(skip)]
+    #[serde(default)]
+    pub agent_message_quiet: Option<String>,
     /// Whether the pane frame shows the pane's handle at the right of its title row. Unset means true.
     /// `false` hides it on the frame only: `list-panes` and every other surface still name the handle.
     /// Read by the session server, at start and on reload
@@ -1091,6 +1138,7 @@ impl Options {
         let resurrect_command_hints = other
             .resurrect_command_hints
             .or_else(|| self.resurrect_command_hints.clone());
+        let harnesses = other.harnesses.or_else(|| self.harnesses.clone());
         let resurrect_commands = other.resurrect_commands.or(self.resurrect_commands);
         let detect_agents = other.detect_agents.or(self.detect_agents);
         let pane_frame_agent_name = other.pane_frame_agent_name.or(self.pane_frame_agent_name);
@@ -1187,6 +1235,16 @@ impl Options {
         let command_pane_on_clean_exit = other
             .command_pane_on_clean_exit
             .or(self.command_pane_on_clean_exit);
+        let person_name = other.person_name.or_else(|| self.person_name.clone());
+        let agent_message_expire = other
+            .agent_message_expire
+            .or_else(|| self.agent_message_expire.clone());
+        let agent_startup_grace = other
+            .agent_startup_grace
+            .or_else(|| self.agent_startup_grace.clone());
+        let agent_message_quiet = other
+            .agent_message_quiet
+            .or_else(|| self.agent_message_quiet.clone());
         let pane_frame_handle = other.pane_frame_handle.or(self.pane_frame_handle);
         let input_guard_ms = other.input_guard_ms.or(self.input_guard_ms);
         let input_guard_typing = other
@@ -1244,6 +1302,7 @@ impl Options {
             pane_env_drop,
             session_service,
             resurrect_command_hints,
+            harnesses,
             resurrect_commands,
             detect_agents,
             pane_frame_agent_name,
@@ -1294,6 +1353,10 @@ impl Options {
             mode_hints_when_bars_hidden,
             input_while_scrolled,
             command_pane_on_clean_exit,
+            person_name,
+            agent_message_expire,
+            agent_startup_grace,
+            agent_message_quiet,
             pane_frame_handle,
             input_guard_ms,
             input_guard_typing,
@@ -1392,6 +1455,7 @@ impl Options {
         let resurrect_command_hints = other
             .resurrect_command_hints
             .or_else(|| self.resurrect_command_hints.clone());
+        let harnesses = other.harnesses.or_else(|| self.harnesses.clone());
         let resurrect_commands = other.resurrect_commands.or(self.resurrect_commands);
         let detect_agents = other.detect_agents.or(self.detect_agents);
         let pane_frame_agent_name = other.pane_frame_agent_name.or(self.pane_frame_agent_name);
@@ -1491,6 +1555,16 @@ impl Options {
         let command_pane_on_clean_exit = other
             .command_pane_on_clean_exit
             .or(self.command_pane_on_clean_exit);
+        let person_name = other.person_name.or_else(|| self.person_name.clone());
+        let agent_message_expire = other
+            .agent_message_expire
+            .or_else(|| self.agent_message_expire.clone());
+        let agent_startup_grace = other
+            .agent_startup_grace
+            .or_else(|| self.agent_startup_grace.clone());
+        let agent_message_quiet = other
+            .agent_message_quiet
+            .or_else(|| self.agent_message_quiet.clone());
         let pane_frame_handle = other.pane_frame_handle.or(self.pane_frame_handle);
         let input_guard_ms = other.input_guard_ms.or(self.input_guard_ms);
         let input_guard_typing = other
@@ -1548,6 +1622,7 @@ impl Options {
             pane_env_drop,
             session_service,
             resurrect_command_hints,
+            harnesses,
             resurrect_commands,
             detect_agents,
             pane_frame_agent_name,
@@ -1598,6 +1673,10 @@ impl Options {
             mode_hints_when_bars_hidden,
             input_while_scrolled,
             command_pane_on_clean_exit,
+            person_name,
+            agent_message_expire,
+            agent_startup_grace,
+            agent_message_quiet,
             pane_frame_handle,
             input_guard_ms,
             input_guard_typing,

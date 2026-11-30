@@ -25,6 +25,14 @@ pub use desktop_app::{set_app_starter, AppStarter};
 mod bell_dwell;
 mod closed_panes;
 mod global_async_runtime;
+mod last_agents;
+mod logging_pipe;
+mod mobile_web;
+pub mod nested_guest;
+pub mod notifications;
+mod opencode_api;
+mod pane_groups;
+pub mod pane_mirror;
 mod plugins;
 pub mod program_status;
 mod pty;
@@ -1266,6 +1274,11 @@ impl SessionMetaData {
                 // fixed at `FirstClientConnected` and unchanged for the life of the session.
                 set_snapshot_settings(SnapshotSettings::from_options(Some(&new_config.options)));
                 set_terminal_title_format(TerminalTitleFormat::from_options(&new_config.options));
+                // the harness table is one per process too: detection on the pty tick,
+                // serialization and the relaunch all read it
+                zellij_utils::harness_config::install(
+                    new_config.options.harnesses.as_deref().unwrap_or_default(),
+                );
             }
 
             self.default_shell = new_config.options.default_shell.as_ref().map(|shell| {
@@ -1452,6 +1465,16 @@ impl SessionMetaData {
                     ),
                     wait_max_ms: zellij_utils::focus_wait::configured_max_ms(
                         new_config.options.focus_wait_max.as_deref(),
+                    ),
+                });
+            let _ = self
+                .senders
+                .send_to_screen(ScreenInstruction::SetAgentMailTimings {
+                    quiet_ms: zellij_utils::agent_mail::configured_quiet_ms(
+                        new_config.options.agent_message_quiet.as_deref(),
+                    ),
+                    startup_ms: zellij_utils::agent_mail::configured_startup_ms(
+                        new_config.options.agent_startup_grace.as_deref(),
                     ),
                 });
             let _ = self
@@ -2197,6 +2220,43 @@ mod session_state_tests {
         let mut s = SessionState::new();
         s.clients.insert(id, None);
         s
+    }
+
+    #[test]
+    fn a_client_that_never_attached_is_not_one_to_unblock() {
+        // this is what keeps a `close-pane` report from being outrun: the pty thread broadcasts an
+        // unblock as a pane is torn down, and a `zellij action` client reads the first message it
+        // gets as the answer to its command. It is registered like any other client but never
+        // attaches, so it is not in `attached_client_ids` and the broadcast passes it by
+        let mut session_state = SessionState::new();
+        let cli_client = session_state.new_client();
+        let attached_client = session_state.new_client();
+        session_state.set_client_data(attached_client, Size { rows: 20, cols: 80 }, false);
+
+        assert_eq!(session_state.attached_client_ids(), vec![attached_client]);
+        let mut all = session_state.client_ids();
+        all.sort_unstable();
+        assert_eq!(
+            all,
+            vec![cli_client, attached_client],
+            "both are still clients: only the unblock treats them differently"
+        );
+    }
+
+    #[test]
+    fn a_removed_client_id_is_not_handed_out_again() {
+        // fork: the route thread's removal announcement used to free an id the next connection
+        // was given at once, so a second announcement tore down that new connection. Upstream
+        // now retires ids, which is what makes a stray announcement harmless; if ids are ever
+        // reused again, read the comment at the end of `route_thread_main` first
+        let mut session_state = SessionState::new();
+        let first = session_state.new_client();
+        session_state.remove_client(first);
+        assert_ne!(
+            session_state.new_client(),
+            first,
+            "a removed client's id is retired, not given to the next connection"
+        );
     }
 
     #[test]
@@ -4575,6 +4635,12 @@ pub fn start_server_impl(
                 set_terminal_title_format(TerminalTitleFormat::from_options(
                     &runtime_config_options,
                 ));
+                zellij_utils::harness_config::install(
+                    runtime_config_options
+                        .harnesses
+                        .as_deref()
+                        .unwrap_or_default(),
+                );
                 info!("FirstClientConnected: initializing session");
                 let mut session = init_session(
                     os_input.clone(),
@@ -6286,6 +6352,8 @@ fn init_session(
             .scroll_buffer_size
             .unwrap_or(DEFAULT_SCROLL_BUFFER_SIZE),
     );
+    // fork: the focus counting of `project_usage` reads `project_markers` from this file
+    zellij_utils::project_usage::set_config_path(cli_assets.config_file_path.clone());
 
     let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> = channels::unbounded();
     let (to_screen_priority, screen_priority_receiver): ChannelWithContext<ScreenInstruction> =
@@ -6368,6 +6436,9 @@ fn init_session(
                 config_options.resurrect_commands,
                 config_options.detect_agents,
             );
+
+            let session_id = session_id.clone();
+            pty.pane_frame_agent_name = config_options.pane_frame_agent_name.unwrap_or(false);
             move || pty_thread_main(pty, layout.clone(), session_id).fatal()
         })
         .unwrap();
@@ -6891,6 +6962,14 @@ fn apply_new_saved_config(
     new_saved_config: Config,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> bool {
+    // a reload with no client attached propagates no change, and still refreshes the harness rows
+    zellij_utils::harness_config::install(
+        new_saved_config
+            .options
+            .harnesses
+            .as_deref()
+            .unwrap_or_default(),
+    );
     let (changes, dropped_changes) = session_data
         .write()
         .unwrap()

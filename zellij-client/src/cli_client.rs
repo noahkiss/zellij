@@ -7,6 +7,24 @@ use std::str::FromStr;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fs, path::PathBuf};
+
+use crate::os_input_output::ClientOsApi;
+use regex::Regex;
+use uuid::Uuid;
+use zellij_utils::{
+    agent_detect,
+    cli::{EventsCli, PromptCli, PromptElementCli, SubscribeCli, SubscribeFormat},
+    data::{
+        ListAgentsResponse, OutsideClick, PaneCommandState, PaneDump, PaneId, PaneListEntry,
+        PaneProgramStatus, PaneTarget, PipePopupPlacement,
+    },
+    errors::prelude::*,
+    input::actions::Action,
+    ipc::{ClientToServerMsg, ExitReason, IpcReceiveError, ServerToClientMsg},
+    prompt::{self, ChoiceItem, PromptElement},
+    session_events::CliEventFilter,
+};
+
 /// `--wait-ready` on a verb that makes a pane: how long to wait for the pane's shell, and how to
 /// open the connections the wait asks the session on.
 pub struct WaitReady<'a> {
@@ -1283,6 +1301,12 @@ enum ActionOutcome {
     Done(i32),
 }
 
+fn individual_messages_client(
+    os_input: &mut Box<dyn ClientOsApi>,
+    action: Action,
+    pane_id: Option<u32>,
+) -> ActionOutcome {
+    let is_blocking = action_answers_with_its_own_report(&action);
     // fork addition: the server holds the person's input briefly when an agent's call moves
     // their focus, so it needs to know which this is
     let caller = zellij_utils::ipc::ActionCaller::from_env(|name| os_input.env_variable(name));
@@ -1296,6 +1320,69 @@ enum ActionOutcome {
     os_input.send_to_server(msg);
     loop {
         match os_input
+            .try_recv_from_server()
+            .map_err(|e| matches!(e, IpcReceiveError::Disconnected))
+        {
+            Ok((ServerToClientMsg::UnblockInputThread, _)) if !is_blocking => {
+                return ActionOutcome::Reported(Vec::new());
+            },
+            Ok((ServerToClientMsg::Log { lines: log_lines }, _)) => {
+                return ActionOutcome::Reported(log_lines);
+            },
+            Ok((ServerToClientMsg::LogError { lines: log_lines }, _)) => {
+                log_lines.iter().for_each(|line| eprintln!("{line}"));
+                return ActionOutcome::Done(2);
+            },
+            Ok((ServerToClientMsg::Exit { exit_reason }, _)) => {
+                let (outcome, diagnostic) = outcome_of_exit(exit_reason);
+                if let Some(diagnostic) = diagnostic {
+                    eprintln!("{}", diagnostic);
+                }
+                return outcome;
+            },
+            // fork: a dropped connection is the same unknown as a `Disconnect` - the command may
+            // have run - so it gets that answer and exit 1, not a miss a caller would resend on
+            Err(true) => {
+                let (outcome, diagnostic) = outcome_of_exit(ExitReason::Disconnect);
+                if let Some(diagnostic) = diagnostic {
+                    eprintln!("{}", diagnostic);
+                }
+                return outcome;
+            },
+            _ => {},
+        }
+    }
+}
+
+/// What an `Exit` from the session means for the command that is waiting for its report, and the
+/// sentence to print on stderr before returning it.
+///
+/// A **disconnect is not an answer**. The session hands one to a client whose sender it dropped,
+/// which happens to a `zellij action` client that has done nothing wrong: client ids are reused as
+/// soon as they are freed, so a connection can be torn down by the departure of the one before it.
+/// Reading that as "the session reported nothing" is what made `new-pane` print `No pane
+/// was created` for a pane the session had made and confirmed. The command may well have run, so
+/// the honest answer is to say the connection went and let the caller ask.
+///
+/// The rest keep their meanings: an error is the server's own words and the one exit code the
+/// client has for them, a custom status is the status, and an ordinary end of the session is a
+/// command that reported nothing.
+fn outcome_of_exit(exit_reason: ExitReason) -> (ActionOutcome, Option<String>) {
+    match exit_reason {
+        ExitReason::Error(e) => (ActionOutcome::Done(2), Some(e)),
+        ExitReason::CustomExitStatus(exit_status) => (ActionOutcome::Done(exit_status), None),
+        ExitReason::Disconnect => (
+            ActionOutcome::Done(1),
+            Some(
+                "The session dropped this connection before it answered. Whether the command ran \
+                 is unknown; ask the session before sending it again."
+                    .to_owned(),
+            ),
+        ),
+        _ => (ActionOutcome::Reported(Vec::new()), None),
+    }
+}
+
 /// The pane a creating command's report says it made.
 /// A creation report with `--wait-ready`'s two lines added: which signal said the pane was ready,
 /// and how long after it was made.
@@ -1508,6 +1595,29 @@ pub fn start_wait_client(
     }
 }
 
+/// `zellij action list-agents`: the panes running a coding agent.
+///
+/// Answered by the client, from one `list-panes --json`. The pane list already carries the
+/// detection on every entry, so this is a filter and a printer - which is what keeps `list-agents`
+/// off the client/server contract entirely.
+///
+/// Returns the process exit status: 0 answered - an empty list is still an answer - and 1 for a
+/// call the session could not carry out.
+pub fn start_list_agents_client(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+    output_json: bool,
+) -> i32 {
+    let agents = match agents_of_session(os_input, session_name) {
+        Ok(answer) => answer,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    print_agents(&agents, output_json, false)
+}
+
 /// `zellij action last-reply`: the agent's last reply, from its harness's transcript.
 ///
 /// The pane is resolved the way every addressed verb resolves one. Its row in the agent list
@@ -1551,6 +1661,613 @@ pub fn start_last_reply_client(
             eprintln!("{}: {}", target, message);
             2
         },
+    }
+}
+
+/// fork addition: `zellij action resume-line`. Prints the pane's resume line and exits 0; exits 2
+/// with the reason on stderr and nothing on stdout when there is none, and 1 when the session
+/// could not be asked. Stdout is meant for `eval`, so it holds the line or nothing.
+pub fn start_resume_line_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    target: Option<&str>,
+) -> i32 {
+    let pane_id = match target {
+        Some(target) => match resolve_pane_target(make_os_input(), session_name, target) {
+            Ok(PaneId::Terminal(id)) => id,
+            Ok(PaneId::Plugin(_)) => {
+                eprintln!("{}: a plugin pane runs no agent", target);
+                return 2;
+            },
+            Err(message) => {
+                eprintln!("{}", message);
+                return 2;
+            },
+        },
+        None => {
+            if zellij_utils::sessions::own_session_name()
+                .as_deref()
+                .is_some_and(|own_session| own_session != session_name)
+            {
+                eprintln!("resume-line without --pane must target the caller's own session");
+                return 2;
+            }
+            match std::env::var("ZELLIJ_PANE_ID").ok().and_then(|id| {
+                id.strip_prefix("terminal_")
+                    .unwrap_or(&id)
+                    .parse::<u32>()
+                    .ok()
+            }) {
+                Some(id) => id,
+                None => {
+                    eprintln!("resume-line needs --pane, or ZELLIJ_PANE_ID from a terminal pane");
+                    return 2;
+                },
+            }
+        },
+    };
+    let panes = match panes_of_session(make_os_input(), session_name) {
+        Ok(panes) => panes,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    let Some(pane) = panes
+        .iter()
+        .find(|pane| !pane.pane_info.is_plugin && pane.pane_info.id == pane_id)
+    else {
+        eprintln!("terminal_{}: no such pane in this session", pane_id);
+        return 2;
+    };
+    match resume_line_of(pane) {
+        Ok(line) => {
+            println!("{}", line);
+            0
+        },
+        Err(message) => {
+            eprintln!("{}: {}", pane.pane_info.handle, message);
+            2
+        },
+    }
+}
+
+/// The resume line a `list-panes` row offers, or why it offers none.
+fn resume_line_of(pane: &PaneListEntry) -> Result<String, String> {
+    if let Some(agent) = &pane.agent {
+        return Err(format!("{} runs in this pane now", agent.kind));
+    }
+    let Some(last) = &pane.last_agent else {
+        return Err("no agent has run in this pane since the session started".to_owned());
+    };
+    last.resume
+        .clone()
+        .filter(|line| !line.trim().is_empty())
+        .ok_or_else(|| format!("the session of its last {} was never known", last.kind))
+}
+
+/// What `agent-restart` prints: the restarted pane, or with `--detach` the pane that runs it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AgentRestartReport {
+    pub pane: String,
+    pub handle: String,
+    pub kind: String,
+    pub mode: String,
+    /// The command line typed into the shell, or to be typed by the runner.
+    pub command: String,
+    /// The new agent's session id, when it reported one in time.
+    pub agent_id: Option<String>,
+    /// With `--detach`: the floating pane the restart runs in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    /// Where the run writes what it did, step by step.
+    pub log: PathBuf,
+}
+
+impl AgentRestartReport {
+    fn print(&self, json: bool) {
+        if json {
+            println!("{}", serde_json::to_string(self).unwrap_or_default());
+            return;
+        }
+        println!("pane: {}", self.pane);
+        println!("handle: {}", self.handle);
+        println!("kind: {}", self.kind);
+        println!("mode: {}", self.mode);
+        println!("command: {}", self.command);
+        if let Some(agent_id) = &self.agent_id {
+            println!("agent_id: {}", agent_id);
+        }
+        if let Some(runner) = &self.runner {
+            println!("runner: {}", runner);
+        }
+        println!("log: {}", self.log.display());
+    }
+}
+
+/// How often a restart looks at the pane while it waits.
+const RESTART_POLL: Duration = Duration::from_millis(500);
+/// How long a started agent has to report its session id before the restart answers without it.
+const RESTART_ID_WAIT: Duration = Duration::from_secs(60);
+
+/// fork addition: `zellij action agent-restart`. Exit codes are the `agent_restart::EXIT_*`
+/// constants; 1 is a session that could not be asked.
+pub fn start_agent_restart_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    target: &str,
+    request: crate::agent_restart::Request,
+    detach: bool,
+    runner: bool,
+) -> i32 {
+    use crate::agent_restart as restart;
+    let log = RestartLog::default();
+    // a runner is aimed at `terminal_<id>`, so its log is known before anything is asked: a
+    // refusal in a pane that closes on exit is written there too
+    if let Some(id) = runner.then(|| restart::runner_target(target)).flatten() {
+        log.start(restart::log_path(&restart::restart_dir(session_name), id));
+    }
+    let code = agent_restart(
+        make_os_input,
+        session_name,
+        target,
+        request,
+        detach,
+        runner,
+        &log,
+    );
+    if code != 0 && runner {
+        use std::io::IsTerminal;
+        if io::stdin().is_terminal() {
+            eprintln!("Press Enter to close.");
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }
+    }
+    code
+}
+
+/// Where a restart says what it did: stderr, and its log file once it has one.
+#[derive(Default)]
+struct RestartLog {
+    path: std::cell::RefCell<Option<PathBuf>>,
+}
+
+impl RestartLog {
+    /// Begin the log at `path`, empty.
+    fn start(&self, path: PathBuf) {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(&path, "");
+        *self.path.borrow_mut() = Some(path);
+    }
+
+    fn write(&self, line: &str) {
+        if let Some(path) = self.path.borrow().as_ref() {
+            if let Ok(mut file) = fs::OpenOptions::new().append(true).open(path) {
+                let _ = writeln!(file, "{}", line);
+            }
+        }
+    }
+
+    fn say(&self, line: &str) {
+        eprintln!("{}", line);
+        self.write(line);
+    }
+}
+
+fn agent_restart(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    target: &str,
+    request: crate::agent_restart::Request,
+    detach: bool,
+    runner: bool,
+    log: &RestartLog,
+) -> i32 {
+    use crate::agent_restart as restart;
+    let timeout = match prompt::parse_duration(&request.timeout) {
+        Ok(timeout) if !timeout.is_zero() => timeout,
+        Ok(_) => {
+            log.say("--timeout must be longer than 0.");
+            return restart::EXIT_REFUSED;
+        },
+        Err(e) => {
+            log.say(&format!("--timeout: {}", e));
+            return restart::EXIT_REFUSED;
+        },
+    };
+    let pane = match resolve_pane_target(make_os_input(), session_name, target) {
+        Ok(pane) => pane,
+        Err(message) => {
+            log.say(&message);
+            return restart::EXIT_REFUSED;
+        },
+    };
+    let PaneId::Terminal(terminal_id) = pane else {
+        log.say(&format!("{}: a plugin pane runs no coding agent.", target));
+        return restart::EXIT_REFUSED;
+    };
+    let row = match terminal_row(make_os_input, session_name, terminal_id) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            log.say(&format!("{}: the pane closed.", target));
+            return restart::EXIT_REFUSED;
+        },
+        Err(message) => {
+            log.say(&message);
+            return 1;
+        },
+    };
+    if let Some(why) = restart::refusal(&row) {
+        log.say(&format!("{}: {}", target, why));
+        return restart::EXIT_REFUSED;
+    }
+    let Some(agent) = row.agent.clone() else {
+        return restart::EXIT_REFUSED;
+    };
+    let program = restart::program_of(row.pane_info.pane_command.as_deref(), &agent.kind);
+    let line = match restart::launch_line(
+        request.mode,
+        &agent.kind,
+        &program,
+        request.launch.as_deref(),
+        agent.agent_id.as_deref(),
+        request.seed.as_deref(),
+    ) {
+        Ok(line) => line,
+        Err(message) => {
+            log.say(&format!("{}: {}", target, message));
+            return restart::EXIT_REFUSED;
+        },
+    };
+    let dir = restart::restart_dir(session_name);
+    let mut report = AgentRestartReport {
+        pane: pane.to_string(),
+        handle: row.pane_info.handle.clone(),
+        kind: agent.kind.clone(),
+        mode: request.mode.as_str().to_owned(),
+        command: line.clone(),
+        agent_id: None,
+        runner: None,
+        log: restart::log_path(&dir, terminal_id),
+    };
+    let own = restart::is_own_pane(
+        terminal_id,
+        session_name,
+        std::env::var("ZELLIJ_PANE_ID").ok().as_deref(),
+        zellij_utils::sessions::own_session_name().as_deref(),
+    );
+    if (detach || own) && !runner {
+        return match spawn_restart_runner(
+            make_os_input,
+            session_name,
+            terminal_id,
+            row.pane_info.tab_id,
+            &request,
+        ) {
+            Ok(runner_pane) => {
+                report.runner = Some(runner_pane);
+                report.print(request.json);
+                0
+            },
+            Err(message) => {
+                log.say(&message);
+                1
+            },
+        };
+    }
+    if !runner {
+        log.start(report.log.clone());
+    }
+    let say = |line: &str| log.say(line);
+    let marker = restart::Marker::write(
+        &dir,
+        terminal_id,
+        restart::marker_ttl(timeout),
+        restart::now_s(),
+    );
+    if let Err(e) = &marker {
+        say(&format!(
+            "warning: could not write the restart marker in {} ({}); a watchdog restart of \
+             the session could land mid-restart.",
+            dir.display(),
+            e
+        ));
+    }
+    let code = match run_agent_restart(
+        make_os_input,
+        session_name,
+        terminal_id,
+        &agent,
+        &line,
+        &request,
+        timeout,
+        &say,
+    ) {
+        Ok(agent_id) => {
+            report.agent_id = agent_id;
+            log.write(&serde_json::to_string(&report).unwrap_or_default());
+            report.print(request.json);
+            0
+        },
+        Err((code, message)) => {
+            say(&message);
+            code
+        },
+    };
+    drop(marker);
+    code
+}
+
+/// One terminal pane's row, or `None` when the pane is gone.
+fn terminal_row(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+) -> Result<Option<PaneListEntry>, String> {
+    Ok(panes_of_session(make_os_input(), session_name)?
+        .into_iter()
+        .find(|pane| !pane.pane_info.is_plugin && pane.pane_info.id == terminal_id))
+}
+
+/// Start the same restart in a floating pane of the target's tab that closes when it succeeds.
+fn spawn_restart_runner(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    tab_id: usize,
+    request: &crate::agent_restart::Request,
+) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not find this zellij's own executable: {}", e))?;
+    let lines = ask(
+        make_os_input(),
+        session_name,
+        Action::NewFloatingPane {
+            command: Some(zellij_utils::input::command::RunCommandAction {
+                command: exe,
+                args: crate::agent_restart::runner_args(session_name, terminal_id, request),
+                hold_on_close: false,
+                ..Default::default()
+            }),
+            pane_name: Some(crate::agent_restart::RUNNER_PANE_NAME.to_owned()),
+            coordinates: None,
+            near_current_pane: false,
+            no_focus: true,
+            tab_id: Some(tab_id),
+        },
+        "the restart's floating pane",
+    )?;
+    lines
+        .iter()
+        .find_map(|line| {
+            let (_, id) = line.split_once("terminal_")?;
+            id.trim()
+                .parse::<u32>()
+                .ok()
+                .map(|id| format!("terminal_{}", id))
+        })
+        .ok_or_else(|| format!("The session did not say which pane it made: {:?}", lines))
+}
+
+/// Paste `text` into the pane as one bracketed paste, then press Enter.
+fn paste_and_enter(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    text: &str,
+) -> Result<(), String> {
+    let pane_id = PaneId::Terminal(terminal_id);
+    ask(
+        make_os_input(),
+        session_name,
+        Action::WriteCharsToPaneId {
+            chars: crate::agent_restart::as_paste(text),
+            pane_id,
+        },
+        "the paste",
+    )?;
+    // the same pause the session leaves between a message's paste and its Enter
+    std::thread::sleep(Duration::from_millis(150));
+    ask(
+        make_os_input(),
+        session_name,
+        Action::WriteCharsToPaneId {
+            chars: "\r".to_owned(),
+            pane_id,
+        },
+        "the Enter",
+    )?;
+    Ok(())
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// The steps of one restart, run in this process. `Ok` carries the new agent's session id when
+/// it reported one; `Err` the exit status and what to say.
+fn run_agent_restart(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    agent: &agent_detect::PaneAgent,
+    line: &str,
+    request: &crate::agent_restart::Request,
+    timeout: Duration,
+    say: &dyn Fn(&str),
+) -> Result<Option<String>, (i32, String)> {
+    use crate::agent_restart as restart;
+    use zellij_utils::agent_mail::Decision;
+    let started = std::time::SystemTime::now();
+    let begun = Instant::now();
+    let failed = |code: i32| move |message: String| (code, message);
+    let row = |code: i32| -> Result<PaneListEntry, (i32, String)> {
+        terminal_row(make_os_input, session_name, terminal_id)
+            .map_err(failed(code))?
+            .ok_or_else(|| (code, format!("terminal_{} closed.", terminal_id)))
+    };
+    // Waits until the agent may be typed into, then for `done` on top of that.
+    let wait_typable = |what: &str, done: &dyn Fn(&PaneListEntry) -> bool| {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let row = row(restart::EXIT_NOT_IDLE)?;
+            if row.agent.is_none() {
+                return Err((
+                    restart::EXIT_NOT_IDLE,
+                    format!(
+                        "the agent left terminal_{} on its own while the restart waited for {}; \
+                         nothing more was typed. To start it: {}",
+                        terminal_id, what, line
+                    ),
+                ));
+            }
+            match restart::may_type(&row, begun.elapsed().as_millis() as u64) {
+                Decision::Deliver if done(&row) => return Ok(()),
+                Decision::Refuse(reason) => {
+                    return Err((
+                        restart::EXIT_NOT_IDLE,
+                        format!(
+                            "the agent cannot be typed into ({:?}); it still runs, untouched.",
+                            reason
+                        ),
+                    ))
+                },
+                _ => {},
+            }
+            if Instant::now() >= deadline {
+                return Err((
+                    restart::EXIT_NOT_IDLE,
+                    format!(
+                        "timed out after {}s waiting for {}; the agent still runs, untouched.",
+                        timeout.as_secs(),
+                        what
+                    ),
+                ));
+            }
+            std::thread::sleep(RESTART_POLL);
+        }
+    };
+    let file_written = |_: &PaneListEntry| {
+        request
+            .expect_file
+            .as_deref()
+            .map_or(true, |path| restart::written_since(path, started))
+    };
+
+    let expect_what = request
+        .expect_file
+        .as_deref()
+        .map_or_else(String::new, |path| {
+            format!("{} to be written while the agent is idle", path.display())
+        });
+    let after_what = match request.expect_file.as_deref() {
+        Some(path) => format!(
+            "the agent to finish the --before turn and write {}",
+            path.display()
+        ),
+        None => "the agent to finish the --before turn".to_owned(),
+    };
+    // 1 and 2: the hand-off request, and the file it writes
+    if let Some(before) = request.before.as_deref() {
+        wait_typable("the agent to be idle before --before", &|_| true)?;
+        let typed_at = epoch_ms();
+        paste_and_enter(make_os_input, session_name, terminal_id, before)
+            .map_err(failed(restart::EXIT_NOT_IDLE))?;
+        say(&format!("typed --before into terminal_{}", terminal_id));
+        wait_typable(&after_what, &|row| {
+            restart::turn_over_since(row, typed_at, begun.elapsed().as_millis() as u64)
+                && file_written(row)
+        })?;
+    } else if request.expect_file.is_some() {
+        wait_typable(&expect_what, &file_written)?;
+    } else {
+        wait_typable("the agent to be idle before the exit", &|_| true)?;
+    }
+    if let Some(path) = request.expect_file.as_deref() {
+        say(&format!("{} was written", path.display()));
+    }
+
+    // 3: the exit, seen as the agent row gone and a fresh prompt
+    let exit = restart::exit_command(&agent.kind).unwrap_or("/exit");
+    paste_and_enter(make_os_input, session_name, terminal_id, exit)
+        .map_err(failed(restart::EXIT_DID_NOT_EXIT))?;
+    say(&format!("typed {} into terminal_{}", exit, terminal_id));
+    let deadline = Instant::now() + timeout;
+    loop {
+        let row = row(restart::EXIT_DID_NOT_EXIT)?;
+        if restart::back_at_shell(&row) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err((
+                restart::EXIT_DID_NOT_EXIT,
+                format!(
+                    "{} did not exit within {}s of {}; it may still run.",
+                    agent.kind,
+                    timeout.as_secs(),
+                    exit
+                ),
+            ));
+        }
+        std::thread::sleep(RESTART_POLL);
+    }
+    say(&format!("{} exited; the shell is back", agent.kind));
+
+    // 4: the new agent, in the same pane
+    let relaunch_failed = |why: String| {
+        (
+            restart::EXIT_RELAUNCH_FAILED,
+            format!(
+                "{} To start it by hand, type in terminal_{}: {}",
+                why, terminal_id, line
+            ),
+        )
+    };
+    paste_and_enter(make_os_input, session_name, terminal_id, line).map_err(relaunch_failed)?;
+    say(&format!("typed `{}`", line));
+    let deadline = Instant::now() + timeout;
+    let started_at = loop {
+        let row = terminal_row(make_os_input, session_name, terminal_id)
+            .map_err(relaunch_failed)?
+            .ok_or_else(|| relaunch_failed(format!("terminal_{} closed.", terminal_id)))?;
+        if row.agent.as_ref().is_some_and(|new| new.kind == agent.kind) {
+            break Instant::now();
+        }
+        if Instant::now() >= deadline {
+            return Err(relaunch_failed(format!(
+                "no {} showed up within {}s.",
+                agent.kind,
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(RESTART_POLL);
+    };
+    say(&format!("{} is running again", agent.kind));
+    // its session id, once it reports one: a fresh agent's must be a new one
+    let old_id = match request.mode {
+        restart::Mode::Fresh => agent.agent_id.clone(),
+        restart::Mode::Resume => None,
+    };
+    loop {
+        if let Ok(Some(row)) = terminal_row(make_os_input, session_name, terminal_id) {
+            if let Some(id) = row
+                .agent
+                .and_then(|new| new.agent_id)
+                .filter(|id| Some(id) != old_id.as_ref())
+            {
+                return Ok(Some(id));
+            }
+        }
+        if started_at.elapsed() >= RESTART_ID_WAIT.min(timeout) {
+            say("the new agent has not reported a session id yet");
+            return Ok(None);
+        }
+        std::thread::sleep(RESTART_POLL);
     }
 }
 
@@ -1637,6 +2354,42 @@ fn last_reply_of(
         state,
         reply: found.reply,
     })
+}
+
+/// `zellij action list-agents --all-sessions`: the same rows, from every live session, each
+/// carrying the session it came from.
+///
+/// One `list-panes --json` per session, each on its own connection. A session that does not
+/// answer is named on stderr and left out rather than failing the rest: the question is about
+/// the machine, and one wedged server should not hide every other agent on it. Exit 1 only when
+/// there were sessions and none of them answered.
+pub fn start_list_agents_all_sessions_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_names: &[String],
+    output_json: bool,
+) -> i32 {
+    let (agents, answered) = agents_of_sessions(make_os_input, session_names);
+    if answered == 0 && !session_names.is_empty() {
+        return 1;
+    }
+    print_agents(&agents, output_json, true)
+}
+
+fn active_agents(panes: Vec<PaneListEntry>) -> ListAgentsResponse {
+    agent_detect::agents_from_pane_list(
+        panes
+            .into_iter()
+            .filter(|pane| !pane.pane_info.exited && !pane.pane_info.is_held)
+            .collect(),
+    )
+}
+
+fn agent_change_snapshot(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    filter: Option<&[u32]>,
+) -> Result<ListAgentsResponse, String> {
+    agent_snapshot(make_os_input, session_name, filter)
 }
 
 /// The agents of one session as a teardown sees them. `zellij session restart` and `session down` ask this before they
@@ -1778,6 +2531,190 @@ pub fn clients_idle_secs(
         })
 }
 
+fn agent_snapshot(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    filter: Option<&[u32]>,
+) -> Result<ListAgentsResponse, String> {
+    let panes = panes_of_session(make_os_input(), session_name)?;
+    let mut agents = active_agents(panes);
+    agent_detect::mark_self(
+        &mut agents,
+        std::env::var("ZELLIJ_PANE_ID")
+            .ok()
+            .and_then(|id| id.parse().ok()),
+        zellij_utils::sessions::own_session_name().as_deref() == Some(session_name),
+    );
+    if let Some(panes) = filter {
+        agents.retain(|agent| {
+            if panes.is_empty() {
+                !agent.is_self
+            } else {
+                panes.contains(&agent.pane_id)
+            }
+        });
+    }
+    for agent in &mut agents {
+        if agent.program_status.is_none() {
+            if let Ok(lines) = ask(
+                make_os_input(),
+                session_name,
+                Action::DumpScreen {
+                    file_path: None,
+                    include_scrollback: false,
+                    pane_id: Some(PaneId::Terminal(agent.pane_id)),
+                    ansi: false,
+                },
+                "the agent screen",
+            ) {
+                if agent_detect::screen_agent_blocked(&lines.join("\n")) {
+                    agent.program_status = Some(zellij_utils::data::PaneProgramStatus {
+                        state: "blocked".into(),
+                        kind: Some("question".into()),
+                        app: None,
+                        title: None,
+                        msg: None,
+                        progress: None,
+                        at: 0,
+                        working: 0,
+                    });
+                }
+            }
+        }
+    }
+    Ok(agents)
+}
+
+fn enrich_agent_change(change: &mut agent_detect::AgentChange, agents: &ListAgentsResponse) {
+    let var = |key: &str| std::env::var(key).ok();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    enrich_agent_change_from(change, agents, &var, home.as_deref());
+}
+
+fn enrich_agent_change_from(
+    change: &mut agent_detect::AgentChange,
+    agents: &ListAgentsResponse,
+    var: &dyn Fn(&str) -> Option<String>,
+    home: Option<&std::path::Path>,
+) {
+    if (change.old_state != change.new_state
+        && matches!(
+            change.new_state.as_deref(),
+            Some("idle" | "done" | "error" | "blocked")
+        ))
+        || change.event == "gone"
+    {
+        let scoped = agents
+            .iter()
+            .filter(|agent| agent.session == change.session)
+            .cloned()
+            .collect();
+        change.last_reply = last_reply_of(&scoped, PaneId::Terminal(change.pane_id), var, home)
+            .ok()
+            .and_then(|reply| {
+                reply
+                    .reply
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+            });
+    }
+}
+
+fn agent_snapshot_answer<T>(
+    receiver: std::sync::mpsc::Receiver<T>,
+    deadline: Option<Instant>,
+) -> Result<T, String> {
+    match deadline {
+        Some(end) => receiver
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .map_err(|_| "Agent-change wait timed out".to_owned()),
+        None => receiver
+            .recv()
+            .map_err(|_| "Agent-change snapshot ended".to_owned()),
+    }
+}
+
+/// Block until a watched agent changes. The caller is excluded only for an unscoped wait.
+pub fn start_agent_change_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    panes: &[u32],
+    timeout: Option<Duration>,
+    output_json: bool,
+) -> i32 {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let snapshot = || {
+        let input = make_os_input();
+        let session = session_name.to_owned();
+        let panes = panes.to_vec();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(agent_change_snapshot(
+                &|| input.box_clone(),
+                &session,
+                Some(&panes),
+            ));
+        });
+        agent_snapshot_answer(receiver, deadline)?
+    };
+    let mut previous = match snapshot() {
+        Ok(agents) => agents,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 2;
+        },
+    };
+    loop {
+        if deadline.map(|end| Instant::now() >= end).unwrap_or(false) {
+            eprintln!("Agent-change wait timed out");
+            return 2;
+        }
+        std::thread::sleep(
+            Duration::from_millis(100).min(
+                deadline
+                    .map(|end| end.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_millis(100)),
+            ),
+        );
+        let current = match snapshot() {
+            Ok(agents) => agents,
+            Err(message) => {
+                eprintln!("{}", message);
+                return 2;
+            },
+        };
+        if deadline.map(|end| Instant::now() >= end).unwrap_or(false) {
+            eprintln!("Agent-change wait timed out");
+            return 2;
+        }
+        if let Some(mut change) = agent_detect::agent_changes(&previous, &current)
+            .into_iter()
+            .next()
+        {
+            let source = if change.event == "gone" {
+                &previous
+            } else {
+                &current
+            };
+            enrich_agent_change(&mut change, source);
+            if output_json {
+                println!("{}", serde_json::to_string(&change).unwrap());
+            } else {
+                println!(
+                    "handle: {}\npane_id: {}\ntab_id: {}\ntab_name: {}\nkind: {}\nname: {}\nold_state: {}\nnew_state: {}\nevent: {}\nsession: {}\nlast_reply: {}",
+                    change.handle, change.pane_id, change.tab_id, change.tab_name, change.kind,
+                    change.name.as_deref().unwrap_or("-"), change.old_state.as_deref().unwrap_or("-"),
+                    change.new_state.as_deref().unwrap_or("-"), change.event,
+                    change.session.as_deref().unwrap_or("-"), change.last_reply.as_deref().unwrap_or("-")
+                );
+            }
+            return 0;
+        }
+        previous = current;
+    }
+}
+
 /// How long a session event stream waits for its `hello` before calling the server too old. A
 /// server that predates the stream ignores the subscription it does not know, and says nothing.
 const SESSION_EVENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1896,6 +2833,290 @@ pub fn start_watch_client(os_input: Box<dyn ClientOsApi>, session_name: &str) ->
             2
         },
     }
+}
+
+/// Show the caller's pane and its session's live agents.
+pub fn start_whoami_client(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+    output_json: bool,
+) -> i32 {
+    if zellij_utils::sessions::own_session_name()
+        .as_deref()
+        .is_some_and(|own_session| own_session != session_name)
+    {
+        eprintln!("whoami must target the caller's own session");
+        return 2;
+    }
+    let caller = match std::env::var("ZELLIJ_PANE_ID").ok().and_then(|id| {
+        id.strip_prefix("terminal_")
+            .unwrap_or(&id)
+            .parse::<u32>()
+            .ok()
+    }) {
+        Some(id) => id,
+        None => {
+            eprintln!("whoami needs ZELLIJ_PANE_ID from a terminal pane");
+            return 2;
+        },
+    };
+    let panes = match panes_of_session(os_input, session_name) {
+        Ok(panes) => panes,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    let pane = match panes
+        .iter()
+        .find(|p| !p.pane_info.is_plugin && p.pane_info.id == caller)
+    {
+        Some(pane) => pane,
+        None => {
+            eprintln!("whoami could not find the caller's pane in this session");
+            return 2;
+        },
+    };
+    let report = whoami_report(
+        session_name,
+        zellij_utils::shared::short_hostname(),
+        pane,
+        &panes,
+    );
+    if output_json {
+        println!("{}", serde_json::to_string(&report).unwrap_or_default());
+    } else {
+        println!("{}", whoami_text(&report));
+    }
+    0
+}
+
+fn whoami_report(
+    session: &str,
+    host: &str,
+    pane: &PaneListEntry,
+    panes: &[PaneListEntry],
+) -> serde_json::Value {
+    let others = agent_detect::agents_from_pane_list(panes.to_vec())
+        .into_iter()
+        .filter(|agent| agent.pane_id != pane.pane_info.id)
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "session": session, "host": host,
+        "pane_id": format!("terminal_{}", pane.pane_info.id),
+        "handle": pane.pane_info.handle,
+        "tab_id": pane.pane_info.tab_id, "tab_name": pane.tab_name,
+        "tab_position": pane.tab_position,
+        "name": pane.agent.as_ref().and_then(|agent| agent.name.as_deref()),
+        "agents": others,
+    })
+}
+
+fn whoami_text(report: &serde_json::Value) -> String {
+    let string = |key: &str| report[key].as_str().unwrap_or("unnamed");
+    let mut lines = vec![format!(
+        "You are {} in session {} on {}, tab {} (position {}), pane {} ({}).",
+        string("name"),
+        string("session"),
+        string("host"),
+        string("tab_name"),
+        report["tab_position"],
+        string("handle"),
+        string("pane_id")
+    )];
+    if let Some(agents) = report["agents"].as_array() {
+        for agent in agents {
+            lines.push(format!(
+                "Agent {}: {}, tab {}, pane {}, state {}.",
+                agent["name"].as_str().unwrap_or("unnamed"),
+                agent["kind"].as_str().unwrap_or("unknown"),
+                agent["tab_name"].as_str().unwrap_or(""),
+                agent["handle"].as_str().unwrap_or(""),
+                agent["state"].as_str().unwrap_or("unknown")
+            ));
+        }
+    }
+    lines.push("Agent list changes; run `zellij list-agents` before addressing another agent. To talk to an agent that has a name, message it by that name with your harness's messaging tool; type into its pane only when it has no messaging.".into());
+    lines.join("\n")
+}
+
+/// The agents of one session.
+fn agents_of_session(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+) -> Result<ListAgentsResponse, String> {
+    let panes = panes_of_session(os_input, session_name)?;
+    let mut agents = agent_detect::agents_from_pane_list(panes);
+    agent_detect::mark_self(
+        &mut agents,
+        std::env::var("ZELLIJ_PANE_ID")
+            .ok()
+            .and_then(|id| id.parse().ok()),
+        zellij_utils::sessions::own_session_name().as_deref() == Some(session_name),
+    );
+    Ok(agents)
+}
+
+fn panes_of_session(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+) -> Result<Vec<PaneListEntry>, String> {
+    let lines = ask(
+        os_input,
+        session_name,
+        Action::ListPanes {
+            show_tab: true,
+            show_command: true,
+            show_state: false,
+            show_geometry: false,
+            show_all: false,
+            output_json: true,
+        },
+        "the panes of this session",
+    )?;
+    // a session that answered with something other than a pane list is a bug rather than a
+    // miss, so it is an error and says what it could not read
+    serde_json::from_str(&lines.join("\n")).map_err(|e| {
+        format!(
+            "Could not read the pane list session '{}' answered with: {}",
+            session_name, e
+        )
+    })
+}
+
+/// The agents of several sessions, each row naming its session, and how many sessions
+/// answered. A session that did not answer is named on stderr.
+fn agents_of_sessions(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_names: &[String],
+) -> (ListAgentsResponse, usize) {
+    let mut agents = Vec::new();
+    let mut answered = 0;
+    for session_name in session_names {
+        match agents_of_session(make_os_input(), session_name) {
+            Ok(session_agents) => {
+                answered += 1;
+                agents.extend(session_agents.into_iter().map(|mut agent| {
+                    agent.session = Some(session_name.clone());
+                    agent
+                }));
+            },
+            Err(message) => eprintln!("session '{}': {}", session_name, message),
+        }
+    }
+    (agents, answered)
+}
+
+/// One `list-agents --json` row: the agent, and how a caller reaches it to send it a message.
+///
+/// The keys after the agent's own are read from its transcript on this machine (see
+/// [`crate::agent_reply::ChatMeta`]), so they are a client-side addition like the rest of the row.
+/// They are JSON-only: the table keeps its columns, and `action watch` never sees them.
+#[derive(serde::Serialize)]
+struct AgentRow<'a> {
+    #[serde(flatten)]
+    agent: &'a zellij_utils::data::AgentListEntry,
+    /// The address a harness's messaging tool takes, from any machine: `bridge:session_<X>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_to: Option<String>,
+    /// `harness` when `message_to` is there; `pane` when the way in is typing into the pane.
+    message_route: &'static str,
+    /// When the chat began, in milliseconds since the epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_started_at: Option<u64>,
+    /// Messages from other agents the session holds for this one (`send-message`). Written only
+    /// when there are some.
+    #[serde(skip_serializing_if = "is_no_count")]
+    queued: usize,
+}
+
+fn is_no_count(count: &usize) -> bool {
+    *count == 0
+}
+
+/// How long `list-agents --json` waits for transcripts, all agents together. A row whose
+/// transcript was not read in time goes out without its chat keys rather than holding the list.
+const CHAT_META_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The rows with their chat keys, the transcripts read on a thread of their own and given at most
+/// `budget`.
+fn agent_rows<'a>(
+    agents: &'a ListAgentsResponse,
+    var: &dyn Fn(&str) -> Option<String>,
+    home: Option<&std::path::Path>,
+    budget: Duration,
+) -> Vec<AgentRow<'a>> {
+    let mut metas: Vec<crate::agent_reply::ChatMeta> = vec![Default::default(); agents.len()];
+    let wanted: Vec<(usize, String, Option<PathBuf>)> = agents
+        .iter()
+        .enumerate()
+        .filter(|(_, agent)| agent.agent.kind == "claude")
+        .filter_map(|(at, agent)| {
+            let id = agent.agent.agent_id.clone()?;
+            Some((at, id, agent.cwd.clone()))
+        })
+        .collect();
+    let root = crate::agent_reply::transcript_root("claude", var, home);
+    if let (false, Some(root)) = (wanted.is_empty(), root) {
+        let (sender, receiver) = mpsc::channel();
+        // detached: a read that hangs is abandoned with the thread when the list is printed
+        std::thread::spawn(move || {
+            for (at, id, cwd) in wanted {
+                let meta = crate::agent_reply::find_claude_transcript(&root, &id, cwd.as_deref())
+                    .map(|path| crate::agent_reply::chat_meta(&path))
+                    .unwrap_or_default();
+                if sender.send((at, meta)).is_err() {
+                    return;
+                }
+            }
+        });
+        let deadline = Instant::now() + budget;
+        while let Ok((at, meta)) =
+            receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            metas[at] = meta;
+        }
+    }
+    agents
+        .iter()
+        .zip(metas)
+        .map(|(agent, meta)| AgentRow {
+            agent,
+            message_route: if meta.message_to.is_some() {
+                "harness"
+            } else {
+                "pane"
+            },
+            message_to: meta.message_to,
+            chat_started_at: meta.started_at,
+            queued: agent.queued_messages,
+        })
+        .collect()
+}
+
+fn print_agents(agents: &ListAgentsResponse, output_json: bool, with_session: bool) -> i32 {
+    if output_json {
+        let var = |name: &str| std::env::var(name).ok();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let rows = agent_rows(agents, &var, home.as_deref(), CHAT_META_BUDGET);
+        match serde_json::to_string_pretty(&rows) {
+            Ok(json) => println!("{}", json),
+            Err(e) => {
+                eprintln!("Could not write the agent list as JSON: {}", e);
+                return 1;
+            },
+        }
+    } else {
+        let table = if with_session {
+            agent_detect::agent_table_with_sessions(agents)
+        } else {
+            agent_detect::agent_table(agents)
+        };
+        for line in table {
+            println!("{}", line);
+        }
+    }
+    0
 }
 
 /// What one question got, on a connection that is about to be asked another.
@@ -2473,6 +3694,8 @@ fn wait_for_ready(
         }
     };
     os_input.send_to_server(ClientToServerMsg::ClientExited);
+                "it reports no agent state (OSC 7501), so nothing can say it is blocked. claude, \
+                 pi and agy report one; codex reports one through the hooks `zellij setup \
     answer
 }
 
@@ -2630,10 +3853,1351 @@ pub fn start_subscribe_client(
     os_input.send_to_server(ClientToServerMsg::ClientExited);
 }
 
+/// fork addition: what `zellij action send-message` was asked to do.
+pub struct SendMessageRequest {
+    pub to: Option<String>,
+    pub reply_to: Option<String>,
+    pub text: String,
+    pub expire_s: u64,
+    pub wait_s: Option<u64>,
+    pub from: Option<String>,
+    pub from_name: Option<String>,
+    pub from_tab: Option<String>,
+    /// The person whose own words the message relays, by name; `None` for the agent's own.
+    pub from_person: Option<String>,
+    /// The sender asks to be told when a held message is delivered.
+    pub receipt: bool,
+    pub json: bool,
+    /// The config's `default_harness`: started in a target tab or pane that runs no agent.
+    pub default_harness: Option<String>,
+    /// The config's `project_markers`: how a pane's project is found.
+    pub project_markers: zellij_utils::project::ProjectMarkers,
+}
+
+/// fork addition: where a `--reply-to <id>` goes: the sender of message `id`, looked up only in
+/// `own_session`, the session the replying pane is in. Ids are small numbers that repeat from
+/// session to session, so a miss there is a miss, never a match somewhere else. `lookup` asks one
+/// session for one message. Returns the sender's handle and the one session to find it in.
+pub fn reply_target(
+    id: &str,
+    own_session: Option<&str>,
+    lookup: impl Fn(&str, &str) -> Result<Option<zellij_utils::agent_mail::MessageRecord>, String>,
+) -> Result<(String, Vec<String>), String> {
+    use zellij_utils::agent_mail::Address;
+    let Some(own) = own_session else {
+        return Err(
+            "--reply-to looks the message up in the session that delivered it: run it \
+                    inside that session, or pass --session."
+                .to_owned(),
+        );
+    };
+    let Some(record) = lookup(own, id)? else {
+        return Err(format!("No message '{}' in session '{}'.", id, own));
+    };
+    let Some(address) = Address::parse(&record.from) else {
+        return Err(format!(
+            "Message {} carries no address to reply to: '{}'.",
+            id, record.from
+        ));
+    };
+    if !address.host.is_empty() && !is_this_host(&address.host) {
+        return Err(format!(
+            id, address.host, id, address.session, address.handle
+        ));
+    }
+    Ok((address.handle, vec![address.session]))
+}
+
+/// fork addition: `zellij action send-message`.
+///
+/// Resolves the target against the agents of `sessions` (or, for a reply, against the session the
+/// answered message came from), then hands the message to that session's server, which types it in
+/// or holds it. See `zellij_utils::agent_mail`.
+///
+/// Exit 0 for `delivered` and `queued`. Exit 2 for `refused`, `expired`, and a target that names no
+/// agent, several, or a pane without one. Exit 1 for a session that could not be asked.
+pub fn start_send_message_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    own_session: Option<&str>,
+    sessions: &[String],
+    request: SendMessageRequest,
+) -> i32 {
+    let text = if request.text == "-" {
+        let mut text = String::new();
+        if let Err(e) = io::Read::read_to_string(&mut io::stdin(), &mut text) {
+            eprintln!("Could not read the message from stdin: {}", e);
+            return 1;
+        }
+        text
+    } else {
+        request.text.clone()
+    };
+    if text.trim().is_empty() {
+        eprintln!("The message is empty.");
+        return 2;
+    }
+    let (target, scope): (String, Vec<String>) = match (&request.reply_to, &request.to) {
+        (_, Some(to)) => (to.clone(), sessions.to_vec()),
+        (Some(id), None) => {
+            let lookup = |session: &str, id: &str| {
+                message_records(make_os_input(), session, Some(id))
+                    .map(|mut records| (!records.is_empty()).then(|| records.remove(0)))
+            };
+            match reply_target(id, own_session, lookup) {
+                Ok(target) => target,
+                Err(message) => {
+                    eprintln!("{}", message);
+                    return 2;
+                },
+            }
+        },
+        (None, None) => {
+            eprintln!("Pass --to <agent> or --reply-to <message id>.");
+            return 2;
+        },
+    };
+
+    // every pane of every session in scope, and the agents among them
+    let listed = match listed_sessions(make_os_input, &scope) {
+        Ok(listed) => listed,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    let (candidates, roots) = candidates_from(&listed, &request.project_markers);
+    let resolved = crate::agent_send::resolve(&target, &candidates);
+    let no_agent = matches!(
+        resolved,
+        crate::agent_send::Resolved::NotAgent { .. } | crate::agent_send::Resolved::Nothing(_)
+    );
+    let place = no_agent
+        .then(|| crate::agent_send::harness_place(&target, &candidates))
+        .flatten();
+    if let Some(crate::agent_send::HarnessPlace::ResumePending {
+        session,
+        handle,
+        prefill,
+    }) = &place
+    {
+        eprintln!(
+            "{}/{} holds an agent waiting to be resumed: `{}` is typed at its prompt and has not \
+             run. Nothing was sent, and no second agent was started beside it. Press Enter there \
+             (zellij_write_input submit=true) to resume it, then send again.",
+            session, handle, prefill
+        );
+        return 2;
+    }
+    if let (Some(harness), Some(place)) = (&request.default_harness, place) {
+        match start_default_harness(make_os_input, harness, place) {
+            Ok(started) => {
+                eprintln!("{}", started.line);
+                // the server holds the message as `starting` until the harness reports, then types
+                // it in once it is idle: its first prompt
+                return deliver_message(
+                    make_os_input,
+                    &request,
+                    text,
+                    started.session,
+                    started.terminal_id,
+                );
+            },
+            Err(message) => {
+                eprintln!("{}", message);
+                return 2;
+            },
+        }
+    }
+    let folder_hint = || {
+        let word = target.rsplit('/').next().unwrap_or(&target);
+        match zellij_utils::project::folder_beside(
+            word,
+            roots.iter().map(|root| root.as_path()),
+            &request.project_markers,
+        ) {
+            Some(folder) => format!(
+                "No tab works in project '{}'. Its folder is {}: open a tab there (zellij action \
+                 new-tab --cwd {}) and start an agent in it, then send again.",
+                folder.name,
+                folder.root.display(),
+                folder.root.display()
+            ),
+            None => format!(
+                "No tab works in a project named '{}', and no folder of that name sits beside \
+                 the projects the open tabs work in.",
+                word
+            ),
+        }
+    };
+    let (session, terminal_id) = match resolved {
+        crate::agent_send::Resolved::One {
+            session,
+            terminal_id,
+        } => (session, terminal_id),
+        crate::agent_send::Resolved::Project { project, matches } => {
+            let pick = &matches[0];
+            if matches.len() > 1 {
+                eprintln!(
+                    "{} agents work in project '{}'; sending to {}/{}. The others, by handle \
+                     (send to one with --to <session>/<handle>):",
+                    matches.len(),
+                    project,
+                    pick.session,
+                    pick.handle
+                );
+                matches[1..]
+                    .iter()
+                    .for_each(|other| eprintln!("  {}", other.line));
+            }
+            (pick.session.clone(), pick.terminal_id)
+        },
+        crate::agent_send::Resolved::NotAgent { session, handle } => {
+            eprintln!(
+                "{}/{} runs no coding agent, so there is nobody to message. Type into it with zellij_write_input, or zellij action paste.",
+                session, handle
+            );
+            return 2;
+        },
+        crate::agent_send::Resolved::Nothing(lines) if lines.is_empty() => {
+            eprintln!(
+                "No agent answers to '{}': no coding agent runs in {}.",
+                target,
+                if scope.len() == 1 {
+                    format!("session '{}'", scope[0])
+                } else {
+                    "any session on this machine".to_owned()
+                }
+            );
+            eprintln!("{}", folder_hint());
+            return 2;
+        },
+        crate::agent_send::Resolved::Nothing(lines) => {
+            eprintln!("No agent answers to '{}'. The agents:", target);
+            lines.iter().for_each(|line| eprintln!("  {}", line));
+            eprintln!("{}", folder_hint());
+            return 2;
+        },
+        crate::agent_send::Resolved::Several(lines) => {
+            eprintln!(
+                "'{}' names {} agents; pass a handle, or session/handle:",
+                target,
+                lines.len()
+            );
+            lines.iter().for_each(|line| eprintln!("  {}", line));
+            return 2;
+        },
+    };
+
+    let project = candidates
+        .iter()
+        .find(|c| {
+            c.session == session
+                && !c.pane.pane_info.is_plugin
+                && c.pane.pane_info.id == terminal_id
+        })
+        .and_then(|c| c.project.clone());
+    let code = deliver_message(make_os_input, &request, text, session, terminal_id);
+    // a message an agent got (delivered or held) is one use of its project here; a session's own
+    // notice is not
+    let notice = request
+        .from
+        .as_deref()
+        .is_some_and(zellij_utils::agent_mail::is_session_sender);
+    if let (0, Some(project), false) = (code, project, notice) {
+        let _ = zellij_utils::project_usage::record(
+            &project,
+            zellij_utils::project_usage::Use::Message {
+                from_person: request.from_person.is_some(),
+            },
+        );
+    }
+    code
+}
+
+/// Every pane of every session in `scope`, and the agents among them. With several sessions, one
+/// that does not answer is said on stderr and left out; with one, it is the error.
+fn listed_sessions(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    scope: &[String],
+) -> Result<Vec<(String, Vec<PaneListEntry>, ListAgentsResponse)>, String> {
+    let mut listed = Vec::new();
+    let own_session = zellij_utils::sessions::own_session_name();
+    for session in scope {
+        match panes_of_session(make_os_input(), session) {
+            Ok(panes) => {
+                let mut agents = active_agents(panes.clone());
+                // the caller is never the agent a word names; see `agent_send::resolve`
+                agent_detect::mark_self(
+                    &mut agents,
+                    std::env::var("ZELLIJ_PANE_ID")
+                        .ok()
+                        .and_then(|id| id.parse().ok()),
+                    own_session.as_deref() == Some(session.as_str()),
+                );
+                listed.push((session.clone(), panes, agents));
+            },
+            Err(message) if scope.len() > 1 => eprintln!("session '{}': {}", session, message),
+            Err(message) => return Err(message),
+        }
+    }
+    Ok(listed)
+}
+
+/// The live panes of `listed` as the target search sees them, each with its project, and the
+/// roots of the projects found.
+fn candidates_from<'a>(
+    listed: &'a [(String, Vec<PaneListEntry>, ListAgentsResponse)],
+    markers: &zellij_utils::project::ProjectMarkers,
+) -> (
+    Vec<crate::agent_send::Candidate<'a>>,
+    Vec<std::path::PathBuf>,
+) {
+    let mut projects = zellij_utils::project::ProjectCache::new(markers);
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let candidates = listed
+        .iter()
+        .flat_map(|(session, panes, agents)| {
+            panes
+                .iter()
+                .filter(|pane| !pane.pane_info.exited && !pane.pane_info.is_held)
+                .map(move |pane| (session, pane, agents))
+        })
+        .map(|(session, pane, agents)| {
+            let project = (!pane.pane_info.is_plugin)
+                .then(|| zellij_utils::project::pane_dir(&pane.pane_info))
+                .flatten()
+                .and_then(|dir| projects.project_of(dir));
+            if let Some(project) = &project {
+                roots.push(project.root.clone());
+            }
+            crate::agent_send::Candidate {
+                session: session.as_str(),
+                pane,
+                // a plugin pane and a terminal pane can share a number; agents are terminals
+                agent: agents
+                    .iter()
+                    .find(|a| a.pane_id == pane.pane_info.id)
+                    .filter(|_| !pane.pane_info.is_plugin),
+                project: project.map(|project| project.name),
+            }
+        })
+        .collect();
+    roots.sort();
+    roots.dedup();
+    (candidates, roots)
+}
+
+/// fork addition: one agent `find-agent` reached.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FoundAgent {
+    pub session: String,
+    pub handle: String,
+    pub terminal_id: u32,
+    /// The agent on one line, as a miss lists it.
+    pub line: String,
+}
+
+/// fork addition: a pane `find-agent` names that is not an agent: a tab a default harness would
+/// start in, or a pane holding a resume line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FoundPane {
+    pub session: String,
+    /// The tab's name, for a place; the pane's handle, for a waiting resume.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<String>,
+}
+
+/// fork addition: what `zellij action find-agent --json` prints.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FindAgentAnswer {
+    pub word: String,
+    /// `handle`, `name`, `project`, `pending` (a tab whose agent waits to be resumed), `place`
+    /// (a tab with no agent that a default harness would start in), `several` (a name several
+    /// agents answer to), `not_agent` (a handle that names a shell) or `none`.
+    pub tier: String,
+    /// The agents reached, the pick first; every candidate for `several`.
+    #[serde(default)]
+    pub agents: Vec<FoundAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<FoundPane>,
+    /// A folder named like the word, beside the known projects, when nothing was reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The lines `send-message` would print for a miss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    /// How much `project` has been used on this machine lately (`zellij_utils::project_usage`):
+    /// the score as of now and the seconds since the last use. An older build leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<zellij_utils::project_usage::Usage>,
+}
+
+/// fork addition: which agent `word` reaches among the sessions of `sessions`, by the tiers of
+/// `agent_send::resolve`, and what `send-message` would do when it reaches none.
+///
+/// A tab with no agent is a `place` only when `default_harness` is set, so `send-message` there
+/// would start one; without it, it is `none`.
+pub fn find_agent(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    word: &str,
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> Result<FindAgentAnswer, String> {
+    let listed = listed_sessions(make_os_input, sessions)?;
+    let (candidates, roots) = candidates_from(&listed, markers);
+    Ok(answer_for(
+        word,
+        &candidates,
+        &roots,
+        markers,
+        default_harness,
+    ))
+}
+
+/// fork addition: what `zellij action find-agent --index --json` prints: the answer for every
+/// word this machine would reach something with, keyed by the word in lower case.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FindAgentIndex {
+    pub words: std::collections::BTreeMap<String, FindAgentAnswer>,
+}
+
+/// fork addition: [`find_agent`] for every word that reaches something here, from one listing.
+///
+/// The words are the agents' handles and names, the tab names, and the projects of the panes. A
+/// word that reaches nothing is left out, so a caller reading the index treats a missing word as
+/// a miss that a live `find-agent` should confirm. No `folder` is looked for: it belongs to a miss.
+pub fn find_agent_index(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> Result<FindAgentIndex, String> {
+    let listed = listed_sessions(make_os_input, sessions)?;
+    let (candidates, roots) = candidates_from(&listed, markers);
+    Ok(index_of(&candidates, &roots, markers, default_harness))
+}
+
+fn index_of(
+    candidates: &[crate::agent_send::Candidate],
+    roots: &[std::path::PathBuf],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> FindAgentIndex {
+    let mut words: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for c in candidates.iter().filter(|c| !c.pane.pane_info.is_plugin) {
+        if let Some(agent) = c.agent {
+            words.insert(agent.handle.clone());
+            words.extend(agent.agent.name.clone());
+        }
+        words.insert(c.pane.tab_name.clone());
+        words.extend(c.project.clone());
+    }
+    let mut index = FindAgentIndex::default();
+    for word in words {
+        let key = word.to_ascii_lowercase();
+        if key.is_empty() || key.contains('/') || index.words.contains_key(&key) {
+            continue;
+        }
+        let answer = answer_for(&key, candidates, roots, markers, default_harness);
+        if answer.tier != "none" {
+            index.words.insert(key, answer);
+        }
+    }
+    index
+}
+
+/// The answer for `word` among `candidates`, as [`find_agent`] gives it.
+fn answer_for(
+    word: &str,
+    candidates: &[crate::agent_send::Candidate],
+    roots: &[std::path::PathBuf],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> FindAgentAnswer {
+    use crate::agent_send::{HarnessPlace, Resolved};
+    let handle_of = |session: &str, terminal_id: u32| {
+        candidates
+            .iter()
+            .find(|c| {
+                c.session == session
+                    && !c.pane.pane_info.is_plugin
+                    && c.pane.pane_info.id == terminal_id
+            })
+            .map(|c| c.pane.pane_info.handle.clone())
+            .unwrap_or_default()
+    };
+    let mut answer = FindAgentAnswer {
+        word: word.to_owned(),
+        ..Default::default()
+    };
+    let exact = {
+        let bare = word.rsplit('/').next().unwrap_or(word);
+        let id = bare
+            .strip_prefix("terminal_")
+            .unwrap_or(bare)
+            .parse::<u32>()
+            .ok();
+        candidates.iter().any(|c| {
+            !c.pane.pane_info.is_plugin
+                && (c.pane.pane_info.handle == bare || id == Some(c.pane.pane_info.id))
+        })
+    };
+    match crate::agent_send::resolve(word, &candidates) {
+        Resolved::One {
+            session,
+            terminal_id,
+        } => {
+            answer.tier = if exact { "handle" } else { "name" }.to_owned();
+            let reached = candidates.iter().find(|c| {
+                c.session == session
+                    && !c.pane.pane_info.is_plugin
+                    && c.pane.pane_info.id == terminal_id
+            });
+            answer.project = reached.and_then(|c| c.project.clone());
+            let line = reached.map(crate::agent_send::describe);
+            answer.usage = answer
+                .project
+                .as_deref()
+                .and_then(zellij_utils::project_usage::usage);
+            let handle = handle_of(&session, terminal_id);
+            answer.agents.push(FoundAgent {
+                line: line.unwrap_or_else(|| format!("{}/{}", session, handle)),
+                session,
+                handle,
+                terminal_id,
+            });
+            return answer;
+        },
+        Resolved::Project { project, matches } => {
+            answer.tier = "project".to_owned();
+            answer.usage = zellij_utils::project_usage::usage(&project);
+            answer.project = Some(project);
+            answer.agents = matches
+                .into_iter()
+                .map(|m| FoundAgent {
+                    session: m.session,
+                    handle: m.handle,
+                    terminal_id: m.terminal_id,
+                    line: m.line,
+                })
+                .collect();
+            return answer;
+        },
+        Resolved::Several(lines) => {
+            answer.tier = "several".to_owned();
+            answer.lines = lines;
+            return answer;
+        },
+        Resolved::NotAgent { session, handle } => {
+            answer.tier = "not_agent".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: handle,
+                prefill: None,
+            });
+        },
+        Resolved::Nothing(lines) => {
+            answer.tier = "none".to_owned();
+            answer.lines = lines;
+        },
+    }
+    match crate::agent_send::harness_place(word, &candidates) {
+        Some(HarnessPlace::ResumePending {
+            session,
+            handle,
+            prefill,
+        }) => {
+            answer.tier = "pending".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: handle,
+                prefill: Some(prefill),
+            });
+        },
+        Some(HarnessPlace::NewPaneIn {
+            session, tab_name, ..
+        }) if answer.tier == "none" && default_harness => {
+            answer.tier = "place".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: tab_name,
+                prefill: None,
+            });
+            answer.usage = zellij_utils::project_usage::usage(word);
+        },
+        Some(HarnessPlace::TypeInto {
+            session,
+            terminal_id,
+        }) if answer.tier == "none" && default_harness => {
+            let tab = candidates
+                .iter()
+                .find(|c| c.session == session && c.pane.pane_info.id == terminal_id)
+                .map(|c| c.pane.tab_name.clone())
+                .unwrap_or_default();
+            answer.tier = "place".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: tab,
+                prefill: None,
+            });
+            answer.usage = zellij_utils::project_usage::usage(word);
+        },
+        _ => {},
+    }
+    if answer.tier == "none" {
+        let bare = word.rsplit('/').next().unwrap_or(word);
+        answer.folder = zellij_utils::project::folder_beside(
+            bare,
+            roots.iter().map(|root| root.as_path()),
+            markers,
+        )
+        .map(|folder| folder.root.display().to_string());
+    }
+    answer
+}
+
+/// fork addition: `zellij action find-agent --index`, always as JSON.
+pub fn start_find_agent_index_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> i32 {
+    match find_agent_index(make_os_input, sessions, markers, default_harness) {
+        Ok(index) => {
+            println!(
+                "{}",
+                serde_json::to_string(&index).unwrap_or_else(|_| "{}".to_owned())
+            );
+            0
+        },
+        Err(message) => {
+            eprintln!("{}", message);
+            1
+        },
+    }
+}
+
+/// fork addition: `zellij action find-agent`.
+pub fn start_find_agent_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    word: &str,
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+    json: bool,
+) -> i32 {
+    let answer = match find_agent(make_os_input, sessions, word, markers, default_harness) {
+        Ok(answer) => answer,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&answer).unwrap_or_else(|_| "{}".to_owned())
+        );
+        return 0;
+    }
+    println!("{}: {}", answer.word, answer.tier);
+    for agent in &answer.agents {
+        println!("  {}", agent.line);
+    }
+    if let Some(pane) = &answer.pane {
+        println!(
+            "  {}/{}{}",
+            pane.session,
+            pane.name,
+            pane.prefill
+                .as_deref()
+                .map(|line| format!("  waiting: {}", line))
+                .unwrap_or_default()
+        );
+    }
+    for line in &answer.lines {
+        println!("  {}", line);
+    }
+    if let Some(folder) = &answer.folder {
+        println!("  folder: {}", folder);
+    }
+    0
+}
+
+/// A default harness that was started for a message, and where.
+struct StartedHarness {
+    session: String,
+    terminal_id: u32,
+    /// What was done, for stderr: `started claude in work/sunny-otter (tab notes)`.
+    line: String,
+}
+
+/// How long a started harness has to show up as an agent in its pane.
+const HARNESS_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a new pane's shell has to be ready for the harness command.
+const HARNESS_SHELL_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Start `harness` at `place`: type it into the idle shell, or open a pane in the tab without
+/// focus and type it there once its shell is ready. Then wait for the pane to run it as an agent.
+///
+/// The idle shell is read again just before the command is typed, so a person who started typing
+/// since the target was resolved gets a new pane instead. The two steps are still two requests to
+/// the server: a key that lands between the re-read and the write mixes with the command.
+fn start_default_harness(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    harness: &str,
+    place: crate::agent_send::HarnessPlace,
+) -> Result<StartedHarness, String> {
+    use crate::agent_send::HarnessPlace;
+    let Some(kind) = agent_detect::harness_for_command(harness).map(|h| h.kind) else {
+        return Err(format!(
+            "default_harness {:?} is not a coding agent this build recognises, so nothing was started.",
+            harness
+        ));
+    };
+    // Any harness may report its state once its hooks are in (`zellij setup --agent-hooks`). The
+    // session holds the message as `starting` for `agent_mail::STARTUP_MS`, and refuses it as
+    // `no_state`, naming the hooks, if the harness never reports.
+    let pane_row = |session: &str, terminal_id: u32| -> Result<Option<PaneListEntry>, String> {
+        Ok(panes_of_session(make_os_input(), session)?
+            .into_iter()
+            .find(|pane| !pane.pane_info.is_plugin && pane.pane_info.id == terminal_id))
+    };
+    let (session, terminal_id, how) = match place {
+        HarnessPlace::TypeInto {
+            session,
+            terminal_id,
+        } => {
+            let still_idle = pane_row(&session, terminal_id)?.is_some_and(|pane| {
+                crate::agent_send::is_idle_shell(&crate::agent_send::Candidate {
+                    session: &session,
+                    pane: &pane,
+                    agent: None,
+                    project: None,
+                })
+            });
+            if still_idle {
+                (session, terminal_id, "in its idle shell")
+            } else {
+                let pane = pane_row(&session, terminal_id)?.ok_or_else(|| {
+                    format!(
+                        "terminal_{} closed before the harness started.",
+                        terminal_id
+                    )
+                })?;
+                let terminal_id = open_shell_pane(make_os_input, &session, pane.pane_info.tab_id)?;
+                (session, terminal_id, "in a new pane")
+            }
+        },
+        HarnessPlace::NewPaneIn {
+            session, tab_id, ..
+        } => {
+            let terminal_id = open_shell_pane(make_os_input, &session, tab_id)?;
+            (session, terminal_id, "in a new pane")
+        },
+        HarnessPlace::ResumePending {
+            session, handle, ..
+        } => {
+            return Err(format!(
+                "{}/{} holds an agent waiting to be resumed; no second one was started.",
+                session, handle
+            ))
+        },
+    };
+    ask(
+        make_os_input(),
+        &session,
+        Action::WriteCharsToPaneId {
+            chars: format!("{}\r", harness),
+            pane_id: PaneId::Terminal(terminal_id),
+        },
+        "the harness command",
+    )?;
+    let deadline = Instant::now() + HARNESS_START_TIMEOUT;
+    loop {
+        let row = pane_row(&session, terminal_id)?.ok_or_else(|| {
+            format!(
+                "terminal_{} closed while {} was starting.",
+                terminal_id, harness
+            )
+        })?;
+        if row.agent.as_ref().is_some_and(|agent| agent.kind == kind) {
+            return Ok(StartedHarness {
+                line: format!(
+                    "started {} {} {}/{} (tab {}); the message goes in once it reports idle",
+                    harness, how, session, row.pane_info.handle, row.tab_name
+                ),
+                session,
+                terminal_id,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "typed {:?} into {}/{}, and no {} showed up there in {}s. Nothing was sent.",
+                harness,
+                session,
+                row.pane_info.handle,
+                kind,
+                HARNESS_START_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Open a shell pane in `tab_id` without taking anyone's focus, and wait for its shell.
+fn open_shell_pane(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session: &str,
+    tab_id: usize,
+) -> Result<u32, String> {
+    let lines = ask(
+        make_os_input(),
+        session,
+        Action::NewTiledPane {
+            direction: None,
+            command: None,
+            pane_name: None,
+            near_current_pane: false,
+            no_focus: true,
+            borderless: None,
+            border_style: None,
+            tab_id: Some(tab_id),
+        },
+        "a new pane",
+    )?;
+    let terminal_id = lines
+        .iter()
+        .find_map(|line| {
+            let (_, id) = line.split_once("terminal_")?;
+            id.trim().parse::<u32>().ok()
+        })
+        .ok_or_else(|| format!("The session did not say which pane it made: {:?}", lines))?;
+    wait_for_ready(
+        make_os_input,
+        session,
+        PaneId::Terminal(terminal_id),
+        Duration::from_millis(500),
+        Some(Instant::now() + HARNESS_SHELL_READY_TIMEOUT),
+    )
+    .map_err(|miss| match miss {
+        WaitMiss::Failed(message) | WaitMiss::Missed(message) => message,
+    })?;
+    Ok(terminal_id)
+}
+
+/// Hand the message for `terminal_id` to `session`, and report what became of it.
+fn deliver_message(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    request: &SendMessageRequest,
+    text: String,
+    session: String,
+    terminal_id: u32,
+) -> i32 {
+    use zellij_utils::agent_mail::Status;
+    let (from, own_name, own_tab) = match &request.from {
+        Some(from) => (from.clone(), None, None),
+        None => sender_address(make_os_input),
+    };
+    let action = Action::SendMessage {
+        terminal_id,
+        text,
+        from,
+        from_name: request.from_name.clone().or(own_name),
+        from_tab: request.from_tab.clone().or(own_tab),
+        from_person: request.from_person.clone(),
+        reply_to: request.reply_to.clone(),
+        expire_s: request.expire_s,
+        receipt: request.receipt,
+    };
+    let mut record = match ask(make_os_input(), &session, action, "the message").and_then(|lines| {
+        serde_json::from_str::<zellij_utils::agent_mail::MessageRecord>(
+            lines.first().map(String::as_str).unwrap_or(""),
+        )
+        .map_err(|e| format!("Could not read the session's answer: {}", e))
+    }) {
+        Ok(record) => record,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    if let (Some(wait_s), Status::Queued) = (request.wait_s, record.status) {
+        let deadline = Instant::now() + Duration::from_secs(wait_s);
+        while record.status == Status::Queued && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+            match message_records(make_os_input(), &session, Some(&record.id)) {
+                Ok(mut records) if !records.is_empty() => record = records.remove(0),
+                _ => break,
+            }
+        }
+    }
+    if request.json {
+        println!("{}", serde_json::to_string(&record).unwrap_or_default());
+    } else {
+        println!("{}", record.line());
+    }
+    match record.status {
+        Status::Delivered | Status::Queued => 0,
+        Status::Refused | Status::Expired | Status::Cancelled => 2,
+    }
+}
+
+/// fork addition: `zellij action message-status`.
+pub fn start_message_status_client(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+    id: Option<&str>,
+    output_json: bool,
+) -> i32 {
+    match message_records(os_input, session_name, id) {
+        Ok(records) => {
+            if output_json {
+                let json = match (id, records.first()) {
+                    (Some(_), Some(record)) => serde_json::to_string(record),
+                    _ => serde_json::to_string(&records),
+                };
+                println!("{}", json.unwrap_or_default());
+            } else {
+                records
+                    .iter()
+                    .for_each(|record| println!("{}", record.line()));
+            }
+            0
+        },
+        Err(message) => {
+            eprintln!("{}", message);
+            2
+        },
+    }
+}
+
+/// What a one-message command prints and its exit status: stdout, stderr, exit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MessageOutcome {
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub exit: i32,
+}
+
+impl MessageOutcome {
+    fn print(self) -> i32 {
+        if let Some(stdout) = self.stdout {
+            println!("{}", stdout);
+        }
+        if let Some(stderr) = self.stderr {
+            eprintln!("{}", stderr);
+        }
+        self.exit
+    }
+
+    fn failed(line: String) -> MessageOutcome {
+        MessageOutcome {
+            stdout: None,
+            stderr: Some(line),
+            exit: 1,
+        }
+    }
+}
+
+fn no_such_message(id: &str, session_name: &str) -> String {
+    format!(
+        "No message '{}' in session {}. Ids are counted per receiving session; `zellij action message-status` lists the ones this session holds or delivered lately.",
+        id, session_name
+    )
+}
+
+/// fork addition: `zellij action message-show`.
+pub fn start_message_show_client(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+    id: &str,
+    output_json: bool,
+) -> i32 {
+    let answer = ask(
+        os_input,
+        session_name,
+        Action::MessageShow { id: id.to_owned() },
+        id,
+    );
+    message_show_outcome(answer, id, session_name, output_json).print()
+}
+
+/// What `message-show` prints for the session's answer: the text, or with `json` the record plus
+/// `text`. The text loses every control character but newline and tab, as it does in the paste.
+pub fn message_show_outcome(
+    answer: Result<Vec<String>, String>,
+    id: &str,
+    session_name: &str,
+    output_json: bool,
+) -> MessageOutcome {
+    let lines = match answer {
+        Ok(lines) => lines,
+        Err(message) => return MessageOutcome::failed(message),
+    };
+    let found = serde_json::from_str::<Option<serde_json::Map<String, serde_json::Value>>>(
+        lines.first().map(String::as_str).unwrap_or("null"),
+    );
+    let mut found = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return MessageOutcome::failed(no_such_message(id, session_name)),
+        Err(e) => {
+            return MessageOutcome::failed(format!("Could not read the session's answer: {}", e))
+        },
+    };
+    let text = zellij_utils::agent_mail::sanitize(
+        found
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    );
+    let stdout = if output_json {
+        found.insert("text".to_owned(), serde_json::Value::String(text));
+        serde_json::to_string(&found).unwrap_or_default()
+    } else {
+        text
+    };
+    MessageOutcome {
+        stdout: Some(stdout),
+        stderr: None,
+        exit: 0,
+    }
+}
+
+/// fork addition: `zellij action message-cancel`.
+pub fn start_message_cancel_client(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+    id: &str,
+    output_json: bool,
+) -> i32 {
+    let answer = ask(
+        os_input,
+        session_name,
+        Action::MessageCancel { id: id.to_owned() },
+        id,
+    );
+    message_cancel_outcome(answer, id, session_name, output_json).print()
+}
+
+/// What `message-cancel` prints for the session's answer. A cancelled record is a success, also
+/// one cancelled by an earlier call; a record in any other state could not be cancelled, exit 1,
+/// and with `json` its record still goes to stdout.
+pub fn message_cancel_outcome(
+    answer: Result<Vec<String>, String>,
+    id: &str,
+    session_name: &str,
+    output_json: bool,
+) -> MessageOutcome {
+    use zellij_utils::agent_mail::{MessageRecord, Status};
+    let lines = match answer {
+        Ok(lines) => lines,
+        Err(message) => return MessageOutcome::failed(message),
+    };
+    let record = match serde_json::from_str::<Option<MessageRecord>>(
+        lines.first().map(String::as_str).unwrap_or("null"),
+    ) {
+        Ok(Some(record)) => record,
+        Ok(None) => return MessageOutcome::failed(no_such_message(id, session_name)),
+        Err(e) => {
+            return MessageOutcome::failed(format!("Could not read the session's answer: {}", e))
+        },
+    };
+    let shown = if output_json {
+        serde_json::to_string(&record).unwrap_or_default()
+    } else {
+        record.line()
+    };
+    if record.status == Status::Cancelled {
+        return MessageOutcome {
+            stdout: Some(shown),
+            stderr: None,
+            exit: 0,
+        };
+    }
+    MessageOutcome {
+        stdout: output_json.then_some(shown),
+        stderr: Some(format!(
+            "Message {} is {}, not held, so it cannot be cancelled: only a queued message can.",
+            record.id,
+            record.status.as_str()
+        )),
+        exit: 1,
+    }
+}
+
+fn message_records(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+    id: Option<&str>,
+) -> Result<Vec<zellij_utils::agent_mail::MessageRecord>, String> {
+    let lines = ask(
+        os_input,
+        session_name,
+        Action::MessageStatus {
+            id: id.map(str::to_owned),
+        },
+        id.unwrap_or("the messages"),
+    )?;
+    serde_json::from_str(lines.first().map(String::as_str).unwrap_or("[]"))
+        .map_err(|e| format!("Could not read the session's messages: {}", e))
+}
+
+/// This pane's address, `host/session/handle`, the name of the agent in it and the name of its tab,
+/// from the environment zellij gives every pane. Outside a pane, `host/-/cli`.
+fn sender_address(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+) -> (String, Option<String>, Option<String>) {
+    let host = zellij_utils::shared::short_hostname();
+    let session = zellij_utils::sessions::own_session_name();
+    let pane_id: Option<u32> = std::env::var("ZELLIJ_PANE_ID")
+        .ok()
+        .and_then(|id| id.parse().ok());
+    let (Some(session), Some(pane_id)) = (session, pane_id) else {
+        return (format!("{}/-/cli", host), None, None);
+    };
+    let Ok(panes) = panes_of_session(make_os_input(), &session) else {
+        return (
+            format!("{}/{}/terminal_{}", host, session, pane_id),
+            None,
+            None,
+        );
+    };
+    let pane = panes
+        .iter()
+        .find(|pane| !pane.pane_info.is_plugin && pane.pane_info.id == pane_id);
+    let handle = pane
+        .map(|pane| pane.pane_info.handle.clone())
+        .filter(|handle| !handle.is_empty())
+        .unwrap_or_else(|| format!("terminal_{}", pane_id));
+    let name = pane
+        .and_then(|pane| pane.agent.as_ref())
+        .and_then(|agent| agent.name.clone());
+    let tab = pane
+        .map(|pane| pane.tab_name.clone())
+        .filter(|tab| !tab.is_empty());
+    (format!("{}/{}/{}", host, session, handle), name, tab)
+}
+
+/// Whether `host` names this machine: its short name, or a longer name that starts with it.
+fn is_this_host(host: &str) -> bool {
+    let local = zellij_utils::shared::short_hostname();
+    host == local || host.split('.').next() == Some(local)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use zellij_utils::data::{NewPanePlacement, UnblockCondition};
+
+    /// A terminal pane in `tab`, with an agent when `agent` names its kind and name.
+    fn index_pane(id: u32, handle: &str, tab: &str) -> PaneListEntry {
+        PaneListEntry {
+            pane_info: zellij_utils::data::PaneInfo {
+                id,
+                handle: handle.to_owned(),
+                tab_id: tab.bytes().map(usize::from).sum(),
+                ..Default::default()
+            },
+            tab_position: 0,
+            tab_name: tab.to_owned(),
+            agent: None,
+            command_state: None,
+            last_command_exit_code: None,
+            program_status: None,
+            input_since_prompt: false,
+            input_since_state: false,
+            prefilled_command: None,
+            queued_messages: 0,
+            last_agent: None,
+        }
+    }
+
+    fn index_agent(pane: &PaneListEntry, name: Option<&str>) -> zellij_utils::data::AgentListEntry {
+        zellij_utils::data::AgentListEntry {
+            is_self: false,
+            handle: pane.pane_info.handle.clone(),
+            pane_id: pane.pane_info.id,
+            tab_id: pane.pane_info.tab_id,
+            tab_position: 0,
+            tab_name: pane.tab_name.clone(),
+            title: String::new(),
+            agent: zellij_utils::agent_detect::PaneAgent {
+                kind: "claude".to_owned(),
+                name: name.map(str::to_owned),
+                agent_id: None,
+                source: "command".to_owned(),
+                session_source: None,
+            },
+            command: None,
+            cwd: None,
+            pid: None,
+            last_output_at: None,
+            program_status: None,
+            session: None,
+            queued_messages: 0,
+        }
+    }
+
+    #[test]
+    fn the_index_holds_the_answer_for_every_word_that_reaches_something() {
+        let panes = vec![
+            index_pane(1, "sunny-otter", "Docs"),
+            index_pane(2, "brisk-heron", "build"),
+            index_pane(3, "quiet-shell", "scratch"),
+        ];
+        let agents = vec![
+            index_agent(&panes[0], Some("scribe")),
+            index_agent(&panes[1], None),
+        ];
+        let candidates: Vec<crate::agent_send::Candidate> = panes
+            .iter()
+            .map(|pane| crate::agent_send::Candidate {
+                session: "work",
+                pane,
+                agent: agents.iter().find(|a| a.pane_id == pane.pane_info.id),
+                project: (pane.pane_info.id == 2).then(|| "handbook".to_owned()),
+            })
+            .collect();
+        let markers = zellij_utils::project::ProjectMarkers::default();
+        let index = index_of(&candidates, &[], &markers, false);
+        let tier = |word: &str| index.words.get(word).map(|a| a.tier.as_str());
+        assert_eq!(tier("sunny-otter"), Some("handle"));
+        assert_eq!(tier("scribe"), Some("name"));
+        // a tab's name is kept in lower case, and answers as the live lookup does
+        assert_eq!(tier("docs"), Some("name"));
+        assert_eq!(tier("handbook"), Some("project"));
+        assert_eq!(index.words["handbook"].agents[0].handle, "brisk-heron");
+        // a tab with no agent and no default harness reaches nothing, so it is left out
+        assert_eq!(tier("scratch"), None);
+        // each entry is the live answer for the word
+        for (word, answer) in &index.words {
+            assert_eq!(
+                answer,
+                &answer_for(word, &candidates, &[], &markers, false),
+                "{}",
+                word
+            );
+        }
+    }
+
+    fn stored_json(status: &str, text: &str) -> String {
+        serde_json::json!({
+            "id": "7", "status": status, "pane_id": "terminal_3", "handle": "sunny-otter",
+            "session": "work", "agent": "claude", "from": "boxa/work/brisk-heron",
+            "queued_at": 1, "expires_at": 2, "text": text,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn message_show_prints_the_whole_text_or_the_record_with_it() {
+        let answer = || Ok(vec![stored_json("queued", "Line one.\nLine two.\x1b[2J")]);
+        let plain = message_show_outcome(answer(), "7", "work", false);
+        assert_eq!(plain.exit, 0);
+        // the text as it would be pasted: no escape that could act on the reader's terminal
+        assert_eq!(plain.stdout.as_deref(), Some("Line one.\nLine two.[2J"));
+        let json = message_show_outcome(answer(), "7", "work", true);
+        let value: serde_json::Value = serde_json::from_str(&json.stdout.unwrap()).unwrap();
+        assert_eq!(value["status"], "queued");
+        assert_eq!(value["handle"], "sunny-otter");
+        assert_eq!(value["text"], "Line one.\nLine two.[2J");
+        let delivered = message_show_outcome(
+            Ok(vec![stored_json("delivered", "Done.")]),
+            "7",
+            "work",
+            false,
+        );
+        assert_eq!(delivered.stdout.as_deref(), Some("Done."));
+        // an id this session does not know: exit 1, one clear line
+        let miss = message_show_outcome(Ok(vec!["null".to_owned()]), "9", "work", false);
+        assert_eq!(miss.exit, 1);
+        assert_eq!(miss.stdout, None);
+        assert!(miss
+            .stderr
+            .unwrap()
+            .starts_with("No message '9' in session work."));
+    }
+
+    #[test]
+    fn message_cancel_succeeds_only_for_a_message_that_was_held() {
+        let cancelled =
+            message_cancel_outcome(Ok(vec![stored_json("cancelled", "x")]), "7", "work", false);
+        assert_eq!(
+            cancelled,
+            MessageOutcome {
+                stdout: Some("cancelled 7 for work/sunny-otter".to_owned()),
+                stderr: None,
+                exit: 0,
+            }
+        );
+        for status in ["delivered", "expired", "refused"] {
+            let refused =
+                message_cancel_outcome(Ok(vec![stored_json(status, "x")]), "7", "work", false);
+            assert_eq!(refused.exit, 1, "{status}");
+            assert_eq!(refused.stdout, None, "{status}");
+            assert_eq!(
+                refused.stderr.unwrap(),
+                format!(
+                    "Message 7 is {}, not held, so it cannot be cancelled: only a queued message can.",
+                    status
+                )
+            );
+        }
+        // --json still prints the record of one it could not cancel
+        let json =
+            message_cancel_outcome(Ok(vec![stored_json("delivered", "x")]), "7", "work", true);
+        assert_eq!(json.exit, 1);
+        assert!(json.stdout.unwrap().contains("\"status\":\"delivered\""));
+        let miss = message_cancel_outcome(Ok(vec!["null".to_owned()]), "9", "work", false);
+        assert_eq!(miss.exit, 1);
+        assert!(miss.stderr.unwrap().starts_with("No message '9'"));
+    }
+
+    /// Two sessions both hold a message 3, from different senders. A reply resolves in the
+    /// replying pane's own session only, and a miss there is a miss.
+    #[test]
+    fn a_reply_resolves_its_id_only_in_the_replying_session() {
+        use zellij_utils::agent_mail::MessageRecord;
+        let record = |session: &str, from: &str| -> MessageRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "3",
+                "status": "delivered",
+                "pane_id": "terminal_1",
+                "handle": "quiet-heron",
+                "session": session,
+                "from": from,
+                "queued_at": 0,
+                "expires_at": 0,
+            }))
+            .unwrap()
+        };
+        let lookup = |session: &str, id: &str| -> Result<Option<MessageRecord>, String> {
+            Ok(match (session, id) {
+                ("alpha", "3") => Some(record("alpha", "alpha/brisk-heron")),
+                ("beta", "3") => Some(record("beta", "beta/sunny-otter")),
+                ("gamma", _) => None,
+                _ => None,
+            })
+        };
+        assert_eq!(
+            reply_target("3", Some("alpha"), lookup),
+            Ok(("brisk-heron".to_owned(), vec!["alpha".to_owned()]))
+        );
+        assert_eq!(
+            reply_target("3", Some("beta"), lookup),
+            Ok(("sunny-otter".to_owned(), vec!["beta".to_owned()]))
+        );
+        let miss = reply_target("3", Some("gamma"), lookup).unwrap_err();
+        assert_eq!(miss, "No message '3' in session 'gamma'.");
+        let nowhere = reply_target("3", None, lookup).unwrap_err();
+        assert!(nowhere.contains("pass --session"), "{}", nowhere);
+    }
 
     #[test]
     fn whoami_names_the_caller_and_excludes_it_from_other_agents() {
@@ -2891,6 +5455,7 @@ mod tests {
                 },
                 tab_position: 0,
                 tab_name: "tab".to_owned(),
+                last_agent: None,
                 agent: None,
                 command_state: None,
                 last_command_exit_code: None,
@@ -3602,6 +6167,52 @@ mod tests {
     }
 }
 
+/// Attach the caller marker to JSON pane rows without changing the wire contract.
+fn pane_list_with_self(
+    lines: Vec<String>,
+    pane_id: Option<u32>,
+    same_session: bool,
+) -> Vec<String> {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&lines.join("\n")) else {
+        return lines;
+    };
+    let Some(rows) = value.as_array_mut() else {
+        return lines;
+    };
+    for row in rows {
+        let is_self = same_session
+            && pane_id.is_some()
+            && row.get("is_plugin").and_then(serde_json::Value::as_bool) != Some(true)
+            && pane_id.map(u64::from) == row.get("id").and_then(|id| id.as_u64());
+        if let Some(row) = row.as_object_mut() {
+            row.insert("self".into(), serde_json::Value::Bool(is_self));
+        }
+    }
+    serde_json::to_string_pretty(&value)
+        .map(|value| vec![value])
+        .unwrap_or(lines)
+}
+
+#[cfg(test)]
+mod pane_self_tests {
+    use super::*;
+    #[test]
+    fn json_panes_mark_only_the_callers_session_and_pane() {
+        let json = r#"[{"id":7},{"id":8},{"id":7,"is_plugin":true}]"#;
+        let rows: serde_json::Value =
+            serde_json::from_str(&pane_list_with_self(vec![json.into()], Some(7), true).join("\n"))
+                .unwrap();
+        assert_eq!(rows[0]["self"], true);
+        assert_eq!(rows[1]["self"], false);
+        assert_eq!(rows[2]["self"], false);
+        let rows: serde_json::Value = serde_json::from_str(
+            &pane_list_with_self(vec![json.into()], Some(7), false).join("\n"),
+        )
+        .unwrap();
+        assert_eq!(rows[0]["self"], false);
+    }
+}
+
 pub fn start_events_client(
     os_input: Box<dyn ClientOsApi>,
     session_name: &str,
@@ -3805,5 +6416,60 @@ mod events_stream_tests {
             )
         );
         late.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod resume_line_tests {
+    use super::resume_line_of;
+    use zellij_utils::agent_detect::{PaneAgent, PaneLastAgent};
+    use zellij_utils::data::{PaneInfo, PaneListEntry};
+
+    fn row(agent: Option<&str>, last: Option<(&str, Option<&str>)>) -> PaneListEntry {
+        PaneListEntry {
+            pane_info: PaneInfo::default(),
+            tab_position: 0,
+            tab_name: String::new(),
+            agent: agent.map(|kind| PaneAgent {
+                kind: kind.to_owned(),
+                name: None,
+                agent_id: None,
+                source: "command".to_owned(),
+                session_source: None,
+            }),
+            last_agent: last.map(|(kind, id)| PaneLastAgent {
+                kind: kind.to_owned(),
+                agent_id: id.map(str::to_owned),
+                resume: id.map(|id| format!("{} --resume {}", kind, id)),
+            }),
+            command_state: None,
+            last_command_exit_code: None,
+            input_since_prompt: false,
+            input_since_state: false,
+            prefilled_command: None,
+            queued_messages: 0,
+            program_status: None,
+        }
+    }
+
+    #[test]
+    fn the_line_is_the_last_agents_resume() {
+        assert_eq!(
+            resume_line_of(&row(None, Some(("claude", Some("abc"))))),
+            Ok("claude --resume abc".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_running_agent_an_unknown_session_or_none_prints_nothing() {
+        let running = resume_line_of(&row(Some("claude"), None)).unwrap_err();
+        assert!(
+            running.contains("claude runs in this pane now"),
+            "{running}"
+        );
+        let unknown = resume_line_of(&row(None, Some(("codex", None)))).unwrap_err();
+        assert!(unknown.contains("last codex was never known"), "{unknown}");
+        let none = resume_line_of(&row(None, None)).unwrap_err();
+        assert!(none.contains("no agent has run"), "{none}");
     }
 }

@@ -296,6 +296,21 @@ pub struct Setup {
     #[clap(long, value_parser)]
     pub dump_surface: bool,
 
+    /// Print, for each coding agent, the hook that tells zellij which session its pane holds,
+    /// and the file it goes in. Prints only; writes nothing unless `--write` is given
+    #[clap(long, value_parser)]
+    pub agent_hooks: bool,
+
+    /// With `--agent-hooks`, also write the shared hook script to
+    /// ~/.config/zellij/agent-session.sh, replacing an older or edited copy. No harness settings
+    /// file is touched: those snippets are still only printed
+    #[clap(long, value_parser, requires = "agent_hooks")]
+    pub write: bool,
+
+    /// Print coding-agent harness facts and screen detection manifests
+    #[clap(long, value_parser)]
+    pub harness_map: bool,
+
     /// With `--check`, report the version and this build's capabilities as JSON on stdout, and
     /// nothing else. Gate on the capability names: the fork counter resets when the upstream
     /// version moves, so it cannot be compared across an upgrade. With `--dump-surface`, print the
@@ -445,6 +460,9 @@ impl Setup {
         // note that this can potentially exit the process
         Setup::handle_setup_commands(cli_args);
         let config = Config::try_from(cli_args)?;
+        if let Some(rows) = config.options.harnesses.as_deref() {
+            crate::harness_config::install(rows);
+        }
         let cli_config_options: Option<Options> =
             if let Some(Command::Options(options)) = cli_args.command.clone() {
                 Some(options.into())
@@ -534,6 +552,33 @@ impl Setup {
 
         if self.dump_config {
             dump_default_config()?;
+            std::process::exit(0);
+        }
+
+        if self.agent_hooks {
+            if self.write {
+                match crate::agent_hooks::write_home_session_script() {
+                    Ok(said) => {
+                        let _ = std::io::stdout().write_all(format!("# {}\n\n", said).as_bytes());
+                    },
+                    Err(error) => {
+                        eprintln!("{}", error);
+                        std::process::exit(1);
+                    },
+                }
+            }
+            let _ = std::io::stdout().write_all(crate::agent_hooks::agent_hooks_text().as_bytes());
+            std::process::exit(0);
+        }
+
+        if self.harness_map {
+            let map = crate::harness_map::inventory()?;
+            let output = if self.json {
+                serde_json::to_string_pretty(&map)?
+            } else {
+                map.to_text()
+            };
+            let _ = std::io::stdout().write_all(format!("{output}\n").as_bytes());
             std::process::exit(0);
         }
 
@@ -828,6 +873,16 @@ impl Setup {
                     for warning in unknown_entries {
                         writeln!(&mut message, "[CONFIG WARNING]: {}", warning).unwrap();
                     }
+                    let table = crate::harness_config::build(
+                        crate::agent_detect::BUILTIN_HARNESSES,
+                        crate::resurrect_command_hints::BUILTIN_AGENT_RESUMES,
+                        config.options.harnesses.as_deref().unwrap_or_default(),
+                    );
+                    let rows: Vec<String> = crate::harness_config::origins(&table)
+                        .into_iter()
+                        .map(|(kind, origin)| format!("{} ({})", kind, origin.as_str()))
+                        .collect();
+                    writeln!(&mut message, "[HARNESSES]: {}", rows.join(", ")).unwrap();
                 },
                 Err(e) => writeln!(
                     &mut message,
@@ -1103,6 +1158,21 @@ impl Setup {
     }
     fn handle_setup_commands(cli_args: &CliArgs) {
         if let Some(Command::Setup(ref setup)) = &cli_args.command {
+            // the map says where each harness row came from, so it reads the config; a config
+            // that does not parse leaves the built-in rows, and says so
+            if setup.harness_map {
+                match Config::try_from(cli_args) {
+                    Ok(config) => {
+                        if let Some(rows) = config.options.harnesses.as_deref() {
+                            crate::harness_config::install(rows);
+                        }
+                    },
+                    Err(e) => eprintln!(
+                        "the config did not parse, so the harness table is the built-in one: {}",
+                        e
+                    ),
+                }
+            }
             setup.from_cli().map_or_else(
                 |e| {
                     eprintln!("{:?}", e);

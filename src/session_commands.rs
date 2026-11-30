@@ -2578,12 +2578,37 @@ fn clients_idle(name: &str) -> bool {
 
 /// How many agents in `name` are working, by the teardown guard's rule plus Claude Code's own
 /// record, or `None` when the session does not answer. Never asked of a session that is down.
+///
+/// A pane that `agent-restart` holds counts as one more: between the old agent's exit and the new
+/// one's start it has no agent row, and a teardown then would record a bare shell.
 fn working_agents(name: &str) -> Option<usize> {
     let agents = match poll_agents(name) {
         AgentPoll::Agents(agents) => agents,
         AgentPoll::NotRunning | AgentPoll::NoAnswer(_) => return None,
     };
+    Some(busy_count(
+        &agents,
+        &zellij_client::agent_restart::live_markers(name),
+        |agent| busy_reason(agent).is_some() || claude_record_is_working(agent),
+    ))
+}
+
+/// The working agents among `agents`, plus each pane a restart holds that is not one of them.
+fn busy_count(
+    agents: &[AgentListEntry],
+    restarting: &[u32],
+    is_busy: impl Fn(&AgentListEntry) -> bool,
+) -> usize {
+    let busy: Vec<u32> = agents
         .iter()
+        .filter(|agent| is_busy(agent))
+        .map(|agent| agent.pane_id)
+        .collect();
+    busy.len()
+        + restarting
+            .iter()
+            .filter(|pane| !busy.contains(pane))
+            .count()
 }
 
 /// Whether Claude Code's own record says the claude in `agent`'s pane is mid-turn or has background
@@ -4154,6 +4179,26 @@ mod tests {
             }
         }
         serde_json::from_value(row).unwrap()
+    }
+
+    #[test]
+    fn a_pane_mid_restart_counts_as_a_working_agent_for_the_watchdog() {
+        let mut idle = agent("calm-heron", Some("done"), 0);
+        idle.pane_id = 3;
+        let mut busy = agent("busy-fox", Some("working"), 1);
+        busy.pane_id = 5;
+        let is_busy = |agent: &AgentListEntry| busy_reason(agent).is_some();
+        // nothing restarting: the agents decide alone
+        assert_eq!(busy_count(&[idle.clone()], &[], is_busy), 0);
+        // the restarting pane has no agent row between the exit and the new start
+        assert_eq!(busy_count(&[idle.clone()], &[7], is_busy), 1);
+        assert!(!zellij_utils::session_lifecycle::upgrade_restart_allowed(
+            Some(0),
+            Some(busy_count(&[idle.clone()], &[7], is_busy))
+        ));
+        // a pane that is busy and restarting is counted once
+        assert_eq!(busy_count(&[busy.clone()], &[5], is_busy), 1);
+        assert_eq!(busy_count(&[idle, busy], &[3], is_busy), 2);
     }
 
     #[test]

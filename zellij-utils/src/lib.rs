@@ -1,5 +1,12 @@
+pub mod agent_detect;
+pub mod agent_hooks;
+pub mod agent_mail;
 pub mod agent_relaunch;
 pub mod attention;
+pub mod capabilities;
+pub mod cli;
+pub mod cli_surface;
+pub mod client_server_contract;
 pub mod config_span;
 pub mod consts;
 pub mod data;
@@ -9,6 +16,19 @@ pub mod envs;
 pub mod errors;
 pub mod focus_wait;
 pub mod graphemes;
+pub mod harness_config;
+pub mod harness_map;
+pub mod home;
+#[cfg(not(windows))]
+mod home_unix;
+#[cfg(windows)]
+mod home_windows;
+pub mod input;
+pub mod kdl;
+pub mod nested_session_contract;
+pub mod pane_handle;
+pub mod pane_size;
+pub mod plugin_api;
 pub mod shared;
 pub mod structured_render;
 
@@ -39,6 +59,10 @@ pub mod pane_mirror;
 pub mod pipe_access;
 #[cfg(windows)]
 pub mod pipe_pairs;
+#[cfg(not(target_family = "wasm"))]
+pub mod project;
+#[cfg(not(target_family = "wasm"))]
+pub mod project_usage;
 #[cfg(not(target_family = "wasm"))]
 pub mod relaunch_request;
 #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]

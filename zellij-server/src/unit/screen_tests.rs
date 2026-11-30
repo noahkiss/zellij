@@ -22751,6 +22751,7 @@ pub fn pane_info_carries_the_pid_cwd_and_command_the_pty_reported() {
             agent_name: None,
             agent_session_source: None,
             osc_agent_session: None,
+            claude_record: None,
         },
     );
     let _ = mock_screen
@@ -22866,6 +22867,73 @@ pub fn an_osc_title_change_reports_a_pane_update() {
     );
 }
 
+/// `list-panes` as Screen builds it, for a session whose pane 1 runs `claude`.
+///
+/// The whole point of the pair below is the `detect_agents` argument, so the setup is shared and
+/// only that value differs between them.
+fn pane_list_for_a_claude_pane(detect_agents: bool) -> ListPanesResponse {
+    pane_list_for_an_agent_pane(
+        detect_agents,
+        crate::pty::PaneProcessInfo {
+            pid: Some(90210),
+            cwd: None,
+            command: Some(vec!["claude".to_owned()]),
+            agent_env: Default::default(),
+            agent_name: None,
+            agent_session_source: None,
+            osc_agent_session: None,
+            claude_record: None,
+        },
+    )
+}
+
+fn pane_list_for_an_agent_pane(
+    detect_agents: bool,
+    pane_process_info: crate::pty::PaneProcessInfo,
+) -> ListPanesResponse {
+    let size = Size { cols: 80, rows: 10 };
+    let mut mock_screen = MockScreen::new(size);
+    let screen_thread = mock_screen.run(Some(two_pane_layout()), vec![]);
+
+    let mut process_info = HashMap::new();
+    process_info.insert(1, pane_process_info);
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::UpdatePaneProcessInfo {
+            process_info,
+            detect_agents,
+            pane_frame_agent_name: false,
+        });
+    let (response_channel, panes) = crossbeam::channel::unbounded();
+    let _ = mock_screen.to_screen.send(ScreenInstruction::ListPanes {
+        show_all: true,
+        response_channel,
+    });
+    let pane_list = panes
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("screen should answer ListPanes");
+    mock_screen.teardown(vec![screen_thread]);
+    pane_list
+}
+
+#[test]
+pub fn a_pane_running_a_harness_is_reported_as_an_agent() {
+    let pane_list = pane_list_for_a_claude_pane(true);
+    let reported = pane_list
+        .iter()
+        .find(|entry| !entry.pane_info.is_plugin && entry.pane_info.id == 1)
+        .expect("terminal pane 1 should be in the pane list");
+    let agent = reported
+        .agent
+        .as_ref()
+        .expect("a pane running claude is an agent");
+    assert_eq!(agent.kind, "claude");
+    assert_eq!(agent.source, "command");
+    // nothing named its session, so a restore would offer claude's picker, and the row says so
+    assert_eq!(agent.agent_id, None);
+    assert_eq!(agent.session_source.as_deref(), Some("picker-fallback"));
+}
+
 /// `list-agents --json` names the session a codex holds open, and says where that came from.
 #[test]
 pub fn an_agent_row_says_where_its_session_id_came_from() {
@@ -22888,6 +22956,7 @@ pub fn an_agent_row_says_where_its_session_id_came_from() {
             agent_name: None,
             agent_session_source: Some("open-file".to_owned()),
             osc_agent_session: None,
+            claude_record: None,
         },
     );
     let agent = pane_list
@@ -22901,6 +22970,20 @@ pub fn an_agent_row_says_where_its_session_id_came_from() {
         Some("01a112dd-5b0e-7db3-964b-68a8a71304b1")
     );
     assert_eq!(agent.session_source.as_deref(), Some("open-file"));
+}
+
+#[test]
+pub fn detect_agents_off_reports_no_agent_at_all() {
+    // the negative control for the test above: the same pane, the same command, the option off.
+    // Gating only the environment read would leave `kind: claude` here, which is the bug this
+    // pair exists to catch
+    let pane_list = pane_list_for_a_claude_pane(false);
+    let reported = pane_list
+        .iter()
+        .find(|entry| !entry.pane_info.is_plugin && entry.pane_info.id == 1)
+        .expect("terminal pane 1 should be in the pane list");
+    assert_eq!(reported.agent, None);
+    assert!(pane_list.iter().all(|entry| entry.agent.is_none()));
 }
 
 #[test]
@@ -23850,6 +23933,133 @@ pub fn closing_a_pane_id_that_is_not_there_is_a_miss() {
 }
 
 #[test]
+pub fn renaming_a_tab_id_that_is_not_there_is_a_miss() {
+    // `close-tab --tab-id` and `undo-rename-tab --tab-id` both refuse an id no tab answers to.
+    // This one used to log and exit 0, which reads as a rename that happened.
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 10;
+    let (mut mock_screen, initial_layout) = two_pane_mock_screen(size);
+    let session_metadata = mock_screen.clone_session_metadata();
+    let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
+    let result = route_arbitrary_action_and_get_result(
+        &session_metadata,
+        Action::RenameTabById {
+            id: 99,
+            name: "nowhere".to_string(),
+        },
+        client_id,
+    );
+    mock_screen.teardown(vec![screen_thread]);
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("No tab with id 99"),
+        "{:?}",
+        result.error_message
+    );
+    assert!(
+        result.stdout_lines.is_empty(),
+        "a miss reports nothing on stdout: {:?}",
+        result.stdout_lines
+    );
+}
+
+#[test]
+pub fn editing_the_scrollback_of_a_pane_that_is_not_there_is_a_miss() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 10;
+    let (mut mock_screen, initial_layout) = two_pane_mock_screen(size);
+    let session_metadata = mock_screen.clone_session_metadata();
+    let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
+    let result = route_arbitrary_action_and_get_result(
+        &session_metadata,
+        Action::EditScrollbackByPaneId {
+            pane_id: ZellijUtilsPaneId::Terminal(9),
+            ansi: false,
+        },
+        client_id,
+    );
+    mock_screen.teardown(vec![screen_thread]);
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("No pane answers to 'terminal_9'"),
+        "{:?}",
+        result.error_message
+    );
+    assert!(
+        result.stdout_lines.is_empty(),
+        "a miss opens no editor and says so: {:?}",
+        result.stdout_lines
+    );
+}
+
+#[test]
+pub fn toggling_the_borderlessness_of_a_pane_that_is_not_there_is_a_miss() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 10;
+    let (mut mock_screen, initial_layout) = two_pane_mock_screen(size);
+    let session_metadata = mock_screen.clone_session_metadata();
+    let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
+    let result = route_arbitrary_action_and_get_result(
+        &session_metadata,
+        Action::TogglePaneBorderless {
+            pane_id: ZellijUtilsPaneId::Terminal(9),
+        },
+        client_id,
+    );
+    mock_screen.teardown(vec![screen_thread]);
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("No pane answers to 'terminal_9'"),
+        "{:?}",
+        result.error_message
+    );
+    assert!(
+        result.stdout_lines.is_empty(),
+        "a miss toggles nothing and says so: {:?}",
+        result.stdout_lines
+    );
+}
+
+#[test]
+pub fn going_to_a_tab_position_that_is_not_there_is_a_miss_with_nobody_attached() {
+    // the detached half of the same gap: with no client to move, the switch used to be queued for
+    // a tab that is never coming and the CLI exited 0. `go-to-tab-name` refuses in this state
+    // already. The check is asked before the client is looked for, so it answers either way.
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let (mut mock_screen, initial_layout) = two_pane_mock_screen(size);
+    let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
+    let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
+    let _ = mock_screen.to_screen.send(ScreenInstruction::GoToTab(
+        99,
+        None, // nobody is attached
+        Some(crate::route::NotificationEnd::new(completion_tx)),
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let result = completion_rx
+        .try_recv()
+        .expect("a tab position nothing sits at never answered at all");
+    mock_screen.teardown(vec![screen_thread]);
+    assert_eq!(
+        result.error_message.as_deref(),
+        Some("No tab at position 99"),
+        "{:?}",
+        result.error_message
+    );
+}
+
+#[test]
 pub fn going_to_a_tab_by_an_id_nothing_answers_to_is_a_miss_with_nobody_attached() {
     // the same gap `go-to-tab` had, in the verb that takes an id: the miss used to be reported
     // from inside the branch that had found a client, so a detached session answered nothing at
@@ -24485,6 +24695,37 @@ pub fn a_prefill_is_pasted_once_when_the_line_editor_turns_bracketed_paste_on() 
     );
 }
 
+/// The agent's own `OSC 1337` report on its pane beats what the walk found, and the pane is
+/// matched from the line it was started with even when its live argv is something else.
+#[test]
+pub fn an_agents_own_osc_report_wins_in_the_agent_row() {
+    let pane_list = pane_list_for_an_agent_pane(
+        true,
+        crate::pty::PaneProcessInfo {
+            pid: Some(90210),
+            cwd: None,
+            command: Some(vec!["claude".to_owned(), "--continue".to_owned()]),
+            agent_env: [(
+                "CLAUDE_CODE_SESSION_ID".to_owned(),
+                "from-record".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+            agent_name: None,
+            agent_session_source: Some("record".to_owned()),
+            osc_agent_session: Some("from-osc".to_owned()),
+            claude_record: None,
+        },
+    );
+    let agent = pane_list
+        .iter()
+        .find(|entry| !entry.pane_info.is_plugin && entry.pane_info.id == 1)
+        .and_then(|entry| entry.agent.as_ref())
+        .expect("a pane running claude is an agent");
+    assert_eq!(agent.agent_id.as_deref(), Some("from-osc"));
+    assert_eq!(agent.session_source.as_deref(), Some("osc"));
+}
+
 /// Two restored panes, a prefill pending on pane 0, and `steps` sent after it. Returns each
 /// terminal pane's id, `prefilled_command` and `restored_from`, read from `ListPanes`.
 fn prefilled_commands_after(steps: Vec<ScreenInstruction>) -> Vec<(u32, Option<String>, String)> {
@@ -24735,6 +24976,7 @@ fn reopen_agent_process_info(session_id: &str, cwd: &str) -> crate::pty::PanePro
         agent_name: None,
         agent_session_source: None,
         osc_agent_session: Some(session_id.to_owned()),
+        claude_record: None,
     }
 }
 
@@ -25133,6 +25375,890 @@ pub fn reopening_a_handle_the_ring_lacks_changes_nothing() {
         .any(|i| matches!(i, PtyInstruction::SpawnReopenedTerminal { .. })));
 }
 
+// fork addition: `send-message`'s guard and write, on a screen with a fake claude in pane 1.
+
+type PtyWriterReceiver = Receiver<(PtyWriteInstruction, ErrorContext)>;
+
+fn screen_with_claude(quiet_ms: u64) -> (Screen, PtyWriterReceiver) {
+    let mut screen = create_new_screen(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        true,
+        true,
+    );
+    let (to_pty_writer, pty_writer_receiver): ChannelWithContext<PtyWriteInstruction> =
+        channels::unbounded();
+    screen.bus.senders.to_pty_writer = Some(SenderWithContext::new(to_pty_writer));
+    new_tab(&mut screen, 1, 0);
+    screen.pane_process_info.insert(
+        1,
+        crate::pty::PaneProcessInfo {
+            pid: Some(4242),
+            cwd: Some(PathBuf::from("/src/app")),
+            command: Some(vec!["claude".to_owned()]),
+            agent_env: Default::default(),
+            agent_name: None,
+            agent_session_source: None,
+            osc_agent_session: None,
+            claude_record: None,
+        },
+    );
+    screen.agent_mail_quiet_ms = quiet_ms;
+    (screen, pty_writer_receiver)
+}
+
+fn agent_reports(screen: &mut Screen, state: &str) {
+    let report = format!("\x1b]7501;state={}:app=claude-code\x07", state);
+    screen
+        .get_active_tab_mut(1)
+        .unwrap()
+        .handle_pty_bytes(1, report.into_bytes())
+        .unwrap();
+}
+
+fn person_types(screen: &mut Screen, bytes: &[u8]) {
+    screen
+        .get_active_tab_mut(1)
+        .unwrap()
+        .write_to_pane_id(
+            &None,
+            bytes.to_vec(),
+            false,
+            PaneId::Terminal(1),
+            Some(1),
+            None,
+        )
+        .unwrap();
+}
+
+fn send(screen: &mut Screen, text: &str) -> zellij_utils::agent_mail::MessageRecord {
+    send_from(screen, text, "boxa/work/brisk-heron", false)
+}
+
+fn send_from(
+    screen: &mut Screen,
+    text: &str,
+    from: &str,
+    receipt: bool,
+) -> zellij_utils::agent_mail::MessageRecord {
+    screen.send_agent_message(
+        1,
+        text.to_owned(),
+        from.to_owned(),
+        Some("builder".to_owned()),
+        Some("develop".to_owned()),
+        None,
+        None,
+        60,
+        receipt,
+    )
+}
+
+/// What reached the pty writer for pane 1, in order: `w:` for a write, `at:` for one held to
+/// an instant.
+fn pty_writes(receiver: &PtyWriterReceiver) -> Vec<String> {
+    receiver
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PtyWriteInstruction::Write(bytes, 1, _) => {
+                Some(format!("w:{}", String::from_utf8_lossy(&bytes)))
+            },
+            PtyWriteInstruction::WriteNotBefore(bytes, 1, _) => {
+                Some(format!("at:{}", String::from_utf8_lossy(&bytes)))
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Pane 1 runs an OpenCode agent; `session` is the session it reported over `OSC 1337`, the
+/// agent-session plugin's report.
+fn screen_with_opencode(session: Option<&str>) -> (Screen, PtyWriterReceiver) {
+    let (mut screen, writes) = screen_with_claude(0);
+    let info = screen.pane_process_info.get_mut(&1).unwrap();
+    info.command = Some(vec!["opencode".to_owned()]);
+    info.osc_agent_session = session.map(str::to_owned);
+    (screen, writes)
+}
+
+fn opencode_reports(screen: &mut Screen, state: &str) {
+    let report = format!("\x1b]7501;state={}:app=opencode\x07", state);
+    screen
+        .get_active_tab_mut(1)
+        .unwrap()
+        .handle_pty_bytes(1, report.into_bytes())
+        .unwrap();
+}
+
+#[test]
+fn a_message_to_opencode_is_posted_not_typed_and_answered_when_the_post_succeeds() {
+    use zellij_utils::agent_mail::Status;
+    let (mut screen, writes) = screen_with_opencode(Some("ses_abc"));
+    // a person's draft and a working agent do not matter: nothing is typed
+    opencode_reports(&mut screen, "working");
+    person_types(&mut screen, b"half a tho");
+    let _ = pty_writes(&writes);
+    let (reply, answer) = crossbeam::channel::unbounded();
+    let record = screen.send_agent_message_replying(
+        1,
+        "Run the tests.".to_owned(),
+        "boxa/work/brisk-heron".to_owned(),
+        Some("builder".to_owned()),
+        None,
+        None,
+        None,
+        60,
+        false,
+        Some(reply),
+    );
+    assert_eq!(record.status, Status::Queued, "{record:?}");
+    assert!(answer.try_recv().is_err(), "no answer before the post");
+    assert!(screen.opencode_in_flight.contains_key(&record.id));
+    // a drain meanwhile types nothing
+    screen.drain_agent_messages();
+    screen.opencode_message_posted(record.id.clone(), Ok(55121));
+    let answered = answer.try_recv().expect("answered once the post came back");
+    assert_eq!(answered.status, Status::Delivered, "{answered:?}");
+    assert_eq!(answered.via.as_deref(), Some("opencode-api"));
+    assert!(pty_writes(&writes).is_empty());
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Delivered
+    );
+    // a second answer for the same message does nothing
+    screen.opencode_message_posted(record.id.clone(), Err("late".to_owned()));
+    assert!(pty_writes(&writes).is_empty());
+}
+
+#[test]
+fn a_failed_post_to_opencode_types_the_message_in_once_through_the_guard() {
+    use zellij_utils::agent_mail::{Reason, Status};
+    let (mut screen, writes) = screen_with_opencode(Some("ses_abc"));
+    opencode_reports(&mut screen, "idle");
+    let (reply, answer) = crossbeam::channel::unbounded();
+    let record = screen.send_agent_message_replying(
+        1,
+        "Ping.".to_owned(),
+        "boxa/work/brisk-heron".to_owned(),
+        Some("builder".to_owned()),
+        None,
+        None,
+        None,
+        60,
+        false,
+        Some(reply),
+    );
+    assert!(pty_writes(&writes).is_empty());
+    screen.opencode_message_posted(record.id.clone(), Err("no serve".to_owned()));
+    let answered = answer.try_recv().unwrap();
+    assert_eq!(answered.status, Status::Delivered, "{answered:?}");
+    assert_eq!(answered.via, None);
+    let sent = pty_writes(&writes);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].starts_with("w:\x1b[200~[message "), "{sent:?}");
+    assert!(sent[0].ends_with("\nPing.\x1b[201~"), "{sent:?}");
+
+    // a second message to a busy agent: posted again (its own first try), fails, and is held by
+    // the guard; later tries type it and never post it again
+    opencode_reports(&mut screen, "working");
+    let second = send(&mut screen, "Pong.");
+    assert!(screen.opencode_in_flight.contains_key(&second.id));
+    screen.opencode_message_posted(second.id.clone(), Err("no serve".to_owned()));
+    let held = screen.agent_mail.get(&second.id).unwrap().record.clone();
+    assert_eq!(held.status, Status::Queued);
+    assert_eq!(held.reason, Some(Reason::Working));
+    opencode_reports(&mut screen, "idle");
+    screen.drain_agent_messages();
+    assert!(!screen.opencode_in_flight.contains_key(&second.id));
+    assert_eq!(pty_writes(&writes).len(), 2);
+    assert_eq!(
+        screen.agent_mail.get(&second.id).unwrap().record.status,
+        Status::Delivered
+    );
+}
+
+#[test]
+fn a_held_message_for_opencode_is_posted_on_a_later_try_and_skipped_while_in_flight() {
+    use zellij_utils::agent_mail::Status;
+    // no session reported yet: the first try types, and the guard holds it as `starting`
+    let (mut screen, writes) = screen_with_opencode(None);
+    let record = send(&mut screen, "Run the tests.");
+    assert_eq!(record.status, Status::Queued);
+    assert!(screen.opencode_in_flight.is_empty());
+    // the plugin reports the session: the next round posts it
+    screen
+        .pane_process_info
+        .get_mut(&1)
+        .unwrap()
+        .osc_agent_session = Some("ses_abc".to_owned());
+    screen.drain_agent_messages();
+    assert!(screen.opencode_in_flight.contains_key(&record.id));
+    // in flight past its expiry: neither typed nor expired
+    screen
+        .agent_mail
+        .held_mut_for_test(&record.id)
+        .record
+        .expires_at = 0;
+    opencode_reports(&mut screen, "idle");
+    screen.drain_agent_messages();
+    assert!(pty_writes(&writes).is_empty());
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Queued
+    );
+    screen.opencode_message_posted(record.id.clone(), Ok(55121));
+    let settled = screen.agent_mail.get(&record.id).unwrap().record.clone();
+    assert_eq!(settled.status, Status::Delivered);
+    assert_eq!(settled.via.as_deref(), Some("opencode-api"));
+    assert!(pty_writes(&writes).is_empty());
+}
+
+#[test]
+fn a_message_cancelled_while_its_post_runs_is_not_typed_when_the_post_fails() {
+    use zellij_utils::agent_mail::Status;
+    let (mut screen, writes) = screen_with_opencode(None);
+    let record = send(&mut screen, "Run the tests.");
+    screen
+        .pane_process_info
+        .get_mut(&1)
+        .unwrap()
+        .osc_agent_session = Some("ses_abc".to_owned());
+    screen.drain_agent_messages();
+    assert!(screen.opencode_in_flight.contains_key(&record.id));
+    let now_ms = crate::program_status::now_ms();
+    assert!(screen.agent_mail.cancel(&record.id, now_ms).is_ok());
+    opencode_reports(&mut screen, "idle");
+    screen.opencode_message_posted(record.id.clone(), Err("timeout".to_owned()));
+    assert!(pty_writes(&writes).is_empty());
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Cancelled
+    );
+}
+
+#[test]
+fn a_message_to_an_idle_agent_goes_in_as_one_paste_and_a_held_enter() {
+    use zellij_utils::agent_mail::Status;
+    let (mut screen, writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "idle");
+    let record = send(&mut screen, "Run the tests.");
+    assert_eq!(record.status, Status::Delivered, "{record:?}");
+    assert_eq!(record.agent.as_deref(), Some("claude"));
+    let sent = pty_writes(&writes);
+    assert_eq!(
+        sent,
+        vec![
+            format!(
+                "w:\x1b[200~<cross-session-message from=\"zellij:boxa/work/brisk-heron\" \
+                 from-name=\"builder\" from-tab=\"develop\" message=\"{}\" \
+                 reply=\"zellij_send reply_to={}\" reply-to=\"boxa/work/brisk-heron\">\n\
+                 Run the tests.\n</cross-session-message>\x1b[201~",
+                record.id, record.id
+            ),
+            "at:\r".to_owned(),
+        ]
+    );
+    // the agent's `idle` is from before the message: the next one waits for its turn
+    let second = send(&mut screen, "And then the lint.");
+    assert_eq!(second.status, Status::Queued);
+    assert_eq!(
+        second.reason,
+        Some(zellij_utils::agent_mail::Reason::Working)
+    );
+    // a key pressed right after queues behind the Enter, in the one channel the writer drains in
+    // order (see pty_writer's held-write test for the hold itself)
+    person_types(&mut screen, b"x");
+    assert_eq!(pty_writes(&writes), vec!["w:x".to_owned()]);
+}
+
+#[test]
+fn an_expired_message_from_another_machine_tells_its_sender_there() {
+    use zellij_utils::agent_mail::Status;
+    let (mut screen, _writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "working");
+    let record = send(&mut screen, "Run the tests.");
+    assert_eq!(record.status, Status::Queued);
+    crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow_mut().clear());
+    screen
+        .agent_mail
+        .held_mut_for_test(&record.id)
+        .record
+        .expires_at = 0;
+    screen.drain_agent_messages();
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Expired
+    );
+    // the sender is boxa/work/brisk-heron: another machine, told through send-message --host
+    let sent = crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow().clone());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0][..6],
+        [
+            "--session",
+            "work",
+            "action",
+            "send-message",
+            "--host",
+            "boxa"
+        ]
+    );
+    assert!(sent[0].contains(&"brisk-heron".to_owned()), "{sent:?}");
+    assert!(
+        sent[0]
+            .last()
+            .unwrap()
+            .starts_with(&format!("message {} to {}/", record.id, record.session)),
+        "{sent:?}"
+    );
+}
+
+/// fork addition: `send-message --receipt`. A held message that is then delivered tells its
+/// sender, here through `send-message --host` to the sender's machine.
+#[test]
+fn a_held_message_with_a_receipt_tells_its_sender_once_it_is_delivered() {
+    use zellij_utils::agent_mail::Status;
+    let (mut screen, _writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "working");
+    let record = send_from(&mut screen, "Run the tests.", "boxa/work/brisk-heron", true);
+    assert_eq!(record.status, Status::Queued);
+    assert!(screen.agent_mail.get(&record.id).unwrap().receipt);
+    crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow_mut().clear());
+    // still held: no receipt yet
+    screen.drain_agent_messages();
+    assert!(crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow().is_empty()));
+    screen
+        .agent_mail
+        .held_mut_for_test(&record.id)
+        .record
+        .queued_at -= 12 * 60 * 1000;
+    agent_reports(&mut screen, "idle");
+    screen.drain_agent_messages();
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Delivered
+    );
+    let sent = crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow().clone());
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0][..6],
+        [
+            "--session",
+            "work",
+            "action",
+            "send-message",
+            "--host",
+            "boxa"
+        ]
+    );
+    assert!(!sent[0].contains(&"--receipt".to_owned()), "{sent:?}");
+    assert_eq!(
+        sent[0].last().unwrap(),
+        &format!(
+            "message {} to {}/{} delivered after 12 min",
+            record.id, record.session, record.handle
+        )
+    );
+}
+
+#[test]
+fn a_receipt_is_sent_only_for_a_held_message_and_never_for_a_session_sender() {
+    use zellij_utils::agent_mail::Status;
+    // delivered at once: the send already said delivered, so no receipt
+    let (mut screen, _writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "idle");
+    crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow_mut().clear());
+    let record = send_from(&mut screen, "Now.", "boxa/work/brisk-heron", true);
+    assert_eq!(record.status, Status::Delivered);
+    screen.drain_agent_messages();
+    assert!(crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow().is_empty()));
+
+    // held and delivered without asking: no receipt
+    let (mut screen, _writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "working");
+    let record = send_from(&mut screen, "Later.", "boxa/work/brisk-heron", false);
+    assert_eq!(record.status, Status::Queued);
+    agent_reports(&mut screen, "idle");
+    screen.drain_agent_messages();
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Delivered
+    );
+    assert!(crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow().is_empty()));
+
+    // a notice from host/-/zellij that asks for one never gets one: the flag is dropped
+    let (mut screen, _writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "working");
+    let record = send_from(&mut screen, "message 3 expired", "boxa/-/zellij", true);
+    assert_eq!(record.status, Status::Queued);
+    assert!(!screen.agent_mail.get(&record.id).unwrap().receipt);
+    agent_reports(&mut screen, "idle");
+    screen.drain_agent_messages();
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Delivered
+    );
+    assert!(crate::agent_mail::NOTICES_SENT.with(|sent| sent.borrow().is_empty()));
+}
+
+#[test]
+fn a_held_message_that_lands_late_names_its_age() {
+    use zellij_utils::agent_mail::Status;
+    let (mut screen, writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "working");
+    let record = send(&mut screen, "Run the tests.");
+    assert_eq!(record.status, Status::Queued);
+    screen
+        .agent_mail
+        .held_mut_for_test(&record.id)
+        .record
+        .queued_at -= 47 * 60 * 1000;
+    agent_reports(&mut screen, "idle");
+    screen.drain_agent_messages();
+    let sent = pty_writes(&writes);
+    assert!(
+        sent.first()
+            .is_some_and(|paste| paste.contains(" queued=\"47 min ago\" ")),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn a_message_against_a_persons_draft_is_held_and_the_draft_left_alone() {
+    use zellij_utils::agent_mail::{Reason, Status};
+    // the original bug: a message typed into a prompt that held half a sentence went out with it
+    let (mut screen, writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "done");
+    person_types(&mut screen, b"half a tho");
+    let record = send(&mut screen, "Run the tests.");
+    assert_eq!(record.status, Status::Queued);
+    assert_eq!(record.reason, Some(Reason::Draft));
+    assert_eq!(pty_writes(&writes), vec!["w:half a tho".to_owned()]);
+    assert_eq!(
+        screen.collect_pane_list(false).unwrap()[0].queued_messages,
+        1
+    );
+
+    // still held on the next round, while the draft stays
+    screen.drain_agent_messages();
+    assert!(pty_writes(&writes).is_empty());
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Queued
+    );
+
+    // the person submits it; the agent works on it, then finishes
+    person_types(&mut screen, b"\r");
+    agent_reports(&mut screen, "working");
+    screen.drain_agent_messages();
+    assert_eq!(pty_writes(&writes), vec!["w:\r".to_owned()]);
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.reason,
+        Some(Reason::Working)
+    );
+    agent_reports(&mut screen, "done");
+    screen.drain_agent_messages();
+    let sent = pty_writes(&writes);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[0].starts_with("w:\x1b[200~<cross-session-message ")
+            && sent[0].ends_with("</cross-session-message>\x1b[201~")
+    );
+    assert_eq!(sent[1], "at:\r");
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Delivered
+    );
+    assert_eq!(
+        screen.collect_pane_list(false).unwrap()[0].queued_messages,
+        0
+    );
+}
+
+#[test]
+fn a_cleared_draft_lets_a_held_message_in() {
+    use zellij_utils::agent_mail::Status;
+    let (mut screen, writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "idle");
+    person_types(&mut screen, b"nev");
+    let record = send(&mut screen, "Ping.");
+    assert_eq!(record.status, Status::Queued);
+    assert_eq!(pty_writes(&writes), vec!["w:nev".to_owned()]);
+    person_types(&mut screen, b"\x7f\x7f\x7f");
+    screen.drain_agent_messages();
+    let sent = pty_writes(&writes);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[0], "w:\x7f\x7f\x7f");
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Delivered
+    );
+}
+
+#[test]
+fn a_key_just_before_the_send_holds_it_for_the_quiet_window() {
+    use zellij_utils::agent_mail::{Reason, Status};
+    let (mut screen, writes) = screen_with_claude(zellij_utils::agent_mail::QUIET_MS);
+    agent_reports(&mut screen, "idle");
+    // a key that changes nothing in the prompt: the cursor moves
+    person_types(&mut screen, b"\x1b[D");
+    let record = send(&mut screen, "Ping.");
+    assert_eq!(record.status, Status::Queued);
+    assert_eq!(record.reason, Some(Reason::Typing));
+    assert_eq!(pty_writes(&writes), vec!["w:\x1b[D".to_owned()]);
+}
+
+#[test]
+fn a_working_or_blocked_agent_holds_and_a_shell_or_no_wait_refuses() {
+    use zellij_utils::agent_mail::{Reason, Status};
+    let (mut screen, writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "working");
+    assert_eq!(send(&mut screen, "a").reason, Some(Reason::Working));
+    agent_reports(&mut screen, "blocked");
+    assert_eq!(send(&mut screen, "b").reason, Some(Reason::Blocked));
+    // expire_s 0: deliver now or not at all
+    let now_only = screen.send_agent_message(
+        1,
+        "c".into(),
+        "x/y/z".into(),
+        None,
+        None,
+        None,
+        None,
+        0,
+        false,
+    );
+    assert_eq!(now_only.status, Status::Refused);
+    assert_eq!(now_only.reason, Some(Reason::Blocked));
+    assert!(pty_writes(&writes).is_empty());
+    // the same pane without an agent in it
+    screen.pane_process_info.clear();
+    let shell = send(&mut screen, "d");
+    assert_eq!(shell.status, Status::Refused);
+    assert_eq!(shell.reason, Some(Reason::NotAgent));
+}
+/// Pane 1 runs `kind` instead of claude, and the session saw it start `age` ago.
+fn screen_with_agent_started(kind: &str, age: Duration) -> (Screen, PtyWriterReceiver) {
+    let (mut screen, writes) = screen_with_claude(0);
+    screen.pane_process_info.get_mut(&1).unwrap().command = Some(vec![kind.to_owned()]);
+    let since = std::time::Instant::now()
+        .checked_sub(age)
+        .expect("the clock reaches back that far");
+    screen.agent_seen_at.insert(1, seen(kind, since));
+    (screen, writes)
+}
+
+/// What the session remembers of an agent it saw start at `since` in pane 1 of
+/// `screen_with_claude`: no query and no report yet.
+fn seen(kind: &str, since: std::time::Instant) -> crate::screen::AgentStart {
+    crate::screen::AgentStart {
+        kind: kind.to_owned(),
+        since,
+        command: Some(vec![kind.to_owned()]),
+        queries: 0,
+        reports_before: 0,
+    }
+}
+
+fn pane_bytes(screen: &mut Screen, bytes: &str) {
+    screen
+        .get_active_tab_mut(1)
+        .unwrap()
+        .handle_pty_bytes(1, bytes.as_bytes().to_vec())
+        .unwrap();
+}
+
+#[test]
+fn any_new_agent_is_held_as_starting_until_it_reports_then_gets_the_message() {
+    use zellij_utils::agent_mail::{Reason, Status};
+    for kind in ["claude", "opencode", "codex"] {
+        let (mut screen, writes) = screen_with_agent_started(kind, Duration::from_secs(1));
+        let record = send(&mut screen, "First prompt.");
+        assert_eq!(record.status, Status::Queued, "{kind}");
+        assert_eq!(record.reason, Some(Reason::Starting), "{kind}");
+        screen.drain_agent_messages();
+        assert_eq!(
+            screen.agent_mail.get(&record.id).unwrap().record.status,
+            Status::Queued,
+            "{kind}"
+        );
+        agent_reports(&mut screen, "idle");
+        screen.drain_agent_messages();
+        assert_eq!(
+            screen.agent_mail.get(&record.id).unwrap().record.status,
+            Status::Delivered,
+            "{kind}"
+        );
+        let sent = pty_writes(&writes);
+        assert_eq!(sent.len(), 2, "{kind}");
+        // claude gets its cross-session wrapper; every other kind the envelope line first
+        let opening = if kind == "claude" {
+            "w:\x1b[200~<cross-session-message from="
+        } else {
+            "w:\x1b[200~[message "
+        };
+        assert!(sent[0].starts_with(opening), "{kind}: {}", sent[0]);
+    }
+}
+
+#[test]
+fn a_held_message_is_refused_when_its_agent_outlives_the_startup_window_silent() {
+    use zellij_utils::agent_mail::{Reason, Status, STARTUP_MS};
+    let (mut screen, writes) =
+        screen_with_agent_started("opencode", Duration::from_millis(STARTUP_MS - 2_000));
+    let record = send(&mut screen, "First prompt.");
+    assert_eq!(record.reason, Some(Reason::Starting));
+    // the clock runs out with no state from the agent
+    let since = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(STARTUP_MS + 1))
+        .unwrap();
+    screen.agent_seen_at.insert(1, seen("opencode", since));
+    screen.drain_agent_messages();
+    let settled = &screen.agent_mail.get(&record.id).unwrap().record;
+    assert_eq!(settled.status, Status::Refused);
+    assert_eq!(settled.reason, Some(Reason::NoState));
+    assert!(screen.agent_mail.held().is_empty());
+    assert!(pty_writes(&writes).is_empty());
+}
+
+#[test]
+fn an_agent_silent_past_the_startup_window_is_refused_at_once() {
+    use zellij_utils::agent_mail::{Reason, Status, STARTUP_MS};
+    for kind in ["claude", "codex"] {
+        let (mut screen, _writes) =
+            screen_with_agent_started(kind, Duration::from_millis(STARTUP_MS + 1));
+        let record = send(&mut screen, "Ping.");
+        assert_eq!(record.status, Status::Refused, "{kind}");
+        assert_eq!(record.reason, Some(Reason::NoState), "{kind}");
+    }
+}
+
+#[test]
+fn the_process_tick_starts_the_clock_once_and_again_for_a_new_harness() {
+    let (mut screen, _writes) = screen_with_claude(0);
+    let since = |screen: &Screen| {
+        screen
+            .agent_seen_at
+            .get(&1)
+            .map(|start| (start.kind.clone(), start.since))
+    };
+    let first = std::time::Instant::now();
+    screen.note_agent_starts(first);
+    assert_eq!(since(&screen), Some(("claude".to_owned(), first)));
+    let later = first + Duration::from_secs(5);
+    screen.note_agent_starts(later);
+    assert_eq!(
+        since(&screen),
+        Some(("claude".to_owned(), first)),
+        "the same agent keeps its start"
+    );
+    screen.pane_process_info.get_mut(&1).unwrap().command = Some(vec!["codex".to_owned()]);
+    screen.note_agent_starts(later);
+    assert_eq!(since(&screen), Some(("codex".to_owned(), later)));
+    // the same harness, started again with another command line
+    let relaunch = later + Duration::from_secs(5);
+    screen.pane_process_info.get_mut(&1).unwrap().command =
+        Some(vec!["codex".to_owned(), "resume".to_owned()]);
+    screen.note_agent_starts(relaunch);
+    assert_eq!(since(&screen), Some(("codex".to_owned(), relaunch)));
+    // the same harness asking OSC 7501 again, with nothing else changed
+    let asks = relaunch + Duration::from_secs(5);
+    pane_bytes(&mut screen, "\x1b]7501;?\x07");
+    screen.note_agent_starts(asks);
+    assert_eq!(since(&screen), Some(("codex".to_owned(), asks)));
+    screen.pane_process_info.clear();
+    screen.note_agent_starts(asks);
+    assert!(
+        screen.agent_seen_at.is_empty(),
+        "a pane with no agent is forgotten"
+    );
+}
+
+/// An agent that reported once and then lost its state: however long it has run, a message to
+/// it is held as `starting`, never settled as `no_state`.
+#[test]
+fn an_agent_that_ever_reported_is_never_refused_as_silent() {
+    use zellij_utils::agent_mail::{Reason, Status, STARTUP_MS};
+    let long_ago = || {
+        std::time::Instant::now()
+            .checked_sub(Duration::from_millis(STARTUP_MS * 3))
+            .unwrap()
+    };
+    let cases: [(&str, &str, &str); 3] = [
+        // claude's `/clear` (or a resume) asks again, which removes every record
+        ("claude", "/clear asks again", "\x1b]7501;?\x07"),
+        // a full reset (RIS) removes every record too
+        ("claude", "a full reset", "\x1bc"),
+        // opencode clears its own state when no session is shown
+        (
+            "opencode",
+            "opencode's own clear",
+            "\x1b]7501;state=clear:app=opencode\x07",
+        ),
+    ];
+    for (kind, what, cleared_by) in cases {
+        let (mut screen, writes) = screen_with_agent_started(kind, Duration::from_secs(1));
+        agent_reports(&mut screen, "working");
+        screen.note_agent_starts(std::time::Instant::now());
+        pane_bytes(&mut screen, cleared_by);
+        screen.note_agent_starts(std::time::Instant::now());
+        // a long time passes with no state
+        screen.agent_seen_at.get_mut(&1).unwrap().since = long_ago();
+        let record = send(&mut screen, "Ping.");
+        assert_eq!(record.status, Status::Queued, "{what}");
+        assert_eq!(record.reason, Some(Reason::Starting), "{what}");
+        screen.drain_agent_messages();
+        assert_eq!(
+            screen.agent_mail.get(&record.id).unwrap().record.status,
+            Status::Queued,
+            "{what}: held, not settled"
+        );
+        agent_reports(&mut screen, "idle");
+        screen.drain_agent_messages();
+        assert_eq!(
+            screen.agent_mail.get(&record.id).unwrap().record.status,
+            Status::Delivered,
+            "{what}"
+        );
+        let pastes = pty_writes(&writes)
+            .into_iter()
+            .filter(|write| write.contains("Ping."))
+            .count();
+        assert_eq!(pastes, 1, "{what}");
+    }
+}
+
+/// An agent that reported before the session's first look at the pane, then lost its state: the
+/// state the first look found counts as a report, so it is held, never settled as `no_state`.
+#[test]
+fn an_agent_that_reported_before_the_first_look_is_never_refused_as_silent() {
+    use zellij_utils::agent_mail::{Reason, Status, STARTUP_MS};
+    let (mut screen, _writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "idle");
+    assert!(screen.agent_seen_at.is_empty(), "no look yet");
+    screen.note_agent_starts(std::time::Instant::now());
+    // a full reset removes the state, and a long time passes with none
+    pane_bytes(&mut screen, "\x1bc");
+    screen.agent_seen_at.get_mut(&1).unwrap().since = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(STARTUP_MS * 3))
+        .unwrap();
+    let record = send(&mut screen, "Ping.");
+    assert_eq!(record.status, Status::Queued);
+    assert_eq!(record.reason, Some(Reason::Starting));
+    screen.drain_agent_messages();
+    assert_eq!(
+        screen.agent_mail.get(&record.id).unwrap().record.status,
+        Status::Queued,
+        "held, not settled"
+    );
+}
+
+/// A same-harness relaunch within one process tick: neither the kind nor the command line the
+/// tick reads changes, but the new program's query starts the window again.
+#[test]
+fn a_query_starts_the_window_again_for_an_agent_that_never_reported() {
+    use zellij_utils::agent_mail::{Reason, Status, STARTUP_MS};
+    let (mut screen, _writes) =
+        screen_with_agent_started("claude", Duration::from_millis(STARTUP_MS + 1));
+    pane_bytes(&mut screen, "\x1b]7501;?\x07");
+    let record = send(&mut screen, "Ping.");
+    assert_eq!(record.status, Status::Queued);
+    assert_eq!(record.reason, Some(Reason::Starting));
+    // and a new foreground command does the same
+    let (mut screen, _writes) =
+        screen_with_agent_started("codex", Duration::from_millis(STARTUP_MS + 1));
+    screen.pane_process_info.get_mut(&1).unwrap().command =
+        Some(vec!["codex".to_owned(), "resume".to_owned()]);
+    let record = send(&mut screen, "Ping.");
+    assert_eq!(record.reason, Some(Reason::Starting));
+}
+
+/// A different harness in a pane whose last agent reported is a new agent: it gets its own
+/// window, and is refused once that runs out with no word from it.
+#[test]
+fn a_new_harness_does_not_inherit_the_last_agents_reports() {
+    use zellij_utils::agent_mail::{Reason, Status, STARTUP_MS};
+    let (mut screen, _writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "idle");
+    screen.note_agent_starts(std::time::Instant::now());
+    pane_bytes(&mut screen, "\x1b]7501;state=clear\x07");
+    screen.pane_process_info.get_mut(&1).unwrap().command = Some(vec!["codex".to_owned()]);
+    screen.note_agent_starts(std::time::Instant::now());
+    screen.agent_seen_at.get_mut(&1).unwrap().since = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(STARTUP_MS + 1))
+        .unwrap();
+    let record = send(&mut screen, "Ping.");
+    assert_eq!(record.status, Status::Refused);
+    assert_eq!(record.reason, Some(Reason::NoState));
+}
+
+
+#[test]
+fn a_long_message_goes_in_as_a_stub_that_names_this_sessions_id_and_keeps_its_whole_text() {
+    use zellij_utils::agent_mail::{Status, PASTE_COLLAPSE_LIMIT};
+    let (mut screen, writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "idle");
+    let text = format!("Review the branch.\n{}", "One more detail. ".repeat(60));
+    let record = send(&mut screen, &text);
+    assert_eq!(record.status, Status::Delivered, "{record:?}");
+    let sent = pty_writes(&writes);
+    let paste = sent[0]
+        .strip_prefix("w:\x1b[200~")
+        .and_then(|paste| paste.strip_suffix("\x1b[201~"))
+        .expect("one bracketed paste");
+    assert!(paste.chars().count() <= PASTE_COLLAPSE_LIMIT);
+    let show = format!("zellij action message-show {}", record.id);
+    assert!(paste.contains(&format!("full=\"{}\"", show)), "{paste}");
+    assert!(
+        paste.contains(&format!(
+            "Review the branch. … ({} chars; read the rest with {})\n</cross-session-message>",
+            text.trim_end().chars().count(),
+            show
+        )),
+        "{paste}"
+    );
+    // message-show reads the whole text back from the session that gave the id
+    assert_eq!(screen.agent_mail.get(&record.id).unwrap().text, text);
+}
+
+#[test]
+fn a_cancelled_message_is_never_typed_and_a_delivered_one_cannot_be_cancelled() {
+    use zellij_utils::agent_mail::{Reason, Status};
+    let (mut screen, writes) = screen_with_claude(0);
+    agent_reports(&mut screen, "idle");
+    let delivered = send(&mut screen, "First.");
+    assert_eq!(delivered.status, Status::Delivered);
+    let held = send(&mut screen, "Second.");
+    assert_eq!(held.status, Status::Queued);
+    assert_eq!(held.reason, Some(Reason::Working));
+    pty_writes(&writes);
+
+    // message-show answers for a held message and a delivered one alike
+    assert_eq!(screen.agent_mail.get(&held.id).unwrap().text, "Second.");
+    assert_eq!(screen.agent_mail.get(&delivered.id).unwrap().text, "First.");
+
+    let cancelled = screen.agent_mail.cancel(&held.id, 5).unwrap();
+    assert_eq!(cancelled.status, Status::Cancelled);
+    assert_eq!(cancelled.reason, None);
+    assert!(screen.agent_mail.held().is_empty());
+    // the agent's turn ends: nothing is typed, and the record stays cancelled
+    agent_reports(&mut screen, "working");
+    agent_reports(&mut screen, "idle");
+    screen.drain_agent_messages();
+    assert!(pty_writes(&writes).is_empty());
+    assert_eq!(
+        screen.agent_mail.get(&held.id).unwrap().record.status,
+        Status::Cancelled
+    );
+
+    // a delivered message is not held: the answer is its record, unchanged
+    let refused = screen.agent_mail.cancel(&delivered.id, 6).unwrap_err();
+    assert_eq!(refused.map(|record| record.status), Some(Status::Delivered));
+    // an id this session never gave
+    assert_eq!(screen.agent_mail.cancel("999", 7), Err(None));
+}
 
 // =====================================================================
 // fork addition: the input guard
@@ -25953,4 +27079,104 @@ fn pasting_into_a_held_pane_reports_its_closing() {
     );
     let names = event_names(&run.events);
     assert!(names.contains(&"pane_closed".to_owned()), "{:?}", names);
+}
+
+// fork addition: `last_agent` and `resume-line`
+
+fn last_agent_row(mock_screen: &MockScreen, terminal_id: u32) -> zellij_utils::data::PaneListEntry {
+    reopen_list_panes(mock_screen)
+        .into_iter()
+        .find(|entry| !entry.pane_info.is_plugin && entry.pane_info.id == terminal_id)
+        .expect("the pane is listed")
+}
+
+fn last_agent_shell_info() -> crate::pty::PaneProcessInfo {
+    crate::pty::PaneProcessInfo {
+        pid: Some(4242),
+        cwd: Some(PathBuf::from("/work/agent")),
+        command: Some(vec!["zsh".to_owned()]),
+        ..Default::default()
+    }
+}
+
+/// An agent that exits back to its shell leaves its kind, session and resume line on the pane,
+/// listed only while no agent runs there. Another agent replaces it, id or not.
+#[test]
+pub fn a_shell_pane_keeps_its_last_agent_until_another_runs() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut mock_screen = MockScreen::new(size);
+    let screen_thread = mock_screen.run(Some(two_pane_layout()), vec![]);
+    let codex = crate::pty::PaneProcessInfo {
+        command: Some(vec!["codex".to_owned()]),
+        ..last_agent_shell_info()
+    };
+    reopen_send_process_info(
+        &mock_screen,
+        vec![
+            (0, last_agent_shell_info()),
+            (1, reopen_agent_process_info("abc-123", "/work/agent")),
+        ],
+    );
+    let running = last_agent_row(&mock_screen, 1);
+    assert!(running.agent.is_some());
+    assert_eq!(running.last_agent, None, "not while the agent runs");
+    assert_eq!(last_agent_row(&mock_screen, 0).last_agent, None);
+
+    reopen_send_process_info(
+        &mock_screen,
+        vec![(0, last_agent_shell_info()), (1, last_agent_shell_info())],
+    );
+    let left = last_agent_row(&mock_screen, 1);
+    assert_eq!(left.agent, None);
+    assert_eq!(
+        left.last_agent,
+        Some(zellij_utils::agent_detect::PaneLastAgent {
+            kind: "claude".to_owned(),
+            agent_id: Some("abc-123".to_owned()),
+            resume: Some("claude --resume abc-123 --model opus".to_owned()),
+        })
+    );
+
+    reopen_send_process_info(&mock_screen, vec![(0, last_agent_shell_info()), (1, codex)]);
+    assert_eq!(last_agent_row(&mock_screen, 1).last_agent, None);
+    reopen_send_process_info(
+        &mock_screen,
+        vec![(0, last_agent_shell_info()), (1, last_agent_shell_info())],
+    );
+    let after_codex = last_agent_row(&mock_screen, 1).last_agent.unwrap();
+    assert_eq!(after_codex.kind, "codex");
+    assert_eq!(after_codex.agent_id, None);
+    assert_eq!(after_codex.resume, None);
+    mock_screen.teardown(vec![screen_thread]);
+}
+
+/// The resume line is `eval`'d, and an `OSC 1337` session id is whatever the pane printed: every
+/// word of the line must come back from a shell as exactly one word.
+#[test]
+pub fn a_hostile_session_id_is_quoted_in_the_resume_line() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut mock_screen = MockScreen::new(size);
+    let screen_thread = mock_screen.run(Some(two_pane_layout()), vec![]);
+    let hostile = "x'; touch pwned; '$(id) `id` \"q\" a b";
+    reopen_send_process_info(
+        &mock_screen,
+        vec![(1, reopen_agent_process_info(hostile, "/work/agent"))],
+    );
+    reopen_send_process_info(&mock_screen, vec![(1, last_agent_shell_info())]);
+    let line = last_agent_row(&mock_screen, 1)
+        .last_agent
+        .and_then(|agent| agent.resume)
+        .expect("a resume line");
+    let words = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("printf '%s\\n' {}", line))
+        .output()
+        .expect("sh runs");
+    assert_eq!(
+        String::from_utf8_lossy(&words.stdout),
+        format!("claude\n--resume\n{}\n--model\nopus\n", hostile),
+        "{}",
+        line
+    );
+    mock_screen.teardown(vec![screen_thread]);
 }

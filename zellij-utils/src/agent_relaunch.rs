@@ -7,6 +7,9 @@
 //! one as it came back. The rules are strict on purpose. A watchdog restart runs them with nobody
 //! watching, and the line comes from a snapshot file on disk.
 //!
+//! The data lives on the harness rows ([`crate::agent_detect::harnesses`]) and the resume rows
+//! ([`crate::resurrect_command_hints::agent_resume_of_kind`]), built in or from a config
+//! `harness` block. Everything here is pure except
 //! [`read_config_default`], which is not built for wasm.
 
 use crate::agent_detect::{
@@ -242,6 +245,8 @@ pub enum NotRun {
     NoSessionId,
     /// This build knows no id shape for the harness.
     NoIdPattern(&'static str),
+    /// The harness row names no session source, so nothing says the id is the pane's own.
+    NoSessionSource(&'static str),
     /// The id is not the shape the harness's ids have.
     IdShape(String),
     /// A word after the session words that is not a kept flag with an allowed value.
@@ -263,6 +268,9 @@ impl std::fmt::Display for NotRun {
             },
             NotRun::NoSessionId => write!(f, "the line names no session (picker form)"),
             NotRun::NoIdPattern(kind) => write!(f, "no session id shape is known for {}", kind),
+            NotRun::NoSessionSource(kind) => {
+                write!(f, "the {} harness row names no session_source", kind)
+            },
             NotRun::IdShape(id) => write!(f, "{:?} is not a session id", id),
             NotRun::UnexpectedWord(word) => write!(f, "{:?} is not a kept flag", word),
         }
@@ -319,6 +327,11 @@ pub fn judge_resume_words(
     }
     let resume =
         agent_resume_of_kind(harness.kind).ok_or_else(|| NotRun::NotAHarness(program.clone()))?;
+    // a row runs a resume only when it says where the live session is read: every built-in row
+    // does, and a config row without `session_source` stays prefilled
+    if harness.session_source.is_none() {
+        return Err(NotRun::NoSessionSource(harness.kind));
+    }
     let template = resume.session_args;
     if rest.len() < template.len() {
         return Err(NotRun::NoSessionId);

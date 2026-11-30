@@ -37,13 +37,18 @@ pub const ACTION_GROUPS: &[ActionGroup] = &[
             "current-tab-info",
             "dump-layout",
             "dump-screen",
+            // which agent a send-message target reaches; sends nothing
+            "find-agent",
             "last-reply",
             "list-agents",
             "list-clients",
             "list-panes",
             "list-tabs",
             "list-tree",
+            "message-show",
             "message-status",
+            // the line that resumes the pane's last agent; it runs nothing
+            "resume-line",
             // `wait` blocks, which no other read verb does, but a band says what a verb *changes*
             // and this one changes nothing
             "wait",
@@ -96,6 +101,8 @@ pub const ACTION_GROUPS: &[ActionGroup] = &[
         name: "mutate",
         blurb: "change a pane or a tab, or what runs in one",
         commands: &[
+            // exits the agent in a pane and starts the same harness again there
+            "agent-restart",
             "apply-floating-swap-layout",
             "apply-tiled-swap-layout",
             "change-floating-pane-coordinates",
@@ -106,6 +113,8 @@ pub const ACTION_GROUPS: &[ActionGroup] = &[
             "hide-floating-panes",
             "ignore-pane-output",
             "mark-pane-seen",
+            // takes a held message back before it is typed in
+            "message-cancel",
             "move-pane",
             "move-pane-backwards",
             "move-tab",
@@ -225,6 +234,24 @@ const OUTPUTS: &[OutputSpec] = &[
         shape: "payload",
         keys: "",
     },
+    // the resume line alone, for `eval`
+    OutputSpec {
+        command: "action resume-line",
+        shape: "payload",
+        keys: "",
+    },
+    // the restart once it is done; with `--detach`, `runner` and `log` name where it runs
+    OutputSpec {
+        command: "action agent-restart",
+        shape: "record",
+        keys: "pane handle kind mode command agent_id runner log",
+    },
+    // `--json` makes it a record of word tier agents project pane folder lines usage
+    OutputSpec {
+        command: "action find-agent",
+        shape: "record",
+        keys: "word tier agents project pane folder lines usage",
+    },
     OutputSpec {
         command: "action send-message",
         shape: "record",
@@ -232,6 +259,17 @@ const OUTPUTS: &[OutputSpec] = &[
     },
     OutputSpec {
         command: "action message-status",
+        shape: "record",
+        keys: crate::agent_mail::RECORD_KEYS,
+    },
+    // the text alone; `--json` makes it the record plus `text`
+    OutputSpec {
+        command: "action message-show",
+        shape: "payload",
+        keys: "",
+    },
+    OutputSpec {
+        command: "action message-cancel",
         shape: "record",
         keys: crate::agent_mail::RECORD_KEYS,
     },

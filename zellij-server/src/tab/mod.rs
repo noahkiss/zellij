@@ -559,6 +559,26 @@ pub(crate) struct Tab {
     live_views: crate::pane_mirror::SharedLiveViews,
 }
 
+// FIXME: Use a struct that has a pane_type enum, to reduce all of the duplication
+/// fork addition: a terminal pane's prompt, as `send-message`'s guard reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPrompt {
+    pub program_status: Option<zellij_utils::data::PaneProgramStatus>,
+    /// Text a person typed is waiting in the prompt unsent.
+    pub draft_pending: bool,
+    /// A message the session typed in waits for the program to report it took it up.
+    pub message_pending: bool,
+    /// How long since a key last reached the pane.
+    pub since_input: Option<std::time::Duration>,
+    /// fork addition: reports and `OSC 7501` queries the pane has taken, ever; see
+    /// `ProgramStatusRecords::reports` and `queries`.
+    pub reports: u64,
+    pub queries: u64,
+    /// fork addition: the agent's main turn by its own hooks; see
+    /// `ProgramStatusRecords::turn_ended`.
+    pub turn_ended: Option<bool>,
+}
+
 pub trait Pane {
     fn x(&self) -> usize;
     fn y(&self) -> usize;
@@ -5613,6 +5633,7 @@ impl Tab {
                 self.pending_pane_signals
                     .push((PaneId::Terminal(pid), pane_signals));
             }
+            let agent_session = terminal_output.drain_agent_session();
             for message in messages_to_pty {
                 self.write_to_pane_id_without_preprocessing(message, PaneId::Terminal(pid))
                     .with_context(err_context)?;
@@ -5659,6 +5680,11 @@ impl Tab {
                     .send_to_screen(ScreenInstruction::PromptReturnedInPane {
                         pane_id: PaneId::Terminal(pid),
                     });
+            }
+            if let Some(session_id) = agent_session {
+                let _ = self
+                    .senders
+                    .send_to_pty(PtyInstruction::AgentSessionFromOsc(pid, session_id));
             }
         }
         Ok(())

@@ -1371,10 +1371,16 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
             session_up_resume: None,
             session_service: None,
             resurrect_command_hints: None,
+            harnesses: None,
             resurrect_commands: None,
             default_floating_size: None,
             input_while_scrolled: None,
             command_pane_on_clean_exit: None,
+            // read by the sending CLI from its own config; the server never needs it
+            person_name: None,
+            agent_message_expire: None,
+            agent_startup_grace: None,
+            agent_message_quiet: None,
             pane_frame_handle: None,
             input_guard_ms: None,
             input_guard_typing: None,
@@ -1630,6 +1636,9 @@ impl From<crate::input::actions::Action>
             ListTabsAction,
             ListTreeAction,
             MarkAllSeenAction,
+            MarkPaneSeenAction,
+            MessageCancelAction,
+            MessageShowAction,
             MessageStatusAction,
             MouseEventAction,
             MoveFocusAction,
@@ -1705,6 +1714,7 @@ impl From<crate::input::actions::Action>
             SearchInputAction,
             SearchToggleOptionAction,
             SelectCommandAtScrollPositionAction,
+            SendMessageAction,
             SessionNameInputAction,
             SetDarkThemeAction,
             SetLightThemeAction,
@@ -2614,8 +2624,53 @@ impl From<crate::input::actions::Action>
                 cwd: cwd.map(|p| p.to_string_lossy().to_string()),
                 pane_title,
             }),
-            crate::input::actions::Action::ListClients => {
-                ActionType::ListClients(ListClientsAction {})
+            crate::input::actions::Action::ListClients { output_json } => {
+                ActionType::ListClients(ListClientsAction { output_json })
+            },
+            crate::input::actions::Action::ResolvePaneTarget { target } => {
+                ActionType::ResolvePaneTarget(ResolvePaneTargetAction { target })
+            },
+            crate::input::actions::Action::ListTree { output_json } => {
+                ActionType::ListTree(ListTreeAction { output_json })
+            },
+            crate::input::actions::Action::ReopenPane {
+                handle,
+                list,
+                output_json,
+            } => ActionType::ReopenPane(ReopenPaneAction {
+                handle,
+                list,
+                output_json,
+            }),
+            crate::input::actions::Action::SendMessage {
+                terminal_id,
+                text,
+                from,
+                from_name,
+                from_tab,
+                from_person,
+                reply_to,
+                expire_s,
+                receipt,
+            } => ActionType::SendMessage(SendMessageAction {
+                terminal_id,
+                text,
+                from,
+                from_name,
+                reply_to,
+                expire_s,
+                from_tab,
+                from_person,
+                receipt,
+            }),
+            crate::input::actions::Action::MessageStatus { id } => {
+                ActionType::MessageStatus(MessageStatusAction { id })
+            },
+            crate::input::actions::Action::MessageShow { id } => {
+                ActionType::MessageShow(MessageShowAction { id })
+            },
+            crate::input::actions::Action::MessageCancel { id } => {
+                ActionType::MessageCancel(MessageCancelAction { id })
             },
             crate::input::actions::Action::ListPanes {
                 show_tab,
@@ -3729,7 +3784,40 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                     pane_title: keybind_pipe_action.pane_title,
                 })
             },
-            ActionType::ListClients(_) => Ok(crate::input::actions::Action::ListClients),
+            ActionType::ListClients(a) => Ok(crate::input::actions::Action::ListClients {
+                output_json: a.output_json,
+            }),
+            ActionType::ResolvePaneTarget(a) => {
+                Ok(crate::input::actions::Action::ResolvePaneTarget { target: a.target })
+            },
+            ActionType::ListTree(a) => Ok(crate::input::actions::Action::ListTree {
+                output_json: a.output_json,
+            }),
+            ActionType::ReopenPane(a) => Ok(crate::input::actions::Action::ReopenPane {
+                handle: a.handle,
+                list: a.list,
+                output_json: a.output_json,
+            }),
+            ActionType::SendMessage(a) => Ok(crate::input::actions::Action::SendMessage {
+                terminal_id: a.terminal_id,
+                text: a.text,
+                from: a.from,
+                from_name: a.from_name,
+                from_tab: a.from_tab,
+                from_person: a.from_person,
+                reply_to: a.reply_to,
+                expire_s: a.expire_s,
+                receipt: a.receipt,
+            }),
+            ActionType::MessageStatus(a) => {
+                Ok(crate::input::actions::Action::MessageStatus { id: a.id })
+            },
+            ActionType::MessageShow(a) => {
+                Ok(crate::input::actions::Action::MessageShow { id: a.id })
+            },
+            ActionType::MessageCancel(a) => {
+                Ok(crate::input::actions::Action::MessageCancel { id: a.id })
+            },
             ActionType::ListPanes(list_panes_action) => {
                 Ok(crate::input::actions::Action::ListPanes {
                     show_tab: list_panes_action.show_tab,

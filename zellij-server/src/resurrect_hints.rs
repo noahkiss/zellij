@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use zellij_utils::agent_detect::{self, HarnessSessionSource};
 pub use zellij_utils::resurrect_command_hints::SessionSource;
 
 /// A snapshot of parent -> children taken once per serialization pass.
@@ -196,6 +197,26 @@ pub fn claude_record_identity(dir: &Path, pid: u32) -> (Option<String>, Option<S
     (session_id, name)
 }
 
+/// fork addition: the `status` in Claude Code's record for `pid`, for `send-message`'s guard:
+/// `busy`, `idle`, `waiting` or `shell` (`zellij_utils::agent_mail::claude_status_free` says what
+/// each means). `None` when there is no record, it names another pid, it was written by an earlier
+/// process with that pid, or it holds no status. One small file read, made at each try of a held
+/// message, so the status is never older than the try.
+pub fn claude_record_status(dir: &Path, pid: u32) -> Option<String> {
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join(format!("{}.json", pid))).ok()?).ok()?;
+    if record.get("pid").and_then(|value| value.as_u64()) != Some(pid as u64)
+        || !record_is_for_this_process(&record, pid)
+    {
+        return None;
+    }
+    record
+        .get("status")?
+        .as_str()
+        .filter(|status| !status.is_empty())
+        .map(str::to_owned)
+}
+
 /// Read a name only after the process table verifies the live Claude process.
 #[cfg(test)]
 fn claude_record_name(dir: &Path, pid: u32, live_claude: bool) -> Option<String> {
@@ -308,6 +329,37 @@ pub fn codex_session_from_path(path: &Path) -> Option<String> {
     is_uuid.then(|| id.to_owned())
 }
 
+/// The conversation id in an agy presence lock's name: `presence/<uuid>.lock`
+/// ([`agent_detect::AGY_PRESENCE_LOCK`]). `None` for any other file.
+pub fn agy_conversation_from_path(path: &Path) -> Option<String> {
+    agent_detect::open_file_session_id(
+        agent_detect::AGY_PRESENCE_LOCK,
+        path,
+        Some(&agent_detect::SessionIdPattern::Uuid),
+    )
+}
+
+/// The one session among `files` that an open-file `pattern` names: `Ok(None)` when none is
+/// open, `Err(count)` when several distinct ones are, since then nothing says which is the
+/// pane's.
+fn open_file_session_in(
+    files: &[PathBuf],
+    pattern: &str,
+    shape: Option<&agent_detect::SessionIdPattern>,
+) -> Result<Option<String>, usize> {
+    let mut ids: Vec<String> = files
+        .iter()
+        .filter_map(|path| agent_detect::open_file_session_id(pattern, path, shape))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(ids.pop()),
+        count => Err(count),
+    }
+}
+
 /// How a found session is re-read on a later tick without another walk of the process tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveSession {
@@ -315,6 +367,13 @@ pub enum LiveSession {
     ClaudeRecord { pid: u32, dir: PathBuf },
     /// the rollout file codex process `pid` holds. `/new` opens another one.
     CodexRollout { pid: u32 },
+    /// the one file process `pid` holds open that the harness's open-file `pattern` names: agy's
+    /// presence lock, which `/new` and `/resume` swap.
+    OpenFile {
+        pid: u32,
+        pattern: &'static str,
+        shape: Option<agent_detect::SessionIdPattern>,
+    },
 }
 
 impl LiveSession {
@@ -328,6 +387,13 @@ impl LiveSession {
             LiveSession::CodexRollout { pid } => open_files(*pid)?
                 .iter()
                 .find_map(|path| codex_session_from_path(path)),
+            LiveSession::OpenFile {
+                pid,
+                pattern,
+                shape,
+            } => open_file_session_in(&open_files(*pid)?, pattern, shape.as_ref())
+                .ok()
+                .flatten(),
         }
     }
 
@@ -348,6 +414,9 @@ impl LiveSession {
     pub fn source(&self) -> SessionSource {
         match self {
             LiveSession::ClaudeRecord { .. } => SessionSource::Record,
+            LiveSession::CodexRollout { .. } | LiveSession::OpenFile { .. } => {
+                SessionSource::OpenFile
+            },
         }
     }
 }
@@ -397,6 +466,19 @@ pub enum SessionMiss {
     /// None of the processes under the pane holds a codex rollout file open. A codex that has
     /// not been sent a message yet has none: it creates the file on the first one.
     NoOpenRollout { root: u32, searched: usize },
+    /// None of the processes under the pane holds a file the harness's open-file pattern names.
+    /// A new agy holds no presence lock until its first message.
+    NoOpenFile {
+        root: u32,
+        searched: usize,
+        pattern: &'static str,
+    },
+    /// The nearest process holds several files the pattern names, so none is its own.
+    ManyOpenFiles {
+        pid: u32,
+        count: usize,
+        pattern: &'static str,
+    },
     /// This platform cannot list another process's open files.
     OpenFilesUnsupported,
     /// The agent keeps no per-process session handle to read.
@@ -425,6 +507,25 @@ impl std::fmt::Display for SessionMiss {
                  creates it on the first message)",
                 searched, root
             ),
+            SessionMiss::NoOpenFile {
+                root,
+                searched,
+                pattern,
+            } => write!(
+                f,
+                "none of the {} processes under pid {} holds a file matching {} open (agy \
+                 takes its presence lock on the first message)",
+                searched, root, pattern
+            ),
+            SessionMiss::ManyOpenFiles {
+                pid,
+                count,
+                pattern,
+            } => write!(
+                f,
+                "pid {} holds {} files matching {} open, so none is the pane's own",
+                pid, count, pattern
+            ),
             SessionMiss::OpenFilesUnsupported => {
                 write!(f, "this platform cannot list another process's open files")
             },
@@ -451,6 +552,11 @@ impl ProcessTree {
     /// - **codex**: the `rollout-*-<uuid>.jsonl` a process holds open.
     /// - **opencode, pi**: nothing. Both write their sessions through a shared database or an
     ///   append that closes the file at once, so no process holds a handle that names its session.
+    /// - **agy**: the one `presence/<uuid>.lock` a process holds open. A process that holds
+    ///   several is a miss, not a guess.
+    ///
+    /// The probe is the harness row's `session_source`, so a config row with an open-file pattern
+    /// is read the way agy is.
     ///
     /// `open_files` and `env_of` are the seams over the platform, so the walk is testable with a
     /// fake process table.
@@ -484,10 +590,15 @@ impl ProcessTree {
         E: Fn(u32, &str) -> Option<String>,
         C: Fn(u32) -> bool,
     {
+        let harness = agent_detect::harness_of_kind(kind);
+        let source = harness.and_then(|harness| harness.session_source);
         let pids: Vec<u32> = self
             .descendants(root)
             .into_iter()
+            .filter(|pid| source != Some(HarnessSessionSource::ClaudeRecord) || live_claude(*pid))
             .collect();
+        match source {
+            Some(HarnessSessionSource::ClaudeRecord) => {
                 let mut dirs: Vec<PathBuf> =
                     claude_dir.map(Path::to_path_buf).into_iter().collect();
                 for pid in &pids {
@@ -533,6 +644,7 @@ impl ProcessTree {
                     dirs,
                 })
             },
+            Some(HarnessSessionSource::CodexRollout) => {
                 let mut listed_any = false;
                 for pid in &pids {
                     let Some(files) = open_files(*pid) else {
@@ -554,6 +666,47 @@ impl ProcessTree {
                     searched: pids.len(),
                 })
             },
+            Some(HarnessSessionSource::OpenFile(pattern)) => {
+                let shape = harness.and_then(|harness| harness.session_id_pattern);
+                let mut listed_any = false;
+                for pid in &pids {
+                    let Some(files) = open_files(*pid) else {
+                        continue;
+                    };
+                    listed_any = true;
+                    match open_file_session_in(&files, pattern, shape.as_ref()) {
+                        Ok(Some(id)) => {
+                            return Ok(OwnSession {
+                                id,
+                                live: LiveSession::OpenFile {
+                                    pid: *pid,
+                                    pattern,
+                                    shape,
+                                },
+                            })
+                        },
+                        Ok(None) => {},
+                        Err(count) => {
+                            return Err(SessionMiss::ManyOpenFiles {
+                                pid: *pid,
+                                count,
+                                pattern,
+                            })
+                        },
+                    }
+                }
+                if !listed_any && !OPEN_FILES_SUPPORTED {
+                    return Err(SessionMiss::OpenFilesUnsupported);
+                }
+                Err(SessionMiss::NoOpenFile {
+                    root,
+                    searched: pids.len(),
+                    pattern,
+                })
+            },
+            Some(HarnessSessionSource::Env | HarnessSessionSource::Argv) | None => Err(
+                SessionMiss::NoPerProcessHandle(harness.map_or("this agent", |h| h.kind)),
+            ),
         }
     }
 }
@@ -1298,6 +1451,197 @@ mod tests {
     }
 
     #[test]
+    fn an_agy_conversation_is_named_by_its_presence_lock() {
+        let id = "a0221949-85c7-4ee9-a2f5-7428ff5cb961";
+        assert_eq!(
+            agy_conversation_from_path(Path::new(&format!(
+                "/h/.gemini/antigravity-cli/presence/{}.lock",
+                id
+            )))
+            .as_deref(),
+            Some(id)
+        );
+        for other in [
+            format!("/h/.gemini/antigravity-cli/conversations/{}.db", id),
+            format!("/h/.gemini/antigravity-cli/conversations/{}.db-wal", id),
+            "/h/.gemini/antigravity-cli/conversation_summaries.db".to_owned(),
+            format!("/h/.gemini/antigravity-cli/brain/{}.lock", id),
+            "/h/.gemini/antigravity-cli/presence/not-a-uuid.lock".to_owned(),
+        ] {
+            assert_eq!(
+                agy_conversation_from_path(Path::new(&other)),
+                None,
+                "{}",
+                other
+            );
+        }
+    }
+
+    /// What agy 1.5.20 holds after a `/resume`: the new conversation's presence lock, and for a
+    /// while both conversations' databases. Only the lock names the conversation it is in.
+    #[test]
+    fn the_agy_session_is_the_one_conversation_its_process_holds() {
+        let tree = tree(&[(10, &[20])]);
+        let dir = "/h/.gemini/antigravity-cli";
+        let holding = |id: &'static str| {
+            move |pid: u32| {
+                Some(match pid {
+                    20 => vec![
+                        PathBuf::from(format!("{}/conversation_summaries.db", dir)),
+                        PathBuf::from(format!(
+                            "{}/conversations/0abf8a6f-3028-45c0-984e-1641702e8660.db",
+                            dir
+                        )),
+                        PathBuf::from(format!("{}/conversations/{}.db", dir, id)),
+                        PathBuf::from(format!("{}/presence/{}.lock", dir, id)),
+                    ],
+                    _ => vec![],
+                })
+            }
+        };
+        let first = "a0221949-85c7-4ee9-a2f5-7428ff5cb961";
+        let found = tree
+            .own_session(10, "agy", None, holding(first), no_env)
+            .unwrap();
+        assert_eq!(found.id, first);
+        assert_eq!(found.live, agy_live(20));
+        assert_eq!(found.live.source(), SessionSource::OpenFile);
+        let next = "e17e7269-cbc5-48b3-9f4b-a25e7ca52c97";
+        assert_eq!(found.live.reread(holding(next)).as_deref(), Some(next));
+        assert_eq!(found.live.reread(no_files), None);
+    }
+
+    #[test]
+    fn an_agy_with_no_conversation_open_is_a_miss() {
+        let tree = tree(&[(10, &[20])]);
+        assert_eq!(
+            tree.own_session(10, "agy", None, no_files, no_env),
+            Err(SessionMiss::NoOpenFile {
+                root: 10,
+                searched: 2,
+                pattern: agent_detect::AGY_PRESENCE_LOCK,
+            })
+        );
+    }
+
+    /// A subagent's conversation in the same process would make the lock ambiguous: no guess.
+    #[test]
+    fn an_agy_holding_two_conversations_is_a_miss_not_a_guess() {
+        let tree = tree(&[(10, &[20])]);
+        let open_files = |pid: u32| {
+            Some(match pid {
+                20 => vec![
+                    PathBuf::from(
+                        "/h/.gemini/antigravity-cli/presence/a0221949-85c7-4ee9-a2f5-7428ff5cb961.lock",
+                    ),
+                    PathBuf::from(
+                        "/h/.gemini/antigravity-cli/presence/e17e7269-cbc5-48b3-9f4b-a25e7ca52c97.lock",
+                    ),
+                ],
+                _ => vec![],
+            })
+        };
+        let miss = tree.own_session(10, "agy", None, open_files, no_env);
+        assert_eq!(
+            miss,
+            Err(SessionMiss::ManyOpenFiles {
+                pid: 20,
+                count: 2,
+                pattern: agent_detect::AGY_PRESENCE_LOCK,
+            })
+        );
+        assert_eq!(agy_live(20).reread(open_files), None);
+    }
+
+    fn agy_live(pid: u32) -> LiveSession {
+        LiveSession::OpenFile {
+            pid,
+            pattern: agent_detect::AGY_PRESENCE_LOCK,
+            shape: Some(agent_detect::SessionIdPattern::Uuid),
+        }
+    }
+
+    /// agy's built-in row deleted and re-added from a config block: the server reads its session
+    /// exactly as it reads the built-in row's.
+    #[test]
+    fn an_agy_row_from_config_is_probed_like_the_built_in_one() {
+        use zellij_utils::harness_config;
+        let config =
+            zellij_utils::input::config::Config::from_kdl(harness_config::AGY_AS_CONFIG, None)
+                .unwrap();
+        let builtins: Vec<_> = agent_detect::BUILTIN_HARNESSES
+            .iter()
+            .filter(|harness| harness.kind != "agy")
+            .cloned()
+            .collect();
+        let resumes: Vec<_> = zellij_utils::resurrect_command_hints::BUILTIN_AGENT_RESUMES
+            .iter()
+            .filter(|resume| resume.kind != "agy")
+            .cloned()
+            .collect();
+        let table = harness_config::leak_table(harness_config::build(
+            &builtins,
+            &resumes,
+            config.options.harnesses.as_deref().unwrap(),
+        ));
+        harness_config::with_table(table, || {
+            an_agy_conversation_is_named_by_its_presence_lock();
+            the_agy_session_is_the_one_conversation_its_process_holds();
+            an_agy_with_no_conversation_open_is_a_miss();
+            an_agy_holding_two_conversations_is_a_miss_not_a_guess();
+            assert_eq!(
+                agent_detect::harness_of_kind("agy").unwrap().origin,
+                agent_detect::HarnessOrigin::Config
+            );
+        });
+    }
+
+    /// A config row of a new kind with an open-file pattern needs no Rust: its id is the text the
+    /// pattern's `{}` stands for, of the row's id shape.
+    #[test]
+    fn a_config_row_with_an_open_file_pattern_is_probed() {
+        use zellij_utils::harness_config;
+        let config = zellij_utils::input::config::Config::from_kdl(
+            r#"harness "quill" {
+                id_pattern "token" prefix="qs_" min=4 max=12
+                session_source "open-file" pattern="quill/live-*-{}.pid"
+            }"#,
+            None,
+        )
+        .unwrap();
+        let table = harness_config::leak_table(harness_config::build(
+            agent_detect::BUILTIN_HARNESSES,
+            zellij_utils::resurrect_command_hints::BUILTIN_AGENT_RESUMES,
+            config.options.harnesses.as_deref().unwrap(),
+        ));
+        harness_config::with_table(table, || {
+            let tree = tree(&[(10, &[20])]);
+            let open_files = |pid: u32| {
+                Some(match pid {
+                    20 => vec![
+                        PathBuf::from("/h/.quill/live-7-not_an_id.pid"),
+                        PathBuf::from("/h/quill/live-7-qs_ab12cd.pid"),
+                    ],
+                    _ => vec![],
+                })
+            };
+            let found = tree
+                .own_session(10, "quill", None, open_files, no_env)
+                .unwrap();
+            assert_eq!(found.id, "qs_ab12cd");
+            assert_eq!(found.live.source(), SessionSource::OpenFile);
+            assert_eq!(
+                tree.own_session(10, "quill", None, no_files, no_env),
+                Err(SessionMiss::NoOpenFile {
+                    root: 10,
+                    searched: 2,
+                    pattern: "quill/live-*-{}.pid",
+                })
+            );
+        });
+    }
+
+    #[test]
     fn opencode_and_pi_have_no_per_process_session_to_read() {
         let tree = tree(&[(10, &[20])]);
         for kind in ["opencode", "pi"] {
@@ -1332,6 +1676,27 @@ mod tests {
 #[cfg(test)]
 mod agent_name_tests {
     use super::*;
+    #[test]
+    fn the_message_guard_reads_claude_s_status_from_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        for (pid, body) in [
+            (10, r#"{"pid":10,"status":"shell"}"#),
+            (20, r#"{"pid":21,"status":"busy"}"#),
+            (30, r#"{"pid":30}"#),
+            (40, "not json"),
+        ] {
+            std::fs::write(dir.path().join(format!("{}.json", pid)), body).unwrap();
+        }
+        assert_eq!(
+            claude_record_status(dir.path(), 10).as_deref(),
+            Some("shell")
+        );
+        // a record that names another pid, holds no status, does not parse, or is missing
+        for pid in [20, 30, 40, 50] {
+            assert_eq!(claude_record_status(dir.path(), pid), None, "{pid}");
+        }
+    }
+
     #[test]
     fn retained_records_do_not_hide_a_restarted_claude() {
         let dir = tempfile::tempdir().unwrap();

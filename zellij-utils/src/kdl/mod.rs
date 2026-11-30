@@ -3489,6 +3489,9 @@ fn plist_value_to_kdl(name: &str, value: &PlistValue) -> KdlNode {
 
 /// Every top-level node a config may hold: the blocks [`Config::from_kdl`] reads, every option
 /// [`Options::from_kdl`] reads, `layout` (a layout file goes through the same parse for the
+/// options it carries), `remote_hosts` (read by the MCP server from the same file),
+/// `default_harness` (read by `send-message` from the same file) and `project_markers` (read by
+/// `send-message` and the MCP server, `crate::project`). Anything
 /// else is a key from a newer build, or a typo, and is warned about.
 ///
 /// A key read anywhere from the top level of `config.kdl` belongs here: the test
@@ -3506,6 +3509,9 @@ const KNOWN_TOP_LEVEL_NODES: &[&str] = &[
     "new_pane_default",
     "layout",
     "remote_hosts",
+    "default_harness",
+    "harness",
+    "project_markers",
     "mousebinds",
     "context_menu",
     "terminal",
@@ -3513,6 +3519,9 @@ const KNOWN_TOP_LEVEL_NODES: &[&str] = &[
     "attention",
     // options
     "advanced_mouse_actions",
+    "agent_message_expire",
+    "agent_message_quiet",
+    "agent_startup_grace",
     "attach_to_session",
     "auto_layout",
     "bars_hidden_on_start",
@@ -3565,6 +3574,7 @@ const KNOWN_TOP_LEVEL_NODES: &[&str] = &[
     "pane_frame_handle",
     "pane_frame_style",
     "pane_frames",
+    "person_name",
     "plugin_watch",
     "post_command_discovery_hook",
     "resurrect_command_hints",
@@ -3635,6 +3645,38 @@ fn note_unknown_value(option: &str, value: &str, entry: &KdlEntry, expected: &st
             value, option, expected
         ),
     );
+}
+
+/// fork addition: a span option held to `bounds` - the value as written, or the bound a longer
+/// one is cut down to - or, for a value that is no span or is under the bounds, `None`, with a
+/// note. A value of the wrong TYPE is still an error, raised before this is reached.
+fn span_or_note(
+    option: &str,
+    found: Option<(&str, &KdlEntry)>,
+    bounds: crate::config_span::SpanBounds,
+    expected: &str,
+) -> Option<String> {
+    let (value, entry) = found?;
+    match crate::config_span::parse_span(value, bounds) {
+        Ok(span) => {
+            if span.capped {
+                note_unknown(
+                    entry.span().offset(),
+                    format!(
+                        "{} {:?} is longer than {}, which is used instead",
+                        option,
+                        value,
+                        crate::config_span::format_span(span.duration)
+                    ),
+                );
+            }
+            Some(crate::config_span::canonical(value, span))
+        },
+        Err(_) => {
+            note_unknown_value(option, value, entry, expected);
+            None
+        },
+    }
 }
 
 /// The value of a string option parsed by `parse`, or - for a value it does not know - `None`,
@@ -3776,6 +3818,7 @@ impl Options {
             None => None,
         };
         let resurrect_commands = Self::resurrect_commands_from_kdl(kdl_options);
+        let harnesses = crate::harness_config::harnesses_from_kdl(kdl_options)?;
         let default_floating_size = match kdl_options.get("default_floating_size") {
             Some(kdl_default_floating_size) => Some(Self::default_floating_size_from_kdl(
                 kdl_default_floating_size,
@@ -4011,6 +4054,27 @@ impl Options {
             |value| value.parse::<crate::input::options::CommandPaneOnCleanExit>(),
             "hold or shell",
         );
+        let person_name = kdl_property_first_arg_as_string_or_error!(kdl_options, "person_name")
+            .map(|(name, _entry)| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        let agent_message_expire = known_value_or_note(
+            "agent_message_expire",
+            kdl_property_first_arg_as_string_or_error!(kdl_options, "agent_message_expire"),
+            |value| crate::agent_mail::parse_expire(value).map(|_| value.trim().to_owned()),
+            "seconds, a number with s, m, h or d (\"4h\"), or never",
+        );
+        let agent_startup_grace = span_or_note(
+            "agent_startup_grace",
+            kdl_property_first_arg_as_string_or_error!(kdl_options, "agent_startup_grace"),
+            crate::agent_mail::STARTUP_GRACE_BOUNDS,
+            "a span from 5s to 10m, such as \"90s\"",
+        );
+        let agent_message_quiet = span_or_note(
+            "agent_message_quiet",
+            kdl_property_first_arg_as_string_or_error!(kdl_options, "agent_message_quiet"),
+            crate::agent_mail::QUIET_BOUNDS,
+            "0, or a span up to 60s, such as \"10s\"",
+        );
         let host_notification_protocol = known_value_or_note(
             "host_notification_protocol",
             kdl_property_first_arg_as_string_or_error!(kdl_options, "host_notification_protocol"),
@@ -4108,6 +4172,7 @@ impl Options {
             session_up_resume,
             session_service,
             resurrect_command_hints,
+            harnesses,
             resurrect_commands,
             default_floating_size,
             styled_underlines,
@@ -4156,6 +4221,10 @@ impl Options {
             mode_hints_when_bars_hidden,
             input_while_scrolled,
             command_pane_on_clean_exit,
+            person_name,
+            agent_message_expire,
+            agent_startup_grace,
+            agent_message_quiet,
             pane_frame_handle,
             input_guard_ms,
             input_guard_typing,
@@ -6785,6 +6854,52 @@ impl Options {
             None
         }
     }
+    /// Written only when set: the key is read by the sending CLI, not by the session, and a
+    /// commented default would name a person.
+    fn person_name_to_kdl(&self, add_comments: bool) -> Option<KdlNode> {
+        let name = self.person_name.as_ref()?;
+        let mut node = KdlNode::new("person_name");
+        node.push(name.to_owned());
+        if add_comments {
+            node.set_leading(format!(
+                "{}\n{}\n{}\n",
+                " ",
+                "// The person at this keyboard, named in a message `send-message --from-person`",
+                "// relays from them. Unset, such a message names \"user\"",
+            ));
+        }
+        Some(node)
+    }
+    /// Written only when set; the commented sample is in the default config.
+    fn agent_message_expire_to_kdl(&self, add_comments: bool) -> Option<KdlNode> {
+        let expire = self.agent_message_expire.as_ref()?;
+        let mut node = KdlNode::new("agent_message_expire");
+        node.push(expire.to_owned());
+        if add_comments {
+            node.set_leading(format!(
+                "{}\n{}\n{}\n",
+                " ",
+                "// How long a message to a busy agent is held when its sender names no expiry:",
+                "// seconds, a number with s, m, h or d, or \"never\". Unset, 30 minutes",
+            ));
+        }
+        Some(node)
+    }
+    /// A span option, written only when set; the commented sample is in the default config.
+    fn span_option_to_kdl(
+        name: &str,
+        value: Option<&String>,
+        add_comments: bool,
+        comment: &str,
+    ) -> Option<KdlNode> {
+        let value = value?;
+        let mut node = KdlNode::new(name);
+        node.push(value.to_owned());
+        if add_comments {
+            node.set_leading(format!(" \n{}\n", comment));
+        }
+        Some(node)
+    }
     fn host_notification_protocol_to_kdl(&self, add_comments: bool) -> Option<KdlNode> {
         use crate::input::options::HostNotificationProtocol;
         let comment_text = format!(
@@ -7135,6 +7250,9 @@ impl Options {
         if let Some(resurrect_command_hints) = self.resurrect_command_hints_to_kdl() {
             nodes.push(resurrect_command_hints);
         }
+        if let Some(harnesses) = &self.harnesses {
+            nodes.extend(crate::harness_config::harnesses_to_kdl(harnesses));
+        }
         if let Some(resurrect_commands) = self.resurrect_commands_to_kdl() {
             nodes.push(resurrect_commands);
         }
@@ -7335,6 +7453,30 @@ impl Options {
             self.command_pane_on_clean_exit_to_kdl(add_comments)
         {
             nodes.push(command_pane_on_clean_exit);
+        }
+        if let Some(person_name) = self.person_name_to_kdl(add_comments) {
+            nodes.push(person_name);
+        }
+        if let Some(expire) = self.agent_message_expire_to_kdl(add_comments) {
+            nodes.push(expire);
+        }
+        if let Some(grace) = Self::span_option_to_kdl(
+            "agent_startup_grace",
+            self.agent_startup_grace.as_ref(),
+            add_comments,
+            "// How long a new coding agent has to report a state before a message to it is refused:\n\
+             // 5s to 10m. Unset, 60 seconds",
+        ) {
+            nodes.push(grace);
+        }
+        if let Some(quiet) = Self::span_option_to_kdl(
+            "agent_message_quiet",
+            self.agent_message_quiet.as_ref(),
+            add_comments,
+            "// How long an agent's pane must have had no key before a message goes in: 0 to 60s.\n\
+             // Unset, 5 seconds",
+        ) {
+            nodes.push(quiet);
         }
         if let Some(host_notification_protocol) =
             self.host_notification_protocol_to_kdl(add_comments)
@@ -12534,6 +12676,55 @@ fn command_pane_on_clean_exit_warns_on_an_unknown_value() {
 }
 
 #[test]
+fn person_name_is_read_written_back_and_blank_reads_as_unset() {
+    let config = Config::from_kdl("person_name \"Sam\"", None).unwrap();
+    assert_eq!(config.options.person_name.as_deref(), Some("Sam"));
+    assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+    let written = config
+        .options
+        .to_kdl(false)
+        .iter()
+        .map(|node| node.to_string())
+        .collect::<String>();
+    assert!(written.contains("person_name \"Sam\""), "{written}");
+    let blank = Config::from_kdl("person_name \"  \"", None).unwrap();
+    assert_eq!(blank.options.person_name, None);
+    assert!(Config::from_kdl("person_name 3", None).is_err());
+}
+
+#[test]
+fn agent_message_expire_config_parsing_and_round_trip() {
+    assert_eq!(
+        Config::from_kdl("", None)
+            .unwrap()
+            .options
+            .agent_message_expire,
+        None
+    );
+    for value in ["4h", "never", "1800"] {
+        let config =
+            Config::from_kdl(&format!("agent_message_expire \"{}\"", value), None).unwrap();
+        assert_eq!(config.options.agent_message_expire.as_deref(), Some(value));
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        let serialized = config.to_string(false);
+        let deserialized = Config::from_kdl(&serialized, None).unwrap();
+        assert_eq!(deserialized.options, config.options);
+    }
+    // a value that is no span leaves the default, with a warning that names it
+    let config = Config::from_kdl("agent_message_expire \"soon\"", None).unwrap();
+    assert_eq!(config.options.agent_message_expire, None);
+    assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
+    assert!(
+        config.warnings[0].contains("\"soon\""),
+        "{}",
+        config.warnings[0]
+    );
+    let zero = Config::from_kdl("agent_message_expire \"0\"", None).unwrap();
+    assert_eq!(zero.options.agent_message_expire, None);
+    assert!(Config::from_kdl("agent_message_expire 3", None).is_err());
+}
+
+#[test]
 fn focus_wait_idle_and_focus_wait_max_parse_cap_warn_and_round_trip() {
     let read = |kdl: &str| Config::from_kdl(kdl, None).unwrap();
     for (kdl, idle, max) in [
@@ -12596,6 +12787,57 @@ fn input_guard_ms_and_input_guard_typing_parse_warn_and_round_trip() {
         assert_eq!(config.warnings.len(), 1, "{} {:?}", kdl, config.warnings);
     }
     assert!(Config::from_kdl("input_guard_ms \"500\"", None).is_err());
+}
+
+#[test]
+fn agent_startup_grace_and_agent_message_quiet_parse_cap_warn_and_round_trip() {
+    let read = |kdl: &str| Config::from_kdl(kdl, None).unwrap();
+    let unset = read("");
+    assert_eq!(unset.options.agent_startup_grace, None);
+    assert_eq!(unset.options.agent_message_quiet, None);
+    for (kdl, grace, quiet) in [
+        ("agent_startup_grace \"90s\"", Some("90s"), None),
+        ("agent_message_quiet \"0\"", None, Some("0")),
+        (
+            "agent_startup_grace \"2m\"\nagent_message_quiet \"750ms\"",
+            Some("2m"),
+            Some("750ms"),
+        ),
+    ] {
+        let config = read(kdl);
+        assert_eq!(
+            config.options.agent_startup_grace.as_deref(),
+            grace,
+            "{}",
+            kdl
+        );
+        assert_eq!(
+            config.options.agent_message_quiet.as_deref(),
+            quiet,
+            "{}",
+            kdl
+        );
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        let again = read(&config.to_string(false));
+        assert_eq!(again.options, config.options);
+    }
+    // under the bounds, or no span: the default, with a warning that names the option
+    for kdl in [
+        "agent_startup_grace \"2s\"",
+        "agent_startup_grace \"0\"",
+        "agent_message_quiet \"soon\"",
+    ] {
+        let config = read(kdl);
+        assert_eq!(config.options.agent_startup_grace, None, "{}", kdl);
+        assert_eq!(config.options.agent_message_quiet, None, "{}", kdl);
+        assert_eq!(config.warnings.len(), 1, "{} {:?}", kdl, config.warnings);
+    }
+    // past the bound: cut to it, said, and written back as the bound
+    let capped = read("agent_startup_grace \"1h\"\nagent_message_quiet \"2m\"");
+    assert_eq!(capped.options.agent_startup_grace.as_deref(), Some("600s"));
+    assert_eq!(capped.options.agent_message_quiet.as_deref(), Some("60s"));
+    assert_eq!(capped.warnings.len(), 2, "{:?}", capped.warnings);
+    assert!(Config::from_kdl("agent_startup_grace 60", None).is_err());
 }
 
 #[test]
@@ -15058,3 +15300,29 @@ fn pane_frame_handle_config_roundtrips_and_defaults_on() {
     assert!(Config::from_kdl("pane_frame_handle \"no\"", None).is_err());
 }
 
+#[test]
+fn pane_frame_agent_name_config_roundtrips_and_defaults_off() {
+    assert_eq!(
+        Options::default().pane_frame_agent_name.unwrap_or(false),
+        false
+    );
+    let config = Config::from_kdl("pane_frame_agent_name true", None).unwrap();
+    assert_eq!(config.options.pane_frame_agent_name, Some(true));
+    let serialized = config
+        .options
+        .to_kdl(false)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let restored = Config::from_kdl(&serialized, None).unwrap();
+    assert_eq!(restored.options.pane_frame_agent_name, Some(true));
+    let disabled = Options {
+        pane_frame_agent_name: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        config.options.merge(disabled).pane_frame_agent_name,
+        Some(false)
+    );
+}

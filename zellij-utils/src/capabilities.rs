@@ -70,11 +70,14 @@ pub const CAPABILITIES: &[&str] = &[
     "agent-session-osc",        // OSC 1337 SetUserVar=agent_session, setup --agent-hooks
     "agent-hooks-write",        // setup --agent-hooks --write; doctor keeps the script current
     "harness-map",              // setup --harness-map [--json]: facts and pure screen detector data
+    "harness-config", // harness "<kind>" { ... } config blocks; harness-map and --check name each row's origin
     "program-status-osc", // OSC 7501 answered and kept per pane; state, state_* on list-panes/list-agents --json
     "list-agents-all-sessions", // list-agents --all-sessions, a session key on each row
     "wait-agent-change",  // action wait --for agent-change: blocking agent transitions
     "wait-agent-state", // action wait --for agent-idle|agent-waiting, input_since_state on list-panes --json
     "last-reply",       // action last-reply: an agent's last reply, from its transcript
+    "agent-restart",    // action agent-restart --fresh|--resume, MCP zellij_restart_agent
+    "pane-last-agent",  // last_agent on list-panes --json, action resume-line
     "session-drop-env", // session_restart_drop_env
     "pane-env-drop",    // pane_env_drop: unset variables in every spawned pane, reload-aware
     "snapshot-dir-config", // snapshot_dir, session_snapshot_limit
@@ -97,13 +100,33 @@ pub const CAPABILITIES: &[&str] = &[
     // session onto it; session_service { upgrade_restarts }
     "session-upgrade-restarts",
     "agent-send-message",
+    "agent-message-show-cancel",
+    // send-message starts the config's default_harness in a target tab or pane with no agent
+    "send-default-harness",
+    // agent_message_expire; expiry notices reach other sessions and machines; late messages name their age
+    "agent-message-expire",
     // session_service { upgrade_restart_clientless_for }: the upgrade restart waits for a dwell
     "upgrade-restart-clientless-for",
+    // agent_startup_grace and agent_message_quiet: the agent-message guard's two windows
+    "agent-message-timings",
     "pane-frame-handle", // pane_frame_handle false: no handle on the frame
+    "agent-message-receipt",
     // input_guard_ms, input_guard_typing: an agent's focus change holds the person's input
     "input-guard",
     // focus_wait_idle, focus_wait_max, action --now: an agent's focus change waits for a pause
     "focus-wait",
+    // send-message matches in tiers (handle, then name or tab, then project); project_markers;
+    // a project's several agents are a pick that names the others; a waiting resume blocks a launch
+    "agent-project-tiers",
+    // action find-agent; a bare word in zellij_message_agent and send-message --all-sessions is
+    // looked for on every searchable host (remote_hosts { search_exclude }), the pick named
+    "agent-project-search",
+    // project-usage.json in the state dir: client focus moves and delivered messages, decayed per
+    // project; find-agent reports it as `usage`, and the fleet pick orders hosts by it
+    "agent-project-usage",
+    // action find-agent --index; a bare-word fleet search sends an exact local name at once,
+    // reads each host's cached index, and skips a host that timed out lately
+    "agent-host-index",
     // session restart relaunches the agents it restores; --resume-agents, --no-resume-agents,
     // --quit-agents, session_service { restart_resume_agents }, kept launch flags on resume lines
     "restart-resume-agents",

@@ -520,10 +520,15 @@ fn test_client_messages() {
                 session_up_resume: None,
                 session_service: None,
                 resurrect_command_hints: None,
+                harnesses: None,
                 resurrect_commands: None,
                 default_floating_size: None,
                 input_while_scrolled: None,
                 command_pane_on_clean_exit: None,
+                person_name: None,
+                agent_message_expire: None,
+                agent_startup_grace: None,
+                agent_message_quiet: None,
                 pane_frame_handle: None,
                 input_guard_ms: None,
                 input_guard_typing: None,
@@ -1356,10 +1361,61 @@ fn test_client_messages() {
         is_cli_client: true,
         caller: Default::default(),
     });
+    test_client_roundtrip!(ClientToServerMsg::Action {
+        action: Action::SendMessage {
+            terminal_id: 7,
+            text: "Run the tests.\nThen say what failed.".to_owned(),
+            from: "boxa/work/brisk-heron".to_owned(),
+            from_name: Some("builder".to_owned()),
+            from_tab: Some("develop".to_owned()),
+            from_person: Some("Sam".to_owned()),
+            reply_to: Some("m1a2b3c".to_owned()),
+            expire_s: 1800,
+            receipt: true,
+        },
+        terminal_id: None,
+        client_id: Some(100),
+        is_cli_client: true,
         caller: Default::default(),
+    });
+    for id in [None, Some("m1a2b3c".to_owned())] {
+        test_client_roundtrip!(ClientToServerMsg::Action {
+            action: Action::MessageStatus { id },
+            terminal_id: None,
+            client_id: Some(100),
+            is_cli_client: true,
             caller: Default::default(),
+        });
+    }
+    for action in [
+        Action::MessageShow { id: "7".to_owned() },
+        Action::MessageCancel { id: "7".to_owned() },
+    ] {
+        test_client_roundtrip!(ClientToServerMsg::Action {
+            action,
+            terminal_id: None,
+            client_id: Some(100),
+            is_cli_client: true,
             caller: Default::default(),
+        });
+    }
+    for (handle, list, output_json) in [
+        (None, false, false),
+        (Some("sunny-otter".to_owned()), false, false),
+        (None, true, true),
+    ] {
+        test_client_roundtrip!(ClientToServerMsg::Action {
+            action: Action::ReopenPane {
+                handle,
+                list,
+                output_json,
+            },
+            terminal_id: None,
+            client_id: Some(100),
+            is_cli_client: true,
             caller: Default::default(),
+        });
+    }
     test_client_roundtrip!(ClientToServerMsg::Action {
         action: Action::EditFile {
             payload: OpenFilePayload {

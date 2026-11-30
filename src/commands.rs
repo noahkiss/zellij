@@ -693,6 +693,266 @@ pub(crate) fn toggle_tray_icon_at(socket: &std::path::Path) -> Result<(), String
     }
 }
 
+/// A session nothing answers to, said the way every other miss is said.
+///
+/// The sentence and the names of the sessions that DO exist go to stderr, and the exit is 2. Both
+/// halves matter and neither was true before: these paths called `list_sessions`, which prints the
+/// `ls` table to **stdout** and ends in `process::exit(0)` - so the `exit(1)` written after it was
+/// unreachable, and `zellij -s no-such-session action list-panes --json` answered a caller parsing
+/// stdout with a session table and a success. A miss changed nothing the caller can address, which
+/// is exit 2; see the CLI output convention in FORK.md.
+///
+/// This never returns.
+fn no_session_answers_to(sentence: String) -> ! {
+    eprintln!("{}", sentence);
+    for (name, _) in get_sessions().unwrap_or_default() {
+        eprintln!("{}", name);
+    }
+    // fork addition: and why there may be none here, when this shell resolved the wrong place
+    if let Some(note) = zellij_utils::sessions::socket_dir_misresolved() {
+        eprintln!("{}", note);
+    }
+    process::exit(2);
+}
+
+/// Client entrypoint for all [`zellij_utils::cli::CliAction`]
+///
+/// Checks session to send the action to and attaches with client
+pub(crate) fn send_action_to_session(
+    cli_action: zellij_utils::cli::CliAction,
+    requested_session_name: Option<String>,
+    config: Option<Config>,
+    output_json: bool,
+) {
+    if matches!(cli_action, zellij_utils::cli::CliAction::ToggleTrayIcon) {
+        match toggle_tray_icon_at(&zellij_utils::consts::app_control_socket()) {
+            Ok(()) => std::process::exit(0),
+            Err(reason) => {
+                eprintln!("{}", reason);
+                std::process::exit(1);
+            },
+        }
+    }
+    // `list-agents --all-sessions` is a question about the machine rather than about one session,
+    // so it is answered before a session is chosen - and with none running, it is an empty list
+    // rather than a miss
+    // `send-message --all-sessions` looks for its target on the whole machine, so it too is
+    // answered before a session is chosen
+    // `send-message --host` runs on another machine, which has its own sessions; a `--host` that
+    // names this machine is an ordinary send
+    if let zellij_utils::cli::CliAction::SendMessage {
+        host: Some(host), ..
+    } = &cli_action
+    {
+        if !crate::mcp::remote::is_local(host, zellij_utils::shared::short_hostname()) {
+            process::exit(send_message_on_host(
+                &cli_action,
+                requested_session_name.as_deref(),
+                host,
+                output_json,
+            ));
+        }
+    }
+    // `find-agent` answers for the whole machine, as `send-message --all-sessions` searches it
+    if let zellij_utils::cli::CliAction::FindAgent { word, index, json } = &cli_action {
+        let mut names: Vec<String> = get_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        let markers = zellij_utils::project::ProjectMarkers::load(
+            CONFIG_PATH.get().cloned().flatten().as_deref(),
+        );
+        let default_harness = CONFIG_PATH
+            .get()
+            .cloned()
+            .flatten()
+            .and_then(default_harness)
+            .is_some();
+        let make_os_input = || -> Box<dyn zellij_client::os_input_output::ClientOsApi> {
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            ))
+        };
+        let word = match (word, index) {
+            (_, true) | (None, _) => {
+                process::exit(zellij_client::cli_client::start_find_agent_index_client(
+                    &make_os_input,
+                    &names,
+                    &markers,
+                    default_harness,
+                ))
+            },
+            (Some(word), false) => word,
+        };
+        process::exit(zellij_client::cli_client::start_find_agent_client(
+            &make_os_input,
+            &names,
+            word,
+            &markers,
+            default_harness,
+            *json || output_json,
+        ));
+    }
+    if let zellij_utils::cli::CliAction::SendMessage {
+        all_sessions: true, ..
+    } = &cli_action
+    {
+        let mut names: Vec<String> = get_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        let own = requested_session_name
+            .clone()
+            .or_else(zellij_utils::sessions::own_session_name);
+        let mut cli_action = cli_action;
+        // a bare word is looked for on the other hosts too; the pick is sent to by its handle
+        match search_the_fleet(&cli_action, &names) {
+            Ok(None) => {},
+            Ok(Some((host, address))) => {
+                if let zellij_utils::cli::CliAction::SendMessage { to, .. } = &mut cli_action {
+                    *to = Some(address);
+                }
+                if let Some(host) = host {
+                    process::exit(send_message_on_host(&cli_action, None, &host, output_json));
+                }
+            },
+            Err(code) => process::exit(code),
+        }
+        let exit_status = send_message(
+            &cli_action,
+            own.as_deref(),
+            &names,
+            config.as_ref(),
+            output_json,
+        );
+        process::exit(exit_status);
+    }
+    // a reply looks its message up only in the session the replying pane is in: `--session`, or
+    // the pane's own session, by its current name. Never the one session that happens to be
+    // running, which the choice below would fall back to: ids repeat from session to session
+    if let zellij_utils::cli::CliAction::SendMessage {
+        reply_to: Some(_),
+        to: None,
+        ..
+    } = &cli_action
+    {
+        let own = requested_session_name
+            .clone()
+            .or_else(zellij_utils::sessions::own_session_name);
+        let exit_status = send_message(
+            &cli_action,
+            own.as_deref(),
+            &[],
+            config.as_ref(),
+            output_json,
+        );
+        process::exit(exit_status);
+    }
+    if let zellij_utils::cli::CliAction::ListAgents {
+        json,
+        all_sessions: true,
+        ..
+    } = &cli_action
+    {
+        let live_sessions = || {
+            let mut names: Vec<String> = get_sessions()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            names.sort();
+            names
+        };
+        // fork addition: an empty answer has to mean "no session on this machine". A socket dir
+        // that cannot be read, or one this shell resolved wrongly while sessions answer in
+        // another, is exit 2 with one line on stderr and nothing on stdout. A machine with no
+        // session yet - no socket dir at all - is still `[]` and 0
+        if let Err(kind) = get_sessions() {
+            eprintln!(
+                "could not read the socket dir {}: {:?}",
+                zellij_utils::consts::ZELLIJ_SOCK_DIR.display(),
+                kind
+            );
+            process::exit(2);
+        }
+        if live_sessions().is_empty() {
+            if let Some(note) = zellij_utils::sessions::socket_dir_misresolved() {
+                eprintln!("{}", note);
+                process::exit(2);
+            }
+        }
+        let make_os_input = || -> Box<dyn zellij_client::os_input_output::ClientOsApi> {
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            ))
+        };
+        // every session it asks is a server it reaches. Strict mode refuses on the first one
+        // proven to be another build; without it, at most one warning for the whole call.
+        for name in live_sessions() {
+            zellij_utils::session_lifecycle::check_server_build(&name);
+        }
+        let exit_status = zellij_client::cli_client::start_list_agents_all_sessions_client(
+            &make_os_input,
+            &live_sessions(),
+            *json || output_json,
+        );
+        process::exit(exit_status);
+    }
+    // a pane's own session wins over the one session that happens to be running. A pane whose
+    // session has ended is a miss (exit 2), like every other session nothing answers to
+    if requested_session_name.is_none() {
+        if let Some(session_name) = session_of_this_pane(PANE_SESSION_ENDED_EXIT_CODE) {
+            attach_with_cli_client(cli_action, &session_name, config, output_json);
+            return;
+        }
+    }
+    match get_active_session() {
+        ActiveSession::None => {
+            no_session_answers_to("There is no active session!".to_owned());
+        },
+        ActiveSession::One(session_name) => {
+            if let Some(requested_session_name) = requested_session_name {
+                if requested_session_name != session_name {
+                    no_session_answers_to(format!(
+                        "Session '{}' not found. The following sessions are active:",
+                        requested_session_name
+                    ));
+                }
+            }
+            attach_with_cli_client(cli_action, &session_name, config, output_json);
+        },
+        ActiveSession::Many => {
+            let existing_sessions: Vec<String> = get_sessions()
+                .unwrap_or_default()
+                .iter()
+                .map(|s| s.0.clone())
+                .collect();
+            if let Some(session_name) = requested_session_name {
+                if existing_sessions.contains(&session_name) {
+                    attach_with_cli_client(cli_action, &session_name, config, output_json);
+                } else {
+                    no_session_answers_to(format!(
+                        "Session '{}' not found. The following sessions are active:",
+                        session_name
+                    ));
+                }
+            } else if let Ok(session_name) = envs::get_session_name() {
+                attach_with_cli_client(cli_action, &session_name, config, output_json);
+            } else {
+                no_session_answers_to(
+                    "Please specify the session name to send actions to. The following sessions \
+                     are active:"
+                        .to_owned(),
+                );
+            }
+        },
+    };
+}
+pub(crate) fn subscribe_to_session(
     subscribe_cli: zellij_utils::cli::SubscribeCli,
     requested_session_name: Option<String>,
     _config: Option<Config>,
@@ -1173,6 +1433,7 @@ fn attach_with_cli_client(
             &cli_action,
             Some(session_name),
             &[session_name.to_owned()],
+            config.as_ref(),
             output_json,
         );
         std::process::exit(exit_status);
@@ -1185,6 +1446,86 @@ fn attach_with_cli_client(
             session_name,
             id.as_deref(),
             *json || output_json,
+        );
+        std::process::exit(exit_status);
+    }
+    // `message-show` and `message-cancel` answer one JSON line; the client prints it and picks
+    // the exit status. They resolve the session as `message-status` does
+    if let zellij_utils::cli::CliAction::MessageShow { id, json } = &cli_action {
+        let exit_status = zellij_client::cli_client::start_message_show_client(
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            )),
+            session_name,
+            id,
+            *json || output_json,
+        );
+        std::process::exit(exit_status);
+    }
+    if let zellij_utils::cli::CliAction::MessageCancel { id, json } = &cli_action {
+        let exit_status = zellij_client::cli_client::start_message_cancel_client(
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            )),
+            session_name,
+            id,
+            *json || output_json,
+        );
+        std::process::exit(exit_status);
+    }
+    // `agent-restart` never becomes an action: it is pastes and waits on the pane list, each a
+    // request of its own
+    if let zellij_utils::cli::CliAction::AgentRestart {
+        pane,
+        fresh: _,
+        resume,
+        before,
+        expect_file,
+        seed,
+        launch,
+        timeout,
+        detach,
+        runner,
+        json,
+    } = &cli_action
+    {
+        let request = zellij_client::agent_restart::Request {
+            mode: if *resume {
+                zellij_client::agent_restart::Mode::Resume
+            } else {
+                zellij_client::agent_restart::Mode::Fresh
+            },
+            before: before.clone(),
+            expect_file: expect_file.clone(),
+            seed: seed.clone(),
+            launch: launch.clone(),
+            timeout: timeout.clone(),
+            json: *json || output_json,
+        };
+        let exit_status = zellij_client::cli_client::start_agent_restart_client(
+            &|| {
+                Box::new(get_os_input(
+                    zellij_client::os_input_output::get_cli_client_os_input,
+                ))
+            },
+            session_name,
+            pane,
+            request,
+            *detach,
+            *runner,
+        );
+        std::process::exit(exit_status);
+    }
+    // `resume-line` never becomes an action: it reads the pane's row of the pane list
+    if let zellij_utils::cli::CliAction::ResumeLine { pane } = &cli_action {
+        let exit_status = zellij_client::cli_client::start_resume_line_client(
+            &|| {
+                Box::new(get_os_input(
+                    zellij_client::os_input_output::get_cli_client_os_input,
+                ))
+            },
+            session_name,
+            pane.as_deref(),
         );
         std::process::exit(exit_status);
     }
@@ -1842,4 +2183,468 @@ pub fn get_config_options_from_cli_args(opts: &CliArgs) -> Result<Options, Strin
     Setup::from_cli_args(&opts)
         .map(|(_, _, config_options, _, _)| config_options)
         .map_err(|e| e.to_string())
+}
+
+/// The config file this process was pointed at, for the commands that read a key from it by name.
+static CONFIG_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Record the config file path. Only the first call counts.
+pub(crate) fn record_config_path(path: Option<PathBuf>) {
+    let _ = CONFIG_PATH.set(path);
+}
+
+/// fork addition: `zellij action send-message`, run by the client.
+fn send_message(
+    cli_action: &zellij_utils::cli::CliAction,
+    own_session: Option<&str>,
+    sessions: &[String],
+    config: Option<&Config>,
+    output_json: bool,
+) -> i32 {
+    let zellij_utils::cli::CliAction::SendMessage {
+        to,
+        reply_to,
+        text,
+        expire_s,
+        wait,
+        from,
+        from_name,
+        from_tab,
+        from_person,
+        receipt,
+        json,
+        ..
+    } = cli_action
+    else {
+        return 1;
+    };
+    zellij_client::cli_client::start_send_message_client(
+        &|| {
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            ))
+        },
+        own_session,
+        sessions,
+        zellij_client::cli_client::SendMessageRequest {
+            to: to.clone(),
+            reply_to: reply_to.clone(),
+            text: text.clone(),
+            expire_s: expire_s.unwrap_or_else(|| default_expire_s(config)),
+            wait_s: *wait,
+            from: from.clone(),
+            from_name: from_name.clone(),
+            from_tab: from_tab.clone(),
+            from_person: from_person.then(|| {
+                person_name(config.and_then(|config| config.options.person_name.as_deref()))
+            }),
+            // a session's own notice never asks for a receipt
+            receipt: *receipt
+                && !from
+                    .as_deref()
+                    .is_some_and(zellij_utils::agent_mail::is_session_sender),
+            json: *json || output_json,
+            // a session's own notice goes to an agent's pane, and never starts one where none runs
+            default_harness: CONFIG_PATH
+                .get()
+                .cloned()
+                .flatten()
+                .and_then(default_harness)
+                .filter(|_| {
+                    !from
+                        .as_deref()
+                        .is_some_and(zellij_utils::agent_mail::is_session_sender)
+                }),
+            project_markers: zellij_utils::project::ProjectMarkers::load(
+                CONFIG_PATH.get().cloned().flatten().as_deref(),
+            ),
+        },
+    )
+}
+
+/// How long `send-message` holds a message that names no `--expire-s`: the config's
+/// `agent_message_expire`, or `agent_mail::DEFAULT_EXPIRE_S`. This CLI runs on the receiving
+/// machine, so that machine's config decides.
+fn default_expire_s(config: Option<&Config>) -> u64 {
+    config
+        .and_then(|config| config.options.agent_message_expire.as_deref())
+        .and_then(|value| zellij_utils::agent_mail::parse_expire(value).ok())
+        .unwrap_or(zellij_utils::agent_mail::DEFAULT_EXPIRE_S)
+}
+
+/// fork addition: `send-message --host <host>`: the same command line, run by that machine's
+/// tried, and only once; ssh never asks for a password or a host key.
+fn send_message_on_host(
+    cli_action: &zellij_utils::cli::CliAction,
+    session: Option<&str>,
+    host: &str,
+    output_json: bool,
+) -> i32 {
+    let path = CONFIG_PATH.get().cloned().flatten();
+    let hosts = crate::mcp::remote::RemoteHosts::load(path.as_deref());
+    let Some(remote) = hosts.find(host) else {
+        eprintln!(
+            "{} is not listed in remote_hosts in the config, so a message cannot be sent there.",
+            host
+        );
+        return 2;
+    };
+    let mut text = None;
+    if let zellij_utils::cli::CliAction::SendMessage { text: given, .. } = cli_action {
+        if given == "-" {
+            let mut read = String::new();
+            if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut read) {
+                eprintln!("Could not read the message from stdin: {}", e);
+                return 1;
+            }
+            text = Some(read);
+        }
+    }
+    let Some(argv) = send_message_argv_for_host(cli_action, session, text, output_json) else {
+        return 1;
+    };
+    let wait_s = match cli_action {
+        zellij_utils::cli::CliAction::SendMessage { wait, .. } => wait.unwrap_or(0),
+        _ => 0,
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Could not start the runtime that reaches {}: {}", host, e);
+            return 1;
+        },
+    };
+    let outcome = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(timeout_s),
+            crate::mcp::remote::run(remote, &argv),
+        )
+        .await
+    });
+    match outcome {
+        Ok(Ok(outcome)) => {
+            print!("{}", outcome.stdout);
+            eprint!("{}", outcome.stderr);
+            outcome.code
+        },
+        Ok(Err(message)) => {
+            eprintln!("{}", message);
+            1
+        },
+        Err(_) => {
+            eprintln!(
+                "{} did not answer within {} s; the message may or may not have been sent.",
+                host, timeout_s
+            );
+            1
+        },
+    }
+}
+
+/// fork addition: `send-message --all-sessions --to <word>` with a bare word looks for it on every
+/// searchable host as well as here (`crate::mcp::project_search`). `Ok(None)`: send here as asked.
+/// `Ok(Some((host, to)))`: send to `to`, on `host` when it is another machine. `Err(code)`: refused,
+/// and stderr says why.
+///
+/// A command another machine ran (`ZELLIJ_FLEET_HOP`) never searches, nor does a config with no
+/// other searchable host.
+fn search_the_fleet(
+    cli_action: &zellij_utils::cli::CliAction,
+    sessions: &[String],
+) -> Result<Option<(Option<String>, String)>, i32> {
+    use crate::mcp::project_search::{self, Decision, HostAnswer};
+    use crate::mcp::remote::Target;
+    let zellij_utils::cli::CliAction::SendMessage {
+        to: Some(word),
+        reply_to: None,
+        host: None,
+        from,
+        ..
+    } = cli_action
+    else {
+        return Ok(None);
+    };
+    // a session's own notice goes back to the pane it is about, on this machine
+    let notice = from
+        .as_deref()
+        .is_some_and(zellij_utils::agent_mail::is_session_sender);
+    if notice || project_search::is_hop() || !project_search::is_bare_word(word) {
+        return Ok(None);
+    }
+    let path = CONFIG_PATH.get().cloned().flatten();
+    let hosts = crate::mcp::remote::RemoteHosts::load(path.as_deref());
+    let local = zellij_utils::shared::short_hostname();
+    let remote = project_search::remote_targets(&hosts, local);
+    if remote.is_empty() {
+        return Ok(None);
+    }
+    let markers = zellij_utils::project::ProjectMarkers::load(path.as_deref());
+    let here = zellij_client::cli_client::find_agent(
+        &|| {
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            ))
+        },
+        sessions,
+        word,
+        &markers,
+        path.clone().and_then(default_harness).is_some(),
+    );
+    let here = match here {
+        Ok(here) => here,
+        // the local send says the same, and says it better
+        Err(_) => return Ok(None),
+    };
+    // an exact handle, name or tab here is sent here at once: nothing elsewhere is asked
+    let here = HostAnswer::Found(here);
+    if project_search::settled_here(&here) {
+        return Ok(None);
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return Ok(None),
+    };
+    let local_name = hosts.local_name(local);
+    let answers = runtime
+        .block_on(project_search::search(
+            (local_name.clone(), Target::Local, here),
+            remote,
+            word,
+            std::sync::Arc::new(project_search::Ssh::default()),
+            &crate::mcp::host_index::Store::user_dirs(),
+            project_search::now_ms(),
+        ))
+        .answers;
+    for line in project_search::skipped(&answers) {
+        eprintln!("{}", line);
+    }
+    match project_search::decide(&answers, &local_name) {
+        Decision::Send {
+            host,
+            to,
+            picked,
+            others,
+        } => {
+            eprintln!("picked {}", picked);
+            if !others.is_empty() {
+                eprintln!(
+                    "also answers to '{}' (send to one with --to <session>/<handle> --host <host>):",
+                    word
+                );
+                others.iter().for_each(|other| eprintln!("  {}", other));
+            }
+            let host = (host != local_name).then_some(host);
+            Ok(Some((host, to)))
+        },
+        Decision::Refuse(message) => {
+            eprintln!("{}", message);
+            Err(2)
+        },
+        Decision::Nothing(lines) => {
+            lines.iter().for_each(|line| eprintln!("{}", line));
+            Ok(None)
+        },
+    }
+}
+
+/// The command line `send-message --host` runs on the other machine: the same flags, without
+/// `--host`. A `--to` with no `--session` looks for the target in every session there, as
+fn send_message_argv_for_host(
+    cli_action: &zellij_utils::cli::CliAction,
+    session: Option<&str>,
+    text: Option<String>,
+    output_json: bool,
+) -> Option<Vec<String>> {
+    let zellij_utils::cli::CliAction::SendMessage {
+        to,
+        reply_to,
+        text: given,
+        expire_s,
+        wait,
+        from,
+        from_name,
+        from_tab,
+        from_person,
+        receipt,
+        all_sessions,
+        json,
+        ..
+    } = cli_action
+    else {
+        return None;
+    };
+    let mut argv: Vec<String> = Vec::new();
+    if let Some(session) = session {
+        argv.extend(["--session".to_owned(), session.to_owned()]);
+    }
+    argv.extend(["action".to_owned(), "send-message".to_owned()]);
+    let pairs = [
+        ("--to", to.clone()),
+        ("--reply-to", reply_to.clone()),
+        ("--expire-s", expire_s.map(|s| s.to_string())),
+        ("--wait", wait.map(|s| s.to_string())),
+        ("--from", from.clone()),
+        ("--from-name", from_name.clone()),
+        ("--from-tab", from_tab.clone()),
+    ];
+    for (flag, value) in pairs {
+        if let Some(value) = value {
+            argv.extend([flag.to_owned(), value]);
+        }
+    }
+    if *from_person {
+        argv.push("--from-person".to_owned());
+    }
+    if *receipt {
+        argv.push("--receipt".to_owned());
+    }
+    if *all_sessions || (session.is_none() && to.is_some()) {
+        argv.push("--all-sessions".to_owned());
+    }
+    if *json || output_json {
+        argv.push("--json".to_owned());
+    }
+    argv.push("--".to_owned());
+    argv.push(text.unwrap_or_else(|| given.clone()));
+    Some(argv)
+}
+
+/// The name `send-message --from-person` gives the person: the config's `person_name`, or `user`.
+fn person_name(configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("user")
+        .to_owned()
+}
+
+/// The config's `default_harness "<name>"`: the coding agent `send-message` starts in a target tab
+/// or pane that runs none. Read from the file by name, as the MCP server reads `remote_hosts`, so
+/// the client needs no option of its own for it. Absent, unreadable or not one string: `None`, and
+/// `send-message` refuses an agentless target as before.
+fn default_harness(config_path: PathBuf) -> Option<String> {
+    let text = std::fs::read_to_string(config_path).ok()?;
+    default_harness_in(&text)
+}
+
+pub(crate) fn default_harness_in(config: &str) -> Option<String> {
+    let document: kdl::KdlDocument = config.parse().ok()?;
+    let value = document.get("default_harness")?.entries().first()?.value();
+    value
+        .as_string()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod send_message_on_host_tests {
+    use super::send_message_argv_for_host;
+    use zellij_utils::cli::CliAction;
+
+    fn send(to: &str, text: &str) -> CliAction {
+        CliAction::SendMessage {
+            to: Some(to.to_owned()),
+            reply_to: None,
+            text: text.to_owned(),
+            expire_s: None,
+            wait: None,
+            from: Some("boxb/-/zellij".to_owned()),
+            from_name: Some("zellij".to_owned()),
+            from_tab: None,
+            from_person: false,
+            receipt: false,
+            all_sessions: false,
+            host: Some("boxa".to_owned()),
+            json: true,
+        }
+    }
+
+    #[test]
+    fn the_other_machine_runs_the_same_flags_without_host() {
+        assert_eq!(
+            send_message_argv_for_host(
+                &send("brisk-heron", "--looks like a flag"),
+                Some("work"),
+                None,
+                false
+            )
+            .unwrap(),
+            [
+                "--session",
+                "work",
+                "action",
+                "send-message",
+                "--to",
+                "brisk-heron",
+                "--from",
+                "boxb/-/zellij",
+                "--from-name",
+                "zellij",
+                "--json",
+                "--",
+                "--looks like a flag",
+            ]
+        );
+        // no session: the target is looked for in every session there. An unset --expire-s stays
+        // unset, so that machine's config decides it; a set one goes along
+        let mut action = send("develop", "-");
+        if let CliAction::SendMessage { expire_s, .. } = &mut action {
+            *expire_s = Some(0);
+        }
+        assert_eq!(
+            send_message_argv_for_host(&action, None, Some("read".into()), false).unwrap(),
+            [
+                "action",
+                "send-message",
+                "--to",
+                "develop",
+                "--expire-s",
+                "0",
+                "--from",
+                "boxb/-/zellij",
+                "--from-name",
+                "zellij",
+                "--all-sessions",
+                "--json",
+                "--",
+                "read",
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod default_harness_tests {
+    use super::default_harness_in;
+
+    #[test]
+    fn the_key_is_one_string_and_anything_else_is_none() {
+        assert_eq!(
+            default_harness_in("default_harness \"claude\"\n"),
+            Some("claude".to_owned())
+        );
+        assert_eq!(default_harness_in("default_shell \"zsh\"\n"), None);
+        assert_eq!(default_harness_in("default_harness \"\"\n"), None);
+        assert_eq!(default_harness_in("default_harness 3\n"), None);
+        assert_eq!(default_harness_in("default_harness {\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod person_name_tests {
+    use super::person_name;
+
+    #[test]
+    fn the_person_is_the_configured_name_or_user() {
+        assert_eq!(person_name(Some("Sam")), "Sam");
+        assert_eq!(person_name(Some("  ")), "user");
+        assert_eq!(person_name(None), "user");
+    }
 }
