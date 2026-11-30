@@ -589,18 +589,33 @@ impl MouseHandler {
         passthrough_pane_id: Option<PaneId>,
         mousebinds: Arc<Mousebinds>,
     ) -> Result<MouseEffect> {
+        let gesture_was_held = tab.tab_wide_mouse_gesture_is_held();
         let guest_modal_hover_changed = Self::update_guest_modal_hover(tab, event, client_id)?;
-        if let Some(effect) = Self::intercept_guest_modal_mouse_event(tab, event, client_id)? {
-            return Ok(effect);
+        let effect = match Self::intercept_guest_modal_mouse_event(tab, event, client_id)? {
+            Some(effect) => effect,
+            None => {
+                let mut effect = Self::handle_mouse_event_outside_guest_modal(
+                    tab,
+                    event,
+                    client_id,
+                    passthrough_pane_id,
+                    mousebinds,
+                )?;
+                effect.state_changed |= guest_modal_hover_changed;
+                effect
+            },
+        };
+        match (gesture_was_held, tab.tab_wide_mouse_gesture_is_held()) {
+            (false, true) => tab.mouse_gesture_owner = Some(client_id),
+            (_, false) => tab.mouse_gesture_owner = None,
+            // fork addition: `forget_gesture_whose_release_was_lost` can end a held gesture and
+            // this press start the next one in the same event. That forget cleared the owner, so
+            // the new gesture belongs to this client
+            (true, true) if tab.mouse_gesture_owner.is_none() => {
+                tab.mouse_gesture_owner = Some(client_id)
+            },
+            (true, true) => {},
         }
-        let mut effect = Self::handle_mouse_event_outside_guest_modal(
-            tab,
-            event,
-            client_id,
-            passthrough_pane_id,
-            mousebinds,
-        )?;
-        effect.state_changed |= guest_modal_hover_changed;
         Ok(effect)
     }
 

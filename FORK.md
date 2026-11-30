@@ -4374,14 +4374,16 @@ gesture swallows every press and every wheel event in its tab, so on your next v
 that tab ignored scrolling and tab-bar clicks until one throwaway click supplied the release.
 0.45 never held a gesture on a plugin press, and the same sequence worked there.
 
-- **A client leaving a tab forgets the tab's held gestures**, in `Tab::drain_single_client`, which
-  every tab switch goes through. The gesture flags are per tab, so they are forgotten only when no
-  client is left in the tab, the same guard `remove_client` uses.
+Upstream #5924 (0.46.1) fixes half of it: a client that leaves a tab takes the gesture it owns
+with it (`forget_mouse_gestures_held_by`). The fork carries the other half:
+
 - **A button press while a gesture is held ends that gesture first**, then is handled normally. One
   button cannot be pressed twice, so a press means the release was lost: released outside the
   window, or an app switch mid-drag. A wheel event does not end a gesture, because a real drag can
   see one. The flags are per tab, so with two clients in one tab, one client's press now ends the
-  other's drag. Before, that press was swallowed.
+  other's drag. Before, that press was swallowed. A gesture that press starts belongs to the
+  pressing client, so it still ends when that client leaves the tab.
+- A client leaving a tab also drops its press owner in `Tab::drain_single_client`.
 
 Tests: `tab_integration_tests.rs`, beside the unselectable-plugin drag test.
 
@@ -5942,9 +5944,12 @@ going to come up. Every verb against that session hung instead of failing: `acti
 The connect now gives up after five seconds and returns `Err("session '<name>' is not running (or
 its server is unreachable): <io error>")`. The socket file is named by the session's id, so the
 message names the session through `display_name_for_session_id`. The bound lives in `connect_ipc`
-(`zellij-client/src/os_input_output_unix.rs`); `connect_to_server` keeps upstream's signature.
-An interactive attach prints upstream's "Error: cannot connect to the session: " before the
-sentence; the CLI verbs print it as it is.
+(`zellij-client/src/os_input_output_unix.rs`) and covers every connect. Upstream 0.46.1 adds
+`connect_to_running_server`, which gives up at once when the socket file is missing; the fork keeps
+that and raises its 2 s limit to the same five seconds. The CLI verbs print the sentence as it is.
+The paths that go through upstream's `connect_error_message` (an interactive attach, `prompt`,
+`events`) print upstream's "Error: the session is not running" for a missing socket, and "Error:
+cannot connect to the session: " before the sentence otherwise.
 
 Each of the CLI entry points reports that message on stderr and exits non-zero —
 `start_cli_client` returns `1` (a server that failed to answer is the narrower failure class, not a

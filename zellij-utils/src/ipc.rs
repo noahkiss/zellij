@@ -331,10 +331,13 @@ pub enum ClientToServerMsg {
     AdoptSessionHistory {
         history: crate::session_history::SessionHistory,
     },
-    /// fork addition: `zellij action watch`. The server answers with `SessionEvent` lines on this
-    /// connection until it goes away. `agents_only` is what an older client's `list-agents --watch` asks for.
+    /// fork addition: `zellij action watch`. The server answers with `ForkSessionEvent` lines on
+    /// this connection until it goes away. `agents_only` is what an older client's `list-agents --watch` asks for.
     SubscribeToSessionEvents {
         agents_only: bool,
+    },
+    SubscribeToEvents {
+        filter: crate::session_events::CliEventFilter,
     },
 }
 
@@ -420,8 +423,11 @@ pub enum ServerToClientMsg {
         payload: Vec<u8>,
     },
     /// fork addition: one line of `zellij action watch`, a JSON object the server wrote.
-    SessionEvent {
+    ForkSessionEvent {
         line: String,
+    },
+    SessionEvent {
+        json: String,
     },
 }
 

@@ -32,6 +32,7 @@ pub mod plugin_api;
 pub mod position;
 pub mod prompt;
 pub mod remote_timeouts;
+pub mod session_events;
 pub mod session_history;
 pub mod session_serialization;
 pub mod setup;

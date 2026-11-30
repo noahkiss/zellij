@@ -23,12 +23,12 @@ use crate::{
         PeerAttentionChangedMsg, QueryTerminalSizeMsg, RenamedSessionMsg, RenderFrameAckMsg,
         RenderFrameMsg, RenderMsg, RequestSessionAttentionMsg, RequestSessionListMsg,
         RequestSessionPreviewMsg, ServerPaneMirrorMsg, ServerToClientMsg as ProtoServerToClientMsg,
-        SessionAttentionMsg, SessionPreviewMsg, SetMobileRenderPreferencesMsg, SetSoftKeyboardMsg,
-        SixelSupportMsg, SoftKeyboardVisibilityChangedMsg, StartWebServerMsg,
-        StructuredRenderSupportMsg, SubscribeToPaneRendersMsg, SubscribedPaneClosedMsg,
-        SwitchSessionMsg, TabMetadata as ProtoTabMetadata, TerminalPixelDimensionsMsg,
-        TerminalResizeMsg, TerminalSettingsMsg, UnblockCliPipeInputMsg, UnblockInputThreadMsg,
-        WebServerStartedMsg,
+        SessionAttentionMsg, SessionEventMsg, SessionPreviewMsg, SetMobileRenderPreferencesMsg,
+        SetSoftKeyboardMsg, SixelSupportMsg, SoftKeyboardVisibilityChangedMsg, StartWebServerMsg,
+        StructuredRenderSupportMsg, SubscribeToEventsMsg, SubscribeToPaneRendersMsg,
+        SubscribedPaneClosedMsg, SwitchSessionMsg, TabMetadata as ProtoTabMetadata,
+        TerminalPixelDimensionsMsg, TerminalResizeMsg, TerminalSettingsMsg, UnblockCliPipeInputMsg,
+        UnblockInputThreadMsg, WebServerStartedMsg,
     },
     data::{HostTerminalThemeMode, InputMode, PaneId},
     errors::prelude::*,
@@ -38,6 +38,7 @@ use crate::{
         MobileRenderPrefsPayload, MobileSessionPayload, MobileSizePayload, MobileStatePayload,
         MobileTabPayload, PaneReference, PixelDimensions, ServerToClientMsg,
     },
+    session_events::{CliEventFilter, CliEventType},
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -265,6 +266,18 @@ impl From<ClientToServerMsg> for ProtoClientToServerMsg {
                 client_to_server_msg::Message::ForkSubscribeToSessionEvents(
                     ForkSubscribeToSessionEventsMsg { agents_only },
                 )
+            },
+            ClientToServerMsg::SubscribeToEvents { filter } => {
+                client_to_server_msg::Message::SubscribeToEvents(SubscribeToEventsMsg {
+                    event_types: filter
+                        .event_types
+                        .iter()
+                        .map(|t| t.as_str().to_owned())
+                        .collect(),
+                    pane_ids: filter.pane_ids.into_iter().map(|id| id.into()).collect(),
+                    tab_ids: filter.tab_ids.into_iter().map(|id| id as u32).collect(),
+                    initial_state: filter.initial_state,
+                })
             },
         };
 
@@ -516,6 +529,26 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     agents_only: msg.agents_only,
                 })
             },
+            Some(client_to_server_msg::Message::SubscribeToEvents(msg)) => {
+                let event_types = msg
+                    .event_types
+                    .iter()
+                    .map(|t| CliEventType::from_str(t).map_err(|e| anyhow!(e)))
+                    .collect::<Result<Vec<_>>>()?;
+                let pane_ids = msg
+                    .pane_ids
+                    .into_iter()
+                    .map(|p| p.try_into())
+                    .collect::<Result<Vec<PaneId>>>()?;
+                Ok(ClientToServerMsg::SubscribeToEvents {
+                    filter: CliEventFilter {
+                        event_types,
+                        pane_ids,
+                        tab_ids: msg.tab_ids.into_iter().map(|id| id as usize).collect(),
+                        initial_state: msg.initial_state,
+                    },
+                })
+            },
             None => Err(anyhow!("Empty ClientToServerMsg message")),
         }
     }
@@ -659,8 +692,11 @@ impl From<ServerToClientMsg> for ProtoServerToClientMsg {
             ServerToClientMsg::PaneMirror { payload } => {
                 server_to_client_msg::Message::PaneMirror(ServerPaneMirrorMsg { payload })
             },
-            ServerToClientMsg::SessionEvent { line } => {
+            ServerToClientMsg::ForkSessionEvent { line } => {
                 server_to_client_msg::Message::ForkSessionEvent(ForkSessionEventMsg { line })
+            },
+            ServerToClientMsg::SessionEvent { json } => {
+                server_to_client_msg::Message::SessionEvent(SessionEventMsg { json })
             },
         };
 
@@ -964,7 +1000,10 @@ impl TryFrom<ProtoServerToClientMsg> for ServerToClientMsg {
                 })
             },
             Some(server_to_client_msg::Message::ForkSessionEvent(msg)) => {
-                Ok(ServerToClientMsg::SessionEvent { line: msg.line })
+                Ok(ServerToClientMsg::ForkSessionEvent { line: msg.line })
+            },
+            Some(server_to_client_msg::Message::SessionEvent(msg)) => {
+                Ok(ServerToClientMsg::SessionEvent { json: msg.json })
             },
             None => Err(anyhow!("Empty ServerToClientMsg message")),
         }
@@ -1249,6 +1288,7 @@ impl From<crate::input::options::Options>
             mode_hints_when_bars_hidden: options.mode_hints_when_bars_hidden,
             show_startup_tips: options.show_startup_tips,
             show_release_notes: options.show_release_notes,
+            show_setup_screen: options.show_setup_screen,
             advanced_mouse_actions: options.advanced_mouse_actions,
             mouse_scroll_resize: options.mouse_scroll_resize,
             scroll_mode_sync: options.scroll_mode_sync,
@@ -1466,6 +1506,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
             mode_hints_when_bars_hidden: options.mode_hints_when_bars_hidden,
             show_startup_tips: options.show_startup_tips,
             show_release_notes: options.show_release_notes,
+            show_setup_screen: options.show_setup_screen,
             advanced_mouse_actions: options.advanced_mouse_actions,
             mouse_scroll_resize: options.mouse_scroll_resize,
             scroll_mode_sync: options.scroll_mode_sync,

@@ -532,6 +532,8 @@ pub enum ScreenContext {
     DesktopNotificationResponse,
     SubscribeToPaneRenders,
     NotifyPaneClosedToSubscribers,
+    SubscribeToEvents,
+    NotifyEventSubscribers,
     PaneMirror,
     SubscribeToSessionEvents,
     SessionEventTick,

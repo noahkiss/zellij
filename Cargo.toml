@@ -131,7 +131,6 @@ notify-debouncer-full = { version = "0.5", default-features = false }
 notify = { version = "8.2", default-features = false, features = ["macos_kqueue"] }
 num_cpus = { version = "1.16", default-features = false }
 png = { version = "0.17", default-features = false }
-pretty-bytes = { version = "0.2.2", default-features = false }
 prost = { version = "0.12.6", default-features = false, features = ["std", "prost-derive"] }
 rand = { version = "0.10.2", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 # `unicode-case` is what makes `(?i)` compile at all. A user pattern (`wait --for match`, a
@@ -154,7 +153,7 @@ unicode-width = { version = "0.2.2", default-features = false }
 url = { version = "2.2.2", default-features = false, features = ["serde"] }
 uuid = { version = "1.4.1", default-features = false, features = ["serde", "v4", "std"] }
 windows-sys = { version = "0.59", default-features = false }
-winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "rwh_06"] }
+winit = { version = "0.30", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "rwh_06"] }
 names = { version = "0.14.0", default-features = false }
 include_dir = { version = "0.7.3", default-features = false }
 sha2 = { version = "0.11", default-features = false }

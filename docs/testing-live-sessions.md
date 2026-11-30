@@ -65,6 +65,12 @@ env -u AGENT_SESSION_ID -u AGENT_KIND -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID \
 `session_restart_drop_env` drops named variables when a session is created, but only those the
 config names, and a scratch config may name none.
 
+**Clear the pane's own session before you call a scratch session from a real pane.** Every pane
+carries `ZELLIJ_SESSION_ID`, and a CLI call without `--session` goes to the session that id names.
+Under a scratch `ZELLIJ_SOCKET_DIR` that session is not running, so the call reports that the pane's
+session has ended and exits 2. Unset `ZELLIJ_SESSION_ID` (with `ZELLIJ_SESSION_NAME` and `ZELLIJ`),
+or pass `--session`.
+
 **The scratch path must be short.** A unix socket path maxes out near 104 bytes, and the session
 socket sits several directories below `ZELLIJ_SOCKET_DIR`. A deep path fails with `IPC socket path
 is too long` and the failure does not name the cause. Use something like `/tmp/zj-test`, not a path

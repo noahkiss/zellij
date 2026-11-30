@@ -13,7 +13,7 @@ use zellij_client::{
 use zellij_utils::sessions::{
     assert_dead_session, assert_session, assert_session_ne, delete_session as delete_session_impl,
     generate_unique_session_name, get_active_session, get_resurrectable_sessions, get_sessions,
-    kill_session as kill_session_impl, ActiveSession, KillWait,
+    kill_session as kill_session_impl, this_panes_session, ActiveSession, KillWait, PaneSession,
 };
 
 use zellij_utils::session_snapshot::{
@@ -340,7 +340,9 @@ pub(crate) fn start_server(path: PathBuf, debug: bool) {
 
 #[cfg(feature = "terminal")]
 fn register_app_starter() {
-    zellij_server::set_app_starter(Box::new(start_terminal_app));
+    if zellij_terminal::OPENS_WINDOWS {
+        zellij_server::set_app_starter(Box::new(start_terminal_app));
+    }
 }
 
 #[cfg(not(feature = "terminal"))]
@@ -885,6 +887,14 @@ pub(crate) fn send_action_to_session(
         );
         process::exit(exit_status);
     }
+    // a pane's own session wins over the one session that happens to be running. A pane whose
+    // session has ended is a miss (exit 2), like every other session nothing answers to
+    if requested_session_name.is_none() {
+        if let Some(session_name) = session_of_this_pane(2) {
+            attach_with_cli_client(cli_action, &session_name, config, output_json);
+            return;
+        }
+    }
     match get_active_session() {
         ActiveSession::None => {
             no_session_answers_to("There is no active session!".to_owned());
@@ -932,47 +942,7 @@ pub(crate) fn subscribe_to_session(
     requested_session_name: Option<String>,
     _config: Option<Config>,
 ) {
-    let session_name = match get_active_session() {
-        ActiveSession::None => {
-            no_session_answers_to("There is no active session!".to_owned());
-        },
-        ActiveSession::One(session_name) => {
-            if let Some(ref requested) = requested_session_name {
-                if *requested != session_name {
-                    no_session_answers_to(format!(
-                        "Session '{}' not found. The following sessions are active:",
-                        requested
-                    ));
-                }
-            }
-            session_name
-        },
-        ActiveSession::Many => {
-            let existing_sessions: Vec<String> = get_sessions()
-                .unwrap_or_default()
-                .iter()
-                .map(|s| s.0.clone())
-                .collect();
-            if let Some(session_name) = requested_session_name {
-                if existing_sessions.contains(&session_name) {
-                    session_name
-                } else {
-                    no_session_answers_to(format!(
-                        "Session '{}' not found. The following sessions are active:",
-                        session_name
-                    ));
-                }
-            } else if let Ok(session_name) = envs::get_session_name() {
-                session_name
-            } else {
-                no_session_answers_to(
-                    "Please specify the session name to subscribe to. The following sessions are \
-                     active:"
-                        .to_owned(),
-                );
-            }
-        },
-    };
+    let session_name = session_to_subscribe_from_here(requested_session_name);
     // `--pane-id` takes every form a pane answers to, here as everywhere else. The two id forms
     // mean the same thing without asking anyone; a handle or a uuid names a pane only against the
     // session's live panes, so it is resolved before the subscription goes out and the stream is
@@ -1013,12 +983,90 @@ pub(crate) fn subscribe_to_session(
     );
 }
 
+pub(crate) fn stream_session_events(
+    events_cli: zellij_utils::cli::EventsCli,
+    requested_session_name: Option<String>,
+) {
+    let session_name = session_to_subscribe_from_here(requested_session_name);
+    let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
+    zellij_client::cli_client::start_events_client(Box::new(os_input), &session_name, events_cli);
+}
+
+fn session_to_subscribe_from_here(requested_session_name: Option<String>) -> String {
+    match requested_session_name
+        .is_none()
+        .then(|| session_of_this_pane(2))
+        .flatten()
+    {
+        Some(session_name) => session_name,
+        None => session_to_subscribe_to(requested_session_name),
+    }
+}
+
+pub(crate) fn session_of_this_pane(exit_code: i32) -> Option<String> {
+    match this_panes_session() {
+        PaneSession::Running(session_name) => Some(session_name),
+        PaneSession::Ended(session_name) => {
+            eprintln!("{}", PaneSession::ended_message(&session_name));
+            process::exit(exit_code);
+        },
+        PaneSession::Unknown => None,
+    }
+}
+
+fn session_to_subscribe_to(requested_session_name: Option<String>) -> String {
+    match get_active_session() {
+        ActiveSession::None => {
+            no_session_answers_to("There is no active session!".to_owned());
+        },
+        ActiveSession::One(session_name) => {
+            if let Some(ref requested) = requested_session_name {
+                if *requested != session_name {
+                    no_session_answers_to(format!(
+                        "Session '{}' not found. The following sessions are active:",
+                        requested
+                    ));
+                }
+            }
+            session_name
+        },
+        ActiveSession::Many => {
+            let existing_sessions: Vec<String> = get_sessions()
+                .unwrap_or_default()
+                .iter()
+                .map(|s| s.0.clone())
+                .collect();
+            if let Some(session_name) = requested_session_name {
+                if existing_sessions.contains(&session_name) {
+                    session_name
+                } else {
+                    no_session_answers_to(format!(
+                        "Session '{}' not found. The following sessions are active:",
+                        session_name
+                    ));
+                }
+            } else if let Ok(session_name) = envs::get_session_name() {
+                session_name
+            } else {
+                no_session_answers_to(
+                    "Please specify the session name to subscribe to. The following sessions are \
+                     active:"
+                        .to_owned(),
+                );
+            }
+        },
+    }
+}
+
 pub(crate) fn prompt_in_session(
     prompt_cli: zellij_utils::cli::PromptCli,
     requested_session_name: Option<String>,
     config: Option<Config>,
 ) -> ! {
-    let session_name = match requested_session_name.or_else(|| envs::get_session_name().ok()) {
+    let session_name = match requested_session_name
+        .or_else(|| session_of_this_pane(zellij_utils::prompt::EXIT_ERROR))
+        .or_else(|| envs::get_session_name().ok())
+    {
         Some(session_name) => session_name,
         None => {
             eprintln!("zellij prompt must be run inside a Zellij session");
