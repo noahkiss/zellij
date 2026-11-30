@@ -5281,6 +5281,7 @@ mod tests {
             input_since_state: false,
             prefilled_command: None,
             queued_messages: 0,
+            last_agent: None,
         }
     }
 
