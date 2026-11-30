@@ -1333,6 +1333,20 @@ impl SessionMetaData {
                             .or_else(|| env_value(&pane_env, "VISUAL"))
                             .map(PathBuf::from)
                     }),
+                    default_floating_size: new_config.options.default_floating_size.clone(),
+                    input_while_scrolled: new_config
+                        .options
+                        .input_while_scrolled
+                        .unwrap_or_default(),
+                    command_pane_on_clean_exit: new_config
+                        .options
+                        .command_pane_on_clean_exit
+                        .unwrap_or_default(),
+                    advanced_mouse_actions: new_config
+                        .options
+                        .advanced_mouse_actions
+                        .unwrap_or(true),
+                    mouse_scroll_resize: new_config.options.mouse_scroll_resize.unwrap_or(true),
                     scroll_mode_sync: new_config.options.scroll_mode_sync.unwrap_or(true),
                     mouse_hover_effects: new_config.options.mouse_hover_effects.unwrap_or(true),
                     mouse_hover_tips: new_config.options.mouse_hover_tips.unwrap_or(true),
