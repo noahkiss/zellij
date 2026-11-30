@@ -371,9 +371,20 @@ pub const AGENT_RESUMES: &[AgentResume] = &[
 /// The resume table entry for the harness `command` runs, if this build knows one.
 fn agent_resume_for(command: &str) -> Option<&'static AgentResume> {
     let harness = crate::agent_detect::harness_for_command(command)?;
-    AGENT_RESUMES
-        .iter()
-        .find(|resume| resume.kind == harness.kind)
+    agent_resume_of_kind(harness.kind)
+}
+
+/// The resume table entry for the harness `kind`, if this build knows one.
+pub fn agent_resume_of_kind(kind: &str) -> Option<&'static AgentResume> {
+    AGENT_RESUMES.iter().find(|resume| resume.kind == kind)
+}
+
+/// The launch flags of `observed_args` that the resume line of `command` keeps: the harness's
+/// [`crate::agent_detect::AgentHarness::keep_flags`]. Empty for a command that is no harness.
+fn kept_flags_of(command: &str, observed_args: &[String]) -> Vec<String> {
+    crate::agent_detect::harness_for_command(command).map_or_else(Vec::new, |harness| {
+        crate::agent_relaunch::kept_flags(harness, observed_args)
+    })
 }
 
 /// The session word `arg` is, and whether its value is glued on with `=`.
@@ -423,12 +434,14 @@ fn bare_resume(resume: &AgentResume, session_id: Option<&str>) -> Vec<String> {
 }
 
 /// The arguments an agent pane is recorded with when nothing live named its session: the bare
-/// resume of the session id the argv names, or the agent's picker when it names none. `None`
-/// when `command` is not an agent this build knows.
+/// resume of the session id the argv names, or the agent's picker when it names none, then the
+/// launch flags the harness keeps. `None` when `command` is not an agent this build knows.
 ///
-/// Bare means only the session words: `claude --resume <id>`, `codex resume <id>`, `pi --resume`,
-/// a bare `opencode`. Every other observed word is dropped - launch flags and a positional prompt
-/// alike. A kept prompt was sent again as a new turn when Enter re-ran the restored pane.
+/// Bare means the session words: `claude --resume <id>`, `codex resume <id>`, `pi --resume`,
+/// a bare `opencode`. Behind them come only the flags on the harness's keep list, with a value
+/// that list allows (`--permission-mode plan`). Every other observed word is dropped - a flag
+/// not on the list and a positional prompt alike. A kept prompt was sent again as a new turn
+/// when Enter re-ran the restored pane. Run over its own output, it returns that output.
 ///
 /// Never the newest session, without exceptions: before nkmk.31 this added `--continue` or
 /// `resume --last`, and kept an argv that already carried one. Two panes in one directory then
@@ -437,7 +450,9 @@ fn bare_resume(resume: &AgentResume, session_id: Option<&str>) -> Vec<String> {
 pub fn builtin_resume_args(command: &str, observed_args: &[String]) -> Option<Vec<String>> {
     let resume = agent_resume_for(command)?;
     let session_id = argv_session_id(command, observed_args);
-    Some(bare_resume(resume, session_id.as_deref()))
+    let mut args = bare_resume(resume, session_id.as_deref());
+    args.extend(kept_flags_of(command, observed_args));
+    Some(args)
 }
 
 /// The bare resume of `session_id` for the harness `command` runs: `claude --resume <id>`,
@@ -451,6 +466,18 @@ pub fn builtin_resume_args(command: &str, observed_args: &[String]) -> Option<Ve
 pub fn args_for_session(command: &str, session_id: &str) -> Option<Vec<String>> {
     let resume = agent_resume_for(command)?;
     Some(bare_resume(resume, Some(session_id)))
+}
+
+/// [`args_for_session`], then the launch flags of `observed_args` the harness keeps, as
+/// [`builtin_resume_args`] keeps them.
+pub fn args_for_session_keeping(
+    command: &str,
+    session_id: &str,
+    observed_args: &[String],
+) -> Option<Vec<String>> {
+    let mut args = args_for_session(command, session_id)?;
+    args.extend(kept_flags_of(command, observed_args));
+    Some(args)
 }
 
 /// The session id the argv itself names: the value of `--resume <id>`, `--session <id>`,
@@ -682,9 +709,10 @@ mod tests {
     #[test]
     fn with_no_session_id_an_agent_gets_its_picker_not_its_newest_session() {
         let observed = args(&["--dangerously-skip-permissions"]);
+        // the picker, then the kept launch flag
         assert_eq!(
             builtin_resume_args("claude", &observed),
-            Some(args(&["--resume"]))
+            Some(args(&["--resume", "--dangerously-skip-permissions"]))
         );
         assert_eq!(
             builtin_resume_args("/usr/bin/pi", &[]),
@@ -727,7 +755,7 @@ mod tests {
         let latest = args(&["--dangerously-skip-permissions", "--continue"]);
         assert_eq!(
             builtin_resume_args("claude", &latest),
-            Some(args(&["--resume"]))
+            Some(args(&["--resume", "--dangerously-skip-permissions"]))
         );
         assert_eq!(
             builtin_resume_args("claude", &args(&["-c", "--model", "m"])),
@@ -752,7 +780,7 @@ mod tests {
         let with_id = args(&["--dangerously-skip-permissions", "--resume", "abc"]);
         assert_eq!(
             builtin_resume_args("claude", &with_id),
-            Some(args(&["--resume", "abc"]))
+            Some(args(&["--resume", "abc", "--dangerously-skip-permissions"]))
         );
         assert_eq!(
             builtin_resume_args("codex", &args(&["-m", "o3", "resume", "abc"])),
@@ -826,13 +854,16 @@ mod tests {
         assert_eq!(args_for_session("htop", "id-1"), None);
     }
 
-    /// The flightdeck pane: launch flags and a positional launch prompt, then a live session.
-    /// Keeping the prompt made Enter on the restored pane resume AND send the brief again.
+    /// A pane with launch flags and a positional launch prompt, then a live session. Keeping
+    /// the prompt made Enter on the restored pane resume AND send the brief again; the kept
+    /// flags come back, the prompt and every unlisted flag do not.
     #[test]
-    fn a_launch_prompt_and_flags_are_not_recorded_with_the_live_session() {
+    fn a_launch_prompt_is_not_recorded_with_the_live_session_and_kept_flags_are() {
         let observed = args(&[
             "--model",
             "opus",
+            "--settings",
+            "/x/settings.json",
             "--dangerously-skip-permissions",
             "Read X and do it.",
         ]);
@@ -842,9 +873,21 @@ mod tests {
             command_line_for_prompt("claude", &recorded),
             "claude --resume live"
         );
+        let kept = args_for_session_keeping("claude", "live", &observed).unwrap();
+        assert_eq!(
+            command_line_for_prompt("claude", &kept),
+            "claude --resume live --model opus --dangerously-skip-permissions"
+        );
+        // its own output, recorded again, is unchanged
+        assert_eq!(builtin_resume_args("claude", &kept), Some(kept.clone()));
         assert_eq!(
             builtin_resume_args("claude", &observed),
-            Some(args(&["--resume"]))
+            Some(args(&[
+                "--resume",
+                "--model",
+                "opus",
+                "--dangerously-skip-permissions"
+            ]))
         );
         assert_eq!(
             hint("claude", "--resume {}").args_for("claude", &observed, "live"),

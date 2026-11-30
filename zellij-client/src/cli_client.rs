@@ -2390,6 +2390,50 @@ fn runs_a_command(pane: &PaneListEntry) -> bool {
     info.terminal_command.is_some() || pane.command_state == Some(PaneCommandState::Running)
 }
 
+/// fork addition: the panes of one session, as `list-panes --json` answers: what `session
+/// restart` reads to find the agent panes it restored and to relaunch them.
+pub fn session_panes(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+) -> Result<Vec<PaneListEntry>, String> {
+    panes_of_session(make_os_input(), session_name)
+}
+
+/// fork addition: write `bytes` to one terminal pane of a session, exactly as `action write
+/// --pane-id` does: `session restart` presses Enter on a restored resume line with it.
+pub fn write_to_terminal_pane(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    ask(
+        make_os_input(),
+        session_name,
+        Action::WriteToPaneId {
+            bytes,
+            pane_id: PaneId::Terminal(terminal_id),
+        },
+        "a pane of this session",
+    )
+    .map(|_| ())
+}
+
+/// fork addition: serialize the session's shape to its cache now, as `action save-session`
+/// does, and return once the server has written it.
+pub fn save_session_now(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+) -> Result<(), String> {
+    ask(
+        make_os_input(),
+        session_name,
+        Action::SaveSession,
+        "saving this session",
+    )
+    .map(|_| ())
+}
+
 /// fork addition: how many clients are attached to the running session, asked of the server
 /// itself rather than read from the metadata it last wrote. A CLI query is a client of its own
 /// that the list does not include. `Err` when the session does not answer, or answers with

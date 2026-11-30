@@ -3042,6 +3042,17 @@ impl Pty {
         if agents_only {
             session_layout_metadata.keep_only_agent_commands(hints);
         }
+        // fork: a kept launch flag that only repeats the harness's configured default is not
+        // recorded, so a resume line does not carry a machine's house flags
+        // never the developer's own settings under test
+        let home = if cfg!(test) {
+            None
+        } else {
+            std::env::var_os("HOME").map(PathBuf::from)
+        };
+        session_layout_metadata.drop_flags_repeating_defaults(|harness| {
+            zellij_utils::agent_relaunch::read_config_default(harness, home.as_deref())
+        });
     }
     pub fn fill_plugin_cwd(
         &self,

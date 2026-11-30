@@ -85,6 +85,9 @@ pub(crate) fn session_lifecycle_command(cli: SessionLifecycleCli, opts: CliArgs)
             when_idle,
             deadline,
             dry_run,
+            resume_agents,
+            no_resume_agents,
+            quit_agents,
         } => {
             let name = resolve_session_name(session_name, &opts);
             if dry_run {
@@ -109,10 +112,16 @@ pub(crate) fn session_lifecycle_command(cli: SessionLifecycleCli, opts: CliArgs)
                 refuse_if_agents_are_working("restart", &name, force, Some(&log_file));
             }
             refuse_a_build_that_fails_its_preflight(&name, &opts, Some(&log_file));
+            let relaunch = RestartRelaunch {
+                relaunch: relaunch_choice(resume_agents, no_resume_agents, fresh, &opts),
+                quit_agents,
+                restore_named: restore.is_some(),
+            };
             restart(
                 &name,
                 restart_restore_target(fresh, restore),
                 wait_timeout,
+                relaunch,
                 &opts,
             );
         },
@@ -2450,12 +2459,35 @@ fn restart_onto_the_pin(
         pin.display()
     );
     UPGRADE_RESTARTING.store(true, Ordering::SeqCst);
+    let log_file = zellij_utils::consts::ZELLIJ_STATE_DIR.join("restart.log");
+    let relaunch = zellij_utils::agent_relaunch::relaunch_wanted(
+        None,
+        session_service::configured_restart_resume_agents(configured_extras(opts).as_ref()),
+    );
+    if relaunch {
+        crate::session_relaunch::request_relaunch(name, "upgrade", Some(&log_file));
+    } else {
+        crate::session_relaunch::report_off(
+            name,
+            "session_service { restart_resume_agents false }",
+            Some(&log_file),
+        );
+    }
     let restored = restart_in_place(
         name,
         restart_restore_target(false, None),
         UPGRADE_RESTART_WAIT_TIMEOUT,
         opts,
     );
+    if restored.is_ok() {
+        // This tick's `up` holds the up lock further up the stack, and is about to exit. The
+        // relaunch runs outside it: given up here, it is not held across a minute of relaunching.
+        #[cfg(unix)]
+        zellij_utils::session_lifecycle::hand_over_up_lock(name);
+        crate::session_relaunch::drive(name, Some(&log_file));
+    } else {
+        let _ = std::fs::remove_file(crate::session_relaunch::request_path(name));
+    }
     process::exit(match restored {
         Ok(()) => 0,
         Err(()) => 1,
@@ -3211,7 +3243,59 @@ fn open_restart_log(log_file: &Path) -> std::io::Result<(std::fs::File, std::fs:
     Ok((appending()?, appending()?))
 }
 
-fn restart(name: &str, shape: UpShape, wait_timeout: u64, opts: &CliArgs) -> ! {
+/// What a `session restart` does about the agents it restores.
+struct RestartRelaunch {
+    /// `Ok` to relaunch them, `Err` with the reason it does not.
+    relaunch: Result<(), String>,
+    /// `--quit-agents`: ask each agent to exit before the teardown.
+    quit_agents: bool,
+    /// `--restore <ID>` named the snapshot to come back from.
+    restore_named: bool,
+}
+
+/// Whether this restart relaunches the agents it restores: the command line, then the config,
+/// then on. A `--fresh` restart restores no agent to relaunch.
+fn relaunch_choice(
+    resume_agents: bool,
+    no_resume_agents: bool,
+    fresh: bool,
+    opts: &CliArgs,
+) -> Result<(), String> {
+    if fresh {
+        return Err("a --fresh restart restores no agent".to_owned());
+    }
+    let config =
+        session_service::configured_restart_resume_agents(configured_extras(opts).as_ref());
+    relaunch_choice_of(resume_agents, no_resume_agents, config)
+}
+
+/// [`relaunch_choice`] for a restart that restores, given the config's answer.
+fn relaunch_choice_of(
+    resume_agents: bool,
+    no_resume_agents: bool,
+    config: Option<bool>,
+) -> Result<(), String> {
+    let command_line = match (resume_agents, no_resume_agents) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+    if zellij_utils::agent_relaunch::relaunch_wanted(command_line, config) {
+        Ok(())
+    } else if command_line == Some(false) {
+        Err("--no-resume-agents".to_owned())
+    } else {
+        Err("session_service { restart_resume_agents false }".to_owned())
+    }
+}
+
+fn restart(
+    name: &str,
+    shape: UpShape,
+    wait_timeout: u64,
+    relaunch: RestartRelaunch,
+    opts: &CliArgs,
+) -> ! {
     use zellij_utils::consts::ZELLIJ_STATE_DIR;
 
     let log_file = ZELLIJ_STATE_DIR.join("restart.log");
@@ -3270,15 +3354,59 @@ fn restart(name: &str, shape: UpShape, wait_timeout: u64, opts: &CliArgs) -> ! {
     // for the down and 30 for the up - so a waiting `up` waits rather than giving up and proceeding
     // unlocked; a `--wait-timeout` past about a minute can outlast that, which `lock_up` records and
     // `a_slow_restart_still_fits_inside_the_up_lock` asserts.
-    let _restart_lock = lock_up(name);
+    let restart_lock = lock_up(name);
 
-    down_then_up(name, shape, wait_timeout, opts);
+    // Asked before anything is quit: the agents the session holds now are the ones to relaunch.
+    match &relaunch.relaunch {
+        Ok(()) => crate::session_relaunch::request_relaunch(name, "restart", None),
+        Err(why) => crate::session_relaunch::report_off(name, why, None),
+    }
+    let mut shape = shape;
+    if relaunch.quit_agents {
+        match crate::session_relaunch::quit_agents_keeping_shape(
+            name,
+            &crate::commands::snapshot_settings(opts),
+        ) {
+            // the teardown archives the session as it is then, its agents gone: the shape saved
+            // before they quit is the one to come back from, unless `--restore` named another
+            Ok(id) if !relaunch.restore_named => shape = UpShape::Snapshot(id),
+            Ok(_) => {},
+            Err(why) => {
+                eprintln!(
+                    "session restart --quit-agents: {}; nothing was quit or torn down",
+                    why
+                );
+                let _ = std::fs::remove_file(crate::session_relaunch::request_path(name));
+                process::exit(1);
+            },
+        }
+    }
+
+    let restored = restart_in_place(name, shape, wait_timeout, opts);
+    // The relaunch runs after the restart's hold on the up lock is given up: it takes a minute or
+    // more, and the operator's own `up` and `restart` must not wait behind it.
+    drop(restart_lock);
+    if restored.is_ok() {
+        crate::session_relaunch::drive(name, None);
+    } else {
+        let _ = std::fs::remove_file(crate::session_relaunch::request_path(name));
+    }
+    process::exit(match restored {
+        Ok(()) => 0,
+        Err(()) => 1,
+    });
 }
 
 /// Windows has no fork, and no process group to escape from: the caller's shell is not a pane shell
 /// the server is about to kill.
 #[cfg(not(unix))]
-fn restart(name: &str, shape: UpShape, wait_timeout: u64, opts: &CliArgs) -> ! {
+fn restart(
+    name: &str,
+    shape: UpShape,
+    wait_timeout: u64,
+    _relaunch: RestartRelaunch,
+    opts: &CliArgs,
+) -> ! {
     drop_configured_env(opts);
     down_then_up(name, shape, wait_timeout, opts);
 }
@@ -3290,6 +3418,7 @@ fn restart(name: &str, shape: UpShape, wait_timeout: u64, opts: &CliArgs) -> ! {
 /// runs a bare `session up`, which resumes - so a `--fresh` restart came back from the snapshot its
 /// own teardown had just archived, and said it had succeeded. The marker is how the shape reaches
 /// that job, and its absence afterwards is how this knows the shape was honoured.
+#[cfg(not(unix))]
 fn down_then_up(name: &str, shape: UpShape, wait_timeout: u64, opts: &CliArgs) -> ! {
     process::exit(match restart_in_place(name, shape, wait_timeout, opts) {
         Ok(()) => 0,
@@ -4194,6 +4323,72 @@ mod tests {
             other => panic!("expected `session down`, got {:?}", other),
         }
         assert!(parse(&["zellij", "session", "restart", "work", "--yes"]).is_err());
+    }
+
+    /// `--resume-agents` and `--no-resume-agents` override the config for one run and refuse
+    /// each other; `--quit-agents` refuses `--fresh`, which restores no agent to relaunch.
+    #[test]
+    fn the_relaunch_flags_parse_and_refuse_each_other() {
+        use clap::Parser;
+        use zellij_utils::cli::on_big_stack;
+
+        let parse =
+            |args: &'static [&'static str]| on_big_stack(move || CliArgs::try_parse_from(args));
+        let flags = |args: &'static [&'static str]| match parse(args).unwrap().command {
+            Some(Command::Sessions(Sessions::Session(SessionLifecycleCli::Restart {
+                resume_agents,
+                no_resume_agents,
+                quit_agents,
+                ..
+            }))) => (resume_agents, no_resume_agents, quit_agents),
+            other => panic!("expected `session restart`, got {:?}", other),
+        };
+        let restart = |flag: &'static str| -> &'static [&'static str] {
+            match flag {
+                "" => &["zellij", "session", "restart", "w"],
+                "--resume-agents" => &["zellij", "session", "restart", "w", "--resume-agents"],
+                "--no-resume-agents" => {
+                    &["zellij", "session", "restart", "w", "--no-resume-agents"]
+                },
+                _ => &["zellij", "session", "restart", "w", "--quit-agents"],
+            }
+        };
+        assert_eq!(flags(restart("")), (false, false, false));
+        assert_eq!(flags(restart("--resume-agents")), (true, false, false));
+        assert_eq!(flags(restart("--no-resume-agents")), (false, true, false));
+        assert_eq!(flags(restart("--quit-agents")), (false, false, true));
+        assert!(parse(&[
+            "zellij",
+            "session",
+            "restart",
+            "w",
+            "--resume-agents",
+            "--no-resume-agents",
+        ])
+        .is_err());
+        assert!(parse(&[
+            "zellij",
+            "session",
+            "restart",
+            "w",
+            "--quit-agents",
+            "--fresh",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn a_relaunch_flag_beats_the_config_and_the_default_is_on() {
+        assert_eq!(relaunch_choice_of(false, false, None), Ok(()));
+        assert!(relaunch_choice_of(false, false, Some(false))
+            .unwrap_err()
+            .contains("restart_resume_agents false"));
+        assert_eq!(relaunch_choice_of(true, false, Some(false)), Ok(()));
+        assert_eq!(
+            relaunch_choice_of(false, true, Some(true)),
+            Err("--no-resume-agents".to_owned())
+        );
+        assert_eq!(relaunch_choice_of(false, false, Some(true)), Ok(()));
     }
 
     fn claude_record(status: &str) -> serde_json::Value {

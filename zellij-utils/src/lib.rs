@@ -1,6 +1,7 @@
 pub mod agent_detect;
 pub mod agent_hooks;
 pub mod agent_mail;
+pub mod agent_relaunch;
 pub mod attention;
 pub mod capabilities;
 pub mod cli;

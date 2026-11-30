@@ -134,6 +134,9 @@ pub const CAPABILITIES: &[&str] = &[
     // project-usage.json in the state dir: client focus moves and delivered messages, decayed per
     // project; find-agent reports it as `usage`, and the fleet pick orders hosts by it
     "agent-project-usage",
+    // session restart relaunches the agents it restores; --resume-agents, --no-resume-agents,
+    // --quit-agents, session_service { restart_resume_agents }, kept launch flags on resume lines
+    "restart-resume-agents",
 ];
 
 /// The version, split into the parts that can actually be compared.

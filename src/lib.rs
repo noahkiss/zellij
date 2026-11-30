@@ -13,6 +13,7 @@ mod session_doctor_linux;
 #[cfg(target_os = "macos")]
 mod session_doctor_macos;
 mod session_doctor_probe;
+mod session_relaunch;
 #[cfg(test)]
 mod tests;
 

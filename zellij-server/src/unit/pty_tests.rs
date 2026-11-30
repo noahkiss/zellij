@@ -1370,7 +1370,15 @@ fn a_launch_prompt_is_not_recorded_with_the_reported_session() {
     };
     assert_eq!(
         run_command.args,
-        vec!["--resume".to_owned(), "osc-session".to_owned()]
+        [
+            "--resume",
+            "osc-session",
+            "--model",
+            "opus",
+            "--dangerously-skip-permissions"
+        ]
+        .map(str::to_owned)
+        .to_vec()
     );
 }
 
@@ -1406,7 +1414,15 @@ fn in_all_mode_a_launch_prompt_is_not_recorded_either() {
     };
     assert_eq!(
         run_command.args,
-        vec!["--resume".to_owned(), "osc-session".to_owned()]
+        [
+            "--resume",
+            "osc-session",
+            "--model",
+            "opus",
+            "--dangerously-skip-permissions"
+        ]
+        .map(str::to_owned)
+        .to_vec()
     );
 }
 
@@ -1457,8 +1473,21 @@ fn in_all_mode_an_agent_with_no_session_is_recorded_as_its_picker() {
         Some(Run::Command(run_command)) => run_command.args.clone(),
         other => panic!("expected a command, got {:?}", other),
     };
-    assert_eq!(args_of(1), vec!["--resume".to_owned()]);
-    assert_eq!(args_of(2), vec!["--resume".to_owned()]);
+    assert_eq!(
+        args_of(1),
+        [
+            "--resume",
+            "--model",
+            "opus",
+            "--dangerously-skip-permissions"
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    );
+    assert_eq!(
+        args_of(2),
+        ["--resume", "--model", "haiku"].map(str::to_owned).to_vec()
+    );
     assert_eq!(args_of(3), vec!["-d".to_owned(), "10".to_owned()]);
 }
 
@@ -1501,7 +1530,7 @@ fn a_prefill_types_only_the_bare_resume_of_an_old_snapshot() {
     assert_eq!(shell, Some(Run::Cwd(PathBuf::from("/work"))));
     assert_eq!(
         resume.as_ref().map(line),
-        Some("/usr/local/bin/claude --resume old-id".to_owned())
+        Some("/usr/local/bin/claude --resume old-id --model opus".to_owned())
     );
     let hinted = resurrected("aider", &["--model", "opus", "--restore-chat-history"]);
     assert_eq!(

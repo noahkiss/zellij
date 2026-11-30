@@ -4899,6 +4899,16 @@ impl Options {
                         )),
                     }
                 },
+                // fork addition: whether a restart relaunches the agents it restores. A value
+                // that is not a boolean warns and keeps the default, like an unknown key
+                "restart_resume_agents" => match kdl_first_entry_as_bool!(init_system) {
+                    Some(resume) => session_service.restart_resume_agents = Some(resume),
+                    None => session_service.note_unknown_entry(
+                        "restart_resume_agents in session_service takes true or false, ignored \
+                         (the default is true)"
+                            .to_owned(),
+                    ),
+                },
                 // fork addition: how long a session must have had no client before the upgrade
                 // restart takes it. A value that is no span warns and keeps the default
                 "upgrade_restart_clientless_for" => {
@@ -5059,6 +5069,12 @@ impl Options {
             node.push(KdlValue::String(crate::config_span::format_span(
                 std::time::Duration::from_secs(seconds),
             )));
+            init_systems.nodes_mut().push(node);
+        }
+
+        if let Some(resume) = session_service.restart_resume_agents {
+            let mut node = KdlNode::new("restart_resume_agents");
+            node.push(KdlValue::Bool(resume));
             init_systems.nodes_mut().push(node);
         }
 
@@ -14744,6 +14760,66 @@ fn upgrade_restarts_is_clientless_unless_the_config_says_never() {
     assert_eq!(
         config.options.session_service.unwrap().upgrade_restarts,
         Some(UpgradeRestarts::Never)
+    );
+}
+
+/// fork addition: `restart_resume_agents` parses exactly as one machine's config already
+/// spells it inside `session_service`, defaults to unset (on), warns on a value that is not a
+/// boolean, and survives a round trip through the config dump.
+#[test]
+fn restart_resume_agents_parses_as_seeded_and_round_trips() {
+    use crate::session_service::configured_restart_resume_agents;
+
+    let options = |kdl: &str| Config::from_kdl(kdl, None).unwrap().options.session_service;
+    // the line as it is seeded, beside the other keys of the block
+    let seeded = options(
+        "session_service {\n    pin_exe true\n    upgrade_restart_clientless_for \"15m\"\n    \
+         restart_resume_agents false\n}",
+    );
+    assert_eq!(
+        configured_restart_resume_agents(seeded.as_ref()),
+        Some(false)
+    );
+    assert!(seeded.unwrap().unknown_entries.is_empty());
+    assert_eq!(
+        configured_restart_resume_agents(
+            options("session_service {\n    restart_resume_agents true\n}").as_ref()
+        ),
+        Some(true)
+    );
+    assert_eq!(configured_restart_resume_agents(None), None);
+    assert_eq!(
+        configured_restart_resume_agents(
+            options("session_service {\n    pin_exe true\n}").as_ref()
+        ),
+        None
+    );
+
+    let parsed = options("session_service {\n    restart_resume_agents \"sometimes\"\n}").unwrap();
+    assert_eq!(parsed.restart_resume_agents, None);
+    assert_eq!(
+        parsed.unknown_entries.len(),
+        1,
+        "{:?}",
+        parsed.unknown_entries
+    );
+    assert!(parsed.unknown_entries[0].contains("restart_resume_agents"));
+
+    let mut config = Config::from_kdl(
+        "session_service {\n    restart_resume_agents false\n}",
+        None,
+    )
+    .unwrap();
+    let dumped = config.to_string(false);
+    assert!(dumped.contains("restart_resume_agents false"), "{}", dumped);
+    config = Config::from_kdl(&dumped, None).unwrap();
+    assert_eq!(
+        config
+            .options
+            .session_service
+            .unwrap()
+            .restart_resume_agents,
+        Some(false)
     );
 }
 

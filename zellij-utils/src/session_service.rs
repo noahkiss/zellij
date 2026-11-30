@@ -1119,6 +1119,11 @@ pub struct SessionServiceOptions {
     /// watchdog's upgrade restart takes it. Unset is 0: at the first clientless tick.
     #[serde(default)]
     pub upgrade_restart_clientless_for: Option<u64>,
+    /// fork addition: whether `session restart` relaunches the agents it restores, the watchdog's
+    /// upgrade restart included. Unset is on; `--resume-agents` and `--no-resume-agents` override
+    /// it for one run.
+    #[serde(default)]
+    pub restart_resume_agents: Option<bool>,
     /// Entries in this block that this binary does not know, in the words a human should read.
     ///
     /// A block that parses its own children used to REJECT an unknown one, and a rejection here
@@ -1171,6 +1176,12 @@ pub fn configured_upgrade_restarts(extras: Option<&SessionServiceOptions>) -> Up
     extras
         .map(|extras| extras.upgrade_restarts())
         .unwrap_or_default()
+}
+
+/// [`SessionServiceOptions::restart_resume_agents`] for a caller that may have no
+/// `session_service` block at all: `None` when the config does not say.
+pub fn configured_restart_resume_agents(extras: Option<&SessionServiceOptions>) -> Option<bool> {
+    extras.and_then(|extras| extras.restart_resume_agents)
 }
 
 /// The bounds of `session_service { upgrade_restart_clientless_for }`: zero (the default, restart
@@ -1299,6 +1310,7 @@ impl SessionServiceOptions {
             && self.restart_via_launchd.is_none()
             && self.upgrade_restarts.is_none()
             && self.upgrade_restart_clientless_for.is_none()
+            && self.restart_resume_agents.is_none()
     }
 
     /// Record an entry of this block that this binary does not know, and say so in the log.

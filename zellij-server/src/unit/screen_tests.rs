@@ -24852,7 +24852,7 @@ pub fn a_closed_agent_pane_comes_back_stacked_with_its_resume_at_the_prompt() {
     assert_eq!(closed[0].agent_session_id.as_deref(), Some("abc-123"));
     assert_eq!(
         closed[0].prefill.as_deref(),
-        Some("claude --resume abc-123")
+        Some("claude --resume abc-123 --model opus")
     );
     assert_eq!(closed[0].cwd, Some(PathBuf::from("/work/agent")));
 
@@ -24926,7 +24926,10 @@ pub fn a_closed_agent_pane_comes_back_stacked_with_its_resume_at_the_prompt() {
     assert_eq!(spawned.len(), 1, "one reopen asks for one pane");
     let (cwd, placement, route, prefill, handle) = spawned[0].clone();
     assert_eq!(cwd, Some(PathBuf::from("/work/agent")));
-    assert_eq!(prefill.as_deref(), Some("claude --resume abc-123"));
+    assert_eq!(
+        prefill.as_deref(),
+        Some("claude --resume abc-123 --model opus")
+    );
     assert_eq!(handle, old_handle);
     assert!(
         matches!(
@@ -25152,7 +25155,7 @@ pub fn a_pane_whose_tab_closed_comes_back_in_a_new_tab() {
     assert_eq!(reopened.pane_info.handle, old_handle);
     assert_eq!(
         reopened.prefilled_command.as_deref(),
-        Some("claude --resume s-9")
+        Some("claude --resume s-9 --model opus")
     );
 }
 

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use zellij_utils::agent_detect::harness_for_command;
 use zellij_utils::resurrect_command_hints::{
-    args_for_session, builtin_resume_args, command_line_for_prompt,
+    args_for_session_keeping, builtin_resume_args, command_line_for_prompt,
 };
 
 /// How many closed panes a session remembers.
@@ -77,7 +77,11 @@ impl<'a> ClosingPane<'a> {
     pub fn prefill(&self) -> Option<String> {
         if let Some((harness, session_id)) = self.agent {
             let args = match session_id {
-                Some(session_id) => args_for_session(harness, session_id),
+                Some(session_id) => args_for_session_keeping(
+                    harness,
+                    session_id,
+                    &self.observed_agent_args(harness),
+                ),
                 None => builtin_resume_args(harness, &self.observed_agent_args(harness)),
             }
             .unwrap_or_default();
@@ -211,14 +215,20 @@ mod tests {
             started_with: None,
         };
         assert_eq!(pane.kind(), ClosedPaneKind::Agent);
-        assert_eq!(pane.prefill().as_deref(), Some("claude --resume abc-123"));
+        assert_eq!(
+            pane.prefill().as_deref(),
+            Some("claude --resume abc-123 --model opus")
+        );
         // with no session known, the launch prompt is dropped and the picker is offered
         let pane = ClosingPane {
             agent: Some(("claude", None)),
             live_argv: Some(&argv),
             started_with: None,
         };
-        assert_eq!(pane.prefill().as_deref(), Some("claude --resume"));
+        assert_eq!(
+            pane.prefill().as_deref(),
+            Some("claude --resume --model opus")
+        );
         let pane = ClosingPane {
             agent: Some(("codex", Some("s1"))),
             live_argv: None,

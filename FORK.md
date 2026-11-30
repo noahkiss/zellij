@@ -3994,7 +3994,9 @@ recorded as argv0, path and all, plus its session words and nothing else:
 
 Launch flags (`--model`, `--dangerously-skip-permissions`) are dropped with the prompt. The
 operator chose that over a per-harness table of which flags take a value, which is what telling a
-flag's value from a prompt would need. A hint for a command this build does not know still only
+flag's value from a prompt would need. (From nkmk.51 the harness rows carry that table for the few
+flags they keep; see [A restart relaunches the agents it
+restores](#a-restart-relaunches-the-agents-it-restores).) A hint for a command this build does not know still only
 appends, because this build does not know that tool's words. `"prefill"` also types the bare
 resume of whatever a snapshot holds, so a snapshot written before nkmk.32 does not type its old
 prompt either.
@@ -6429,6 +6431,100 @@ is unknown and restarts at the first clientless tick; a build at or before nkmk.
 whole config.
 
 Capabilities: `session-upgrade-restarts`; `upgrade-restart-clientless-for` for the dwell.
+
+### A restart relaunches the agents it restores
+
+```kdl
+session_service {
+    restart_resume_agents false   // leave restored agent panes as they come back; unset is on
+}
+```
+
+```
+zellij session restart                     # relaunches, unless the config turns it off
+zellij session restart --no-resume-agents  # this run only
+zellij session restart --resume-agents     # this run only, over a config that turns it off
+zellij session restart --quit-agents       # ask each agent to exit first, so its exit hooks run
+```
+
+From nkmk.51. A restart restored each agent pane with its resume line, typed at the prompt under
+`resurrect_commands "prefill"` or as a command pane waiting to run otherwise, and somebody pressed
+Enter in each pane. Now the restart presses it, in every pane whose line passes the rules below,
+and the watchdog's upgrade restart does the same. Only a restart does it: a crash respawn's
+`session up`, the watchdog's ordinary tick and an `attach` never relaunch anything.
+
+**How.** Before the teardown, the restart lists the session's agent panes (a running agent, a
+resume line still prefilled, an agent pane still waiting to run) and writes them to a request
+file, `relaunch/<session>.json` in the state directory that holds `restart.log`. After the
+restore, with the up lock released, the same process takes the file, waits up to 30 s for each of
+those handles to show its resume line, and presses Enter where the rules allow. A request older
+than 10 minutes is a restart that died, and is ignored. The request is a file of its own, not a
+word in the restart's shape marker, so a pin from before this release still reads the marker it
+knows.
+
+**Which lines run.** The whole line must be a resume this build records, word for word:
+
+- the program is the harness's bare name, or a path that is the file `command -v <name>` finds in
+  the restart's `PATH`. A recorded `/any/dir/claude` stays prefilled;
+- then the harness's session words with an id of its shape: a UUID for claude, codex, pi and agy,
+  `ses_` and 20 to 40 letters and digits for opencode. The picker form (`claude --resume`, bare
+  `opencode`) names no session and stays prefilled;
+- then only kept flags (below) with allowed values. Any other word, a quote or a shell operator
+  leaves the pane as it is;
+- the session is not already live: a claude record (`sessions/<pid>.json`) or an agent-sessions
+  registry entry (`$AGENT_SESSIONS_DIR`, else `$XDG_STATE_HOME/agent-sessions`, `<id>.json`)
+  whose process still runs, or another restored pane with the same id;
+- the agent did not run headless (`claude -p`, `codex exec`, `opencode run`). A restored line no
+  longer shows that, so a session id seen headless is kept for 30 days in `relaunch/headless.json`.
+
+The line is read again just before Enter, so what runs is what was judged.
+
+**Two at a time, machine-wide.** Two lock files in the same directory (`slot-0.lock`,
+`slot-1.lock`) are the slots, shared by every restart and every watchdog unit of the user. An
+agent holds its slot until it reports idle, a prompt or an error over `OSC 7501`, or for 10 s.
+
+**The report.** One `relaunch:` line per pane in the restart's output (`restart.log` for
+`session restart`; the unit's journal and `restart.log` for the watchdog): what ran and how it
+came back (`resumed, idle`; `resumed, waiting at a prompt`, which is how claude's resume-cost
+question shows), or what was skipped and why. A pane that resumes with no permission checks says
+so, with the flag or the configured default that does it.
+
+**Held mail is delivered at once.** A relaunched agent is an idle agent with a clear prompt, so
+the fork's held messages to it, and anything else waiting to type into it, arrive as soon as it
+starts. That is intended: it is what makes a relaunched agent act without a person.
+
+**`--quit-agents`.** Before the teardown, the restart saves the session's shape and archives it as
+a manual snapshot, then types each agent's quit command (`/exit` for claude, opencode and agy,
+`/quit` for codex and pi) and waits up to 30 s for it to exit, so its own exit hooks run. The
+teardown's own snapshot would record bare shells, so the restart comes back from the saved one
+unless `--restore` names another. With snapshots off (`session_snapshot_limit 0`) it refuses and
+changes nothing.
+
+**Kept launch flags.** nkmk.32 recorded only the session words, because telling a flag's value from
+a positional prompt needed a table of which flags take a value. The harness rows now carry that
+table for the flags they keep, and nothing else survives: every other flag, its value and every
+positional word are dropped. Only flags with no value or a value from a fixed list are kept, never
+a path or free text (`--settings`, `--mcp-config`, `--append-system-prompt`, `--add-dir` are always
+dropped). They are read from the live argv at serialization and recorded behind the session words,
+so the prefill shows them too:
+
+| agent | kept |
+|---|---|
+| `claude` | `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--permission-mode <mode>`, `--model` (`fable`, `opus`, `sonnet`, `haiku`), `--effort <level>`, `--safe-mode`, `--strict-mcp-config`, `--setting-sources` (`user`, `project`, `local`) |
+| `codex` | `--dangerously-bypass-approvals-and-sandbox`, `-s`/`--sandbox <mode>`, `-a`/`--ask-for-approval <policy>`, `--search` |
+| `opencode`, `pi`, `agy` | none |
+
+A kept flag that only repeats the harness's configured default is not recorded: claude's
+`--dangerously-skip-permissions`, or `--permission-mode <m>`, when claude's `settings.json`
+(under the home directory's `.claude`) sets `permissions.defaultMode` to the same mode. A settings
+file that does not parse drops nothing.
+
+Files: `zellij-utils/src/agent_detect.rs` (the harness rows: id shape, kept flags, config default,
+headless words, quit command), `zellij-utils/src/agent_relaunch.rs` (the rules),
+`zellij-utils/src/resurrect_command_hints.rs` and `zellij-server/src/session_layout_metadata.rs`
+(kept flags at serialization), `src/session_relaunch.rs` (the request, the slots, the relaunch and
+`--quit-agents`), `src/session_commands.rs` (where a restart calls them). Capability:
+`restart-resume-agents`.
 
 ### A pin the launcher does not run is inert everywhere, not only in the message
 

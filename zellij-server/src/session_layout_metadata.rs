@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zellij_utils::common_path::common_path_all;
 use zellij_utils::pane_size::{PaneGeom, Size};
 use zellij_utils::{
-    agent_detect::harness_for_command,
+    agent_detect::{harness_for_command, AgentHarness},
+    agent_relaunch::{drop_repeated_defaults, kept_flags, ConfigAnswer},
     data::{
         BorderStyleOverride, ClientInfo, ClientListEntry, LayoutMetadata, PaneMetadata, TabMetadata,
     },
@@ -17,7 +18,8 @@ use zellij_utils::{
     input::options::StackListOrientation,
     input::plugins::PluginAliases,
     resurrect_command_hints::{
-        args_for_session, builtin_resume_args, is_resurrectable_agent, ResurrectCommandHints,
+        agent_resume_of_kind, args_for_session_keeping, builtin_resume_args,
+        is_resurrectable_agent, ResurrectCommandHints, HINT_PLACEHOLDER,
     },
     session_serialization::{
         extract_command_and_args, extract_edit_and_line_number, extract_plugin_and_config,
@@ -806,7 +808,8 @@ impl SessionLayoutMetadata {
                     }
                     continue;
                 };
-                let Some(args) = args_for_session(&command, &session_id) else {
+                let Some(args) = args_for_session_keeping(&command, &session_id, &run_command.args)
+                else {
                     continue;
                 };
                 run_command.args = args;
@@ -816,6 +819,78 @@ impl SessionLayoutMetadata {
                     harness.kind,
                     session_id
                 );
+            }
+        }
+    }
+    /// fork: drops from every agent pane's recorded resume the kept launch flags that only repeat
+    /// the harness's configured default (`--dangerously-skip-permissions` where claude's settings
+    /// already default to bypass). `config_default` answers for one harness; it is asked once per
+    /// harness that has a pane here, and never for a harness with no config default.
+    pub fn drop_flags_repeating_defaults<F>(&mut self, mut config_default: F)
+    where
+        F: FnMut(&'static AgentHarness) -> ConfigAnswer,
+    {
+        let mut answers: HashMap<&'static str, ConfigAnswer> = HashMap::new();
+        for tab in self.tabs.iter_mut() {
+            for pane in tab
+                .tiled_panes
+                .iter_mut()
+                .chain(tab.floating_panes.iter_mut())
+            {
+                let Some(Run::Command(run_command)) = pane.run.as_mut() else {
+                    continue;
+                };
+                let command = run_command.command.display().to_string();
+                let Some(harness) = harness_for_command(&command) else {
+                    continue;
+                };
+                if harness.config_default.is_none() {
+                    continue;
+                }
+                let Some(resume) = agent_resume_of_kind(harness.kind) else {
+                    continue;
+                };
+                // the flags follow the session words; a pane recorded some other way, by a
+                // configured hint or an explicit override, is left as it is
+                let session_words =
+                    if run_command
+                        .args
+                        .get(..resume.session_args.len())
+                        .map_or(false, |head| {
+                            head.iter().zip(resume.session_args).all(|(word, want)| {
+                                if *want == HINT_PLACEHOLDER {
+                                    !word.starts_with('-')
+                                } else {
+                                    word == want
+                                }
+                            })
+                        })
+                    {
+                        resume.session_args.len()
+                    } else if run_command.args.starts_with(
+                        &resume
+                            .picker_args
+                            .iter()
+                            .map(|arg| (*arg).to_owned())
+                            .collect::<Vec<_>>(),
+                    ) {
+                        resume.picker_args.len()
+                    } else {
+                        continue;
+                    };
+                let (head, flags) = run_command.args.split_at(session_words);
+                if flags.is_empty() || kept_flags(harness, flags) != flags {
+                    continue;
+                }
+                let answer = answers
+                    .entry(harness.kind)
+                    .or_insert_with(|| config_default(harness));
+                let kept = drop_repeated_defaults(harness, flags, answer);
+                if kept.len() != flags.len() {
+                    let mut args = head.to_vec();
+                    args.extend(kept);
+                    run_command.args = args;
+                }
             }
         }
     }
@@ -2322,7 +2397,10 @@ mod tests {
         meta.keep_only_agent_commands(None);
         assert_eq!(
             command_line(&meta, 0),
-            Some(("claude".to_owned(), owned(&["--resume"])))
+            Some((
+                "claude".to_owned(),
+                owned(&["--resume", "--dangerously-skip-permissions"])
+            ))
         );
         assert_eq!(command_line(&meta, 1), None);
         assert_eq!(command_line(&meta, 2), None);
@@ -2359,7 +2437,7 @@ mod tests {
         assert_eq!(asked, owned(&["claude", "codex", "opencode", "pi", "agy"]));
         assert_eq!(
             command_line(&meta, 0).unwrap().1,
-            owned(&["--resume", "claude-1"])
+            owned(&["--resume", "claude-1", "--dangerously-skip-permissions"])
         );
         assert_eq!(
             command_line(&meta, 1),
@@ -2393,7 +2471,10 @@ mod tests {
         ]);
         meta.pin_live_agent_sessions(|_, _, _| Some(None));
         meta.keep_only_agent_commands(None);
-        assert_eq!(command_line(&meta, 0).unwrap().1, owned(&["--resume"]));
+        assert_eq!(
+            command_line(&meta, 0).unwrap().1,
+            owned(&["--resume", "--dangerously-skip-permissions"])
+        );
         assert_eq!(command_line(&meta, 1).unwrap().1, owned(&["resume"]));
         assert_eq!(command_line(&meta, 2).unwrap().1, Vec::<String>::new());
         assert_eq!(command_line(&meta, 3).unwrap().1, owned(&["--resume"]));
@@ -2433,17 +2514,95 @@ mod tests {
             command_line(&meta, 0),
             Some((
                 "/usr/local/bin/claude".to_owned(),
-                owned(&["--resume", "live"])
+                owned(&[
+                    "--resume",
+                    "live",
+                    "--model",
+                    "opus",
+                    "--dangerously-skip-permissions"
+                ])
             ))
         );
         assert_eq!(
             command_line(&meta, 1),
-            Some(("claude".to_owned(), owned(&["--resume"])))
+            Some((
+                "claude".to_owned(),
+                owned(&[
+                    "--resume",
+                    "--model",
+                    "opus",
+                    "--dangerously-skip-permissions"
+                ])
+            ))
         );
         assert_eq!(
             command_line(&meta, 2),
             Some(("claude".to_owned(), owned(&["--resume", "hinted"])))
         );
+    }
+
+    /// A kept flag that only says what claude's configured default says is not recorded; a flag
+    /// that says something else is, and an unreadable config drops nothing.
+    #[test]
+    fn a_kept_flag_that_repeats_the_configured_default_is_not_recorded() {
+        let mut meta = session_with_panes(vec![
+            make_command_pane(
+                1,
+                "claude",
+                vec!["--dangerously-skip-permissions", "--model", "opus"],
+            ),
+            make_command_pane(2, "claude", vec!["--permission-mode", "plan"]),
+            make_command_pane(
+                3,
+                "codex",
+                vec!["--dangerously-bypass-approvals-and-sandbox"],
+            ),
+        ]);
+        meta.pin_live_agent_sessions(|terminal_id, _, _| Some(Some(format!("id-{}", terminal_id))));
+        let mut asked = Vec::new();
+        meta.drop_flags_repeating_defaults(|harness| {
+            asked.push(harness.kind);
+            ConfigAnswer::Value("bypassPermissions".to_owned())
+        });
+        // asked once for claude, never for a harness with no config default
+        assert_eq!(asked, vec!["claude"]);
+        assert_eq!(
+            command_line(&meta, 0).unwrap().1,
+            owned(&["--resume", "id-1", "--model", "opus"])
+        );
+        assert_eq!(
+            command_line(&meta, 1).unwrap().1,
+            owned(&["--resume", "id-2", "--permission-mode", "plan"])
+        );
+        assert_eq!(
+            command_line(&meta, 2).unwrap().1,
+            owned(&[
+                "resume",
+                "id-3",
+                "--dangerously-bypass-approvals-and-sandbox"
+            ])
+        );
+        // run again over its own output, and with a config that does not parse: unchanged
+        let before = command_line(&meta, 0);
+        meta.drop_flags_repeating_defaults(|_| ConfigAnswer::Unreadable);
+        assert_eq!(command_line(&meta, 0), before);
+    }
+
+    /// The picker form keeps its flags too, and the default-drop reads them there as well.
+    #[test]
+    fn the_picker_form_drops_a_repeated_default_too() {
+        let mut meta = session_with_panes(vec![make_command_pane(
+            1,
+            "claude",
+            vec!["--dangerously-skip-permissions"],
+        )]);
+        meta.pin_live_agent_sessions(|_, _, _| Some(None));
+        assert_eq!(
+            command_line(&meta, 0).unwrap().1,
+            owned(&["--resume", "--dangerously-skip-permissions"])
+        );
+        meta.drop_flags_repeating_defaults(|_| ConfigAnswer::Value("bypassPermissions".into()));
+        assert_eq!(command_line(&meta, 0).unwrap().1, owned(&["--resume"]));
     }
 
     #[test]
