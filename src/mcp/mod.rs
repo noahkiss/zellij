@@ -18,6 +18,7 @@
 //! start and stop the thing this server is talking to, and they stay where a person runs them.
 
 mod fleet;
+pub mod host_index;
 pub mod invoke;
 pub mod project_search;
 pub mod remote;
@@ -403,7 +404,7 @@ impl ZellijMcp {
             Ok(route) => route,
             Err(message) => return bad(message),
         };
-        // a bare word, with no host and no session: every searchable host is asked first
+        // a bare word, with no host and no session: this host first, then the searchable hosts
         let mut notes: Vec<String> = Vec::new();
         let mut search = Map::new();
         let searched = session.is_none()
@@ -411,59 +412,75 @@ impl ZellijMcp {
             && project_search::is_bare_word(&to)
             && route.target == remote::Target::Local
             && !project_search::remote_targets(&hosts, local).is_empty();
-        if searched {
-            let mut targets = vec![(local_name.clone(), remote::Target::Local)];
-            targets.extend(project_search::remote_targets(&hosts, local));
-            let answers =
-                project_search::ask_all(targets, &to, Some(&self.host_capabilities)).await;
-            let local_tier = answers.first().and_then(|(_, _, answer)| match answer {
-                project_search::HostAnswer::Found(found) => Some(found.tier.clone()),
-                project_search::HostAnswer::Skipped(_) => None,
-            });
+        // the host a cached index picked, forgotten if the send there fails
+        let mut cached_pick: Option<String> = None;
+        let store = host_index::Store::user_dirs();
+        // an exact handle, name or tab here is sent here at once: nothing elsewhere is asked
+        let here = if searched {
+            project_search::ask(&local_name, &remote::Target::Local, &to, None).await
+        } else {
+            project_search::HostAnswer::Skipped(String::new())
+        };
+        if searched && !project_search::settled_here(&here) {
+            let asker: std::sync::Arc<dyn project_search::Asker> =
+                std::sync::Arc::new(project_search::Ssh {
+                    capabilities: Some(self.host_capabilities.clone()),
+                });
+            let searched = project_search::search(
+                (local_name.clone(), remote::Target::Local, here),
+                project_search::remote_targets(&hosts, local),
+                &to,
+                asker.clone(),
+                &store,
+                project_search::now_ms(),
+            )
+            .await;
+            project_search::refresh_in_background(searched.aging.clone(), asker, store.clone());
+            let answers = searched.answers;
             let skipped = project_search::skipped(&answers);
             if !skipped.is_empty() {
                 search.insert("skipped".to_owned(), json!(skipped));
             }
             notes.extend(skipped);
-            // a handle here is an address here: nothing elsewhere is asked about
-            if !matches!(local_tier.as_deref(), Some("handle") | Some("not_agent")) {
-                match project_search::decide(&answers, &local_name) {
-                    project_search::Decision::Send {
-                        host,
-                        to: address,
-                        picked,
-                        others,
-                    } => {
-                        route.target = if host == local_name {
-                            remote::Target::Local
-                        } else {
-                            match hosts.find(&host) {
-                                Some(found) => remote::Target::Remote(found.clone()),
-                                None => remote::Target::Local,
-                            }
-                        };
-                        route.to = address;
-                        route.session = None;
-                        notes.insert(0, format!("picked {}", picked));
-                        if !others.is_empty() {
-                            notes.push(format!(
-                                "also answers to '{}' (pass one as `to` to reach it instead):",
-                                to
-                            ));
-                            notes.extend(others.iter().map(|other| format!("  {}", other)));
-                            search.insert("runner_up".to_owned(), json!(others));
+            match project_search::decide(&answers, &local_name) {
+                project_search::Decision::Send {
+                    host,
+                    to: address,
+                    picked,
+                    others,
+                } => {
+                    route.target = if host == local_name {
+                        remote::Target::Local
+                    } else {
+                        match hosts.find(&host) {
+                            Some(found) => remote::Target::Remote(found.clone()),
+                            None => remote::Target::Local,
                         }
-                        search.insert("picked".to_owned(), json!(picked));
-                    },
-                    project_search::Decision::Refuse(message) => {
-                        let mut result = failed(message, json!({"reason": reason::MISS}));
-                        for note in &notes {
-                            result.content.push(ContentBlock::text(note));
-                        }
-                        return result;
-                    },
-                    project_search::Decision::Nothing(lines) => notes.extend(lines),
-                }
+                    };
+                    if searched.from_cache.contains(&host) {
+                        cached_pick = Some(host.clone());
+                    }
+                    route.to = address;
+                    route.session = None;
+                    notes.insert(0, format!("picked {}", picked));
+                    if !others.is_empty() {
+                        notes.push(format!(
+                            "also answers to '{}' (pass one as `to` to reach it instead):",
+                            to
+                        ));
+                        notes.extend(others.iter().map(|other| format!("  {}", other)));
+                        search.insert("runner_up".to_owned(), json!(others));
+                    }
+                    search.insert("picked".to_owned(), json!(picked));
+                },
+                project_search::Decision::Refuse(message) => {
+                    let mut result = failed(message, json!({"reason": reason::MISS}));
+                    for note in &notes {
+                        result.content.push(ContentBlock::text(note));
+                    }
+                    return result;
+                },
+                project_search::Decision::Nothing(lines) => notes.extend(lines),
             }
         }
         // who this is from: this server's own pane, read on this machine
@@ -534,6 +551,9 @@ impl ZellijMcp {
                 ),
                 &route.target,
             );
+        }
+        if let (true, Some(host)) = (outcome.is_error(), &cached_pick) {
+            store.forget_index(host);
         }
         let record =
             serde_json::from_str::<zellij_utils::agent_mail::MessageRecord>(outcome.stdout.trim())

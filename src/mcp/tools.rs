@@ -496,11 +496,13 @@ pub const TOOLS: &[ToolSpec] = &[
                 describe: "Who gets it: a pane handle, then an agent or tab name, then a \
                            project (the repo a pane works in), optionally after host/ and \
                            session/: boxa/develop, boxa/work/develop. With no session, every \
-                           session on that machine is searched, and a bare word is looked for \
-                           on every host in remote_hosts too. A handle, name or tab must match \
-                           one agent; several matches in one project or on several hosts are a \
-                           pick, and the answer names the others as to=host/handle. Required \
-                           unless reply_to.",
+                           session on that machine is searched. A bare word that is not a \
+                           handle, agent name or tab here is looked for on every host in \
+                           remote_hosts too, from each host's cached index where it is fresh; \
+                           a host that timed out lately is skipped. A handle, name or tab must \
+                           match one agent; several matches in one project or on several hosts \
+                           are a pick, and the answer names the others as to=host/handle. \
+                           Required unless reply_to.",
                 default: None,
             },
             ParamSpec {

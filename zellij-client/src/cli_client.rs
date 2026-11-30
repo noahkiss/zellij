@@ -4404,9 +4404,78 @@ pub fn find_agent(
     markers: &zellij_utils::project::ProjectMarkers,
     default_harness: bool,
 ) -> Result<FindAgentAnswer, String> {
-    use crate::agent_send::{HarnessPlace, Resolved};
     let listed = listed_sessions(make_os_input, sessions)?;
     let (candidates, roots) = candidates_from(&listed, markers);
+    Ok(answer_for(
+        word,
+        &candidates,
+        &roots,
+        markers,
+        default_harness,
+    ))
+}
+
+/// fork addition: what `zellij action find-agent --index --json` prints: the answer for every
+/// word this machine would reach something with, keyed by the word in lower case.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FindAgentIndex {
+    pub words: std::collections::BTreeMap<String, FindAgentAnswer>,
+}
+
+/// fork addition: [`find_agent`] for every word that reaches something here, from one listing.
+///
+/// The words are the agents' handles and names, the tab names, and the projects of the panes. A
+/// word that reaches nothing is left out, so a caller reading the index treats a missing word as
+/// a miss that a live `find-agent` should confirm. No `folder` is looked for: it belongs to a miss.
+pub fn find_agent_index(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> Result<FindAgentIndex, String> {
+    let listed = listed_sessions(make_os_input, sessions)?;
+    let (candidates, roots) = candidates_from(&listed, markers);
+    Ok(index_of(&candidates, &roots, markers, default_harness))
+}
+
+fn index_of(
+    candidates: &[crate::agent_send::Candidate],
+    roots: &[std::path::PathBuf],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> FindAgentIndex {
+    let mut words: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for c in candidates.iter().filter(|c| !c.pane.pane_info.is_plugin) {
+        if let Some(agent) = c.agent {
+            words.insert(agent.handle.clone());
+            words.extend(agent.agent.name.clone());
+        }
+        words.insert(c.pane.tab_name.clone());
+        words.extend(c.project.clone());
+    }
+    let mut index = FindAgentIndex::default();
+    for word in words {
+        let key = word.to_ascii_lowercase();
+        if key.is_empty() || key.contains('/') || index.words.contains_key(&key) {
+            continue;
+        }
+        let answer = answer_for(&key, candidates, roots, markers, default_harness);
+        if answer.tier != "none" {
+            index.words.insert(key, answer);
+        }
+    }
+    index
+}
+
+/// The answer for `word` among `candidates`, as [`find_agent`] gives it.
+fn answer_for(
+    word: &str,
+    candidates: &[crate::agent_send::Candidate],
+    roots: &[std::path::PathBuf],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> FindAgentAnswer {
+    use crate::agent_send::{HarnessPlace, Resolved};
     let handle_of = |session: &str, terminal_id: u32| {
         candidates
             .iter()
@@ -4458,7 +4527,7 @@ pub fn find_agent(
                 handle,
                 terminal_id,
             });
-            return Ok(answer);
+            return answer;
         },
         Resolved::Project { project, matches } => {
             answer.tier = "project".to_owned();
@@ -4473,12 +4542,12 @@ pub fn find_agent(
                     line: m.line,
                 })
                 .collect();
-            return Ok(answer);
+            return answer;
         },
         Resolved::Several(lines) => {
             answer.tier = "several".to_owned();
             answer.lines = lines;
-            return Ok(answer);
+            return answer;
         },
         Resolved::NotAgent { session, handle } => {
             answer.tier = "not_agent".to_owned();
@@ -4545,7 +4614,29 @@ pub fn find_agent(
         )
         .map(|folder| folder.root.display().to_string());
     }
-    Ok(answer)
+    answer
+}
+
+/// fork addition: `zellij action find-agent --index`, always as JSON.
+pub fn start_find_agent_index_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> i32 {
+    match find_agent_index(make_os_input, sessions, markers, default_harness) {
+        Ok(index) => {
+            println!(
+                "{}",
+                serde_json::to_string(&index).unwrap_or_else(|_| "{}".to_owned())
+            );
+            0
+        },
+        Err(message) => {
+            eprintln!("{}", message);
+            1
+        },
+    }
 }
 
 /// fork addition: `zellij action find-agent`.
@@ -5060,6 +5151,96 @@ fn is_this_host(host: &str) -> bool {
 mod tests {
     use super::*;
     use zellij_utils::data::{NewPanePlacement, UnblockCondition};
+
+    /// A terminal pane in `tab`, with an agent when `agent` names its kind and name.
+    fn index_pane(id: u32, handle: &str, tab: &str) -> PaneListEntry {
+        PaneListEntry {
+            pane_info: zellij_utils::data::PaneInfo {
+                id,
+                handle: handle.to_owned(),
+                tab_id: tab.bytes().map(usize::from).sum(),
+                ..Default::default()
+            },
+            tab_position: 0,
+            tab_name: tab.to_owned(),
+            agent: None,
+            command_state: None,
+            last_command_exit_code: None,
+            program_status: None,
+            input_since_prompt: false,
+            input_since_state: false,
+            prefilled_command: None,
+            queued_messages: 0,
+        }
+    }
+
+    fn index_agent(pane: &PaneListEntry, name: Option<&str>) -> zellij_utils::data::AgentListEntry {
+        zellij_utils::data::AgentListEntry {
+            is_self: false,
+            handle: pane.pane_info.handle.clone(),
+            pane_id: pane.pane_info.id,
+            tab_id: pane.pane_info.tab_id,
+            tab_position: 0,
+            tab_name: pane.tab_name.clone(),
+            title: String::new(),
+            agent: zellij_utils::agent_detect::PaneAgent {
+                kind: "claude".to_owned(),
+                name: name.map(str::to_owned),
+                agent_id: None,
+                source: "command".to_owned(),
+                session_source: None,
+            },
+            command: None,
+            cwd: None,
+            pid: None,
+            last_output_at: None,
+            program_status: None,
+            session: None,
+            queued_messages: 0,
+        }
+    }
+
+    #[test]
+    fn the_index_holds_the_answer_for_every_word_that_reaches_something() {
+        let panes = vec![
+            index_pane(1, "sunny-otter", "Docs"),
+            index_pane(2, "brisk-heron", "build"),
+            index_pane(3, "quiet-shell", "scratch"),
+        ];
+        let agents = vec![
+            index_agent(&panes[0], Some("scribe")),
+            index_agent(&panes[1], None),
+        ];
+        let candidates: Vec<crate::agent_send::Candidate> = panes
+            .iter()
+            .map(|pane| crate::agent_send::Candidate {
+                session: "work",
+                pane,
+                agent: agents.iter().find(|a| a.pane_id == pane.pane_info.id),
+                project: (pane.pane_info.id == 2).then(|| "handbook".to_owned()),
+            })
+            .collect();
+        let markers = zellij_utils::project::ProjectMarkers::default();
+        let index = index_of(&candidates, &[], &markers, false);
+        let tier = |word: &str| index.words.get(word).map(|a| a.tier.as_str());
+        assert_eq!(tier("sunny-otter"), Some("handle"));
+        assert_eq!(tier("scribe"), Some("name"));
+        // a tab's name is kept in lower case, and answers as the live lookup does
+        assert_eq!(tier("docs"), Some("name"));
+        assert_eq!(tier("handbook"), Some("project"));
+        assert_eq!(index.words["handbook"].agents[0].handle, "brisk-heron");
+        // a tab with no agent and no default harness reaches nothing, so it is left out
+        assert_eq!(tier("scratch"), None);
+        // each entry is the live answer for the word
+        for (word, answer) in &index.words {
+            assert_eq!(
+                answer,
+                &answer_for(word, &candidates, &[], &markers, false),
+                "{}",
+                word
+            );
+        }
+    }
 
     fn stored_json(status: &str, text: &str) -> String {
         serde_json::json!({
