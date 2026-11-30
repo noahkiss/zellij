@@ -3249,6 +3249,25 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
         #[clap(short, long, value_parser)]
         json: bool,
     },
+    /// Print the command that resumes the last coding agent a pane ran
+    ///
+    /// After an agent exits back to the shell in a pane, the pane keeps its kind and session id
+    /// until another agent runs there or the pane closes (`last_agent` in `list-panes --json`).
+    /// This prints the line that resumes that session, kept launch flags included: the line a
+    /// reopened pane is prefilled with. A restart of the session forgets it.
+    ///
+    ///   eval "$(zellij action resume-line)"
+    ///   zellij action resume-line --pane sunny-otter
+    ///
+    /// Returns: the command line alone. Exit 2, with the reason on stderr and nothing on stdout,
+    /// when an agent runs in the pane now, the pane has run none, or its session id was never
+    /// known. Exit 1 when the session could not be asked.
+    ResumeLine {
+        /// The pane: terminal_1, a bare integer, a handle like sunny-otter, or a pane uuid.
+        /// Default: the pane this command runs in ($ZELLIJ_PANE_ID)
+        #[clap(long, value_parser)]
+        pane: Option<String>,
+    },
     /// Restart the coding agent in a pane: exit it, then start it again in the same pane
     ///
     /// --fresh starts a new session of the same harness. Before the exit it can type --before

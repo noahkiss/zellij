@@ -389,6 +389,7 @@ mod tests {
             },
             tab_position: 0,
             tab_name: "work".to_owned(),
+            last_agent: None,
             agent: agent.map(|kind| PaneAgent {
                 kind: kind.to_owned(),
                 name: None,

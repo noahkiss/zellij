@@ -591,6 +591,24 @@ pub struct PaneAgent {
     pub session_source: Option<String>,
 }
 
+/// fork addition: the last coding agent a pane ran, once the agent has left and its shell is back.
+///
+/// Kept by the session until another agent runs in the pane or the pane closes; a restart forgets
+/// it. CLI-only, like [`PaneAgent`]: it rides on [`crate::data::PaneListEntry`] and never on
+/// `PaneInfo`. `zellij action resume-line` prints `resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneLastAgent {
+    /// The harness: `claude`, `opencode`, `codex`, `pi` or `agy`.
+    pub kind: String,
+    /// The session the agent last held, when one was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The command line that resumes that session, kept launch flags included: the line a
+    /// reopened pane is prefilled with. Absent when `agent_id` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+}
+
 /// The harness a recorded command belongs to, or `None` for a command that is not one.
 ///
 /// `command` is argv0, path and all.
@@ -1219,6 +1237,7 @@ mod tests {
             },
             tab_position: 0,
             tab_name: "develop".to_owned(),
+            last_agent: None,
             agent: detect_command_line("/opt/bin/claude", &env(&[])),
             command_state: None,
             last_command_exit_code: None,
@@ -1257,6 +1276,7 @@ mod tests {
             },
             tab_position: 0,
             tab_name: "develop".to_owned(),
+            last_agent: None,
             agent: detect_command_line("claude", &env(&[])),
             command_state: None,
             last_command_exit_code: None,

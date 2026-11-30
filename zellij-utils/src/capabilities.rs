@@ -77,6 +77,7 @@ pub const CAPABILITIES: &[&str] = &[
     "wait-agent-state", // action wait --for agent-idle|agent-waiting, input_since_state on list-panes --json
     "last-reply",       // action last-reply: an agent's last reply, from its transcript
     "agent-restart",    // action agent-restart --fresh|--resume, MCP zellij_restart_agent
+    "pane-last-agent",  // last_agent on list-panes --json, action resume-line
     "session-drop-env", // session_restart_drop_env
     "pane-env-drop",    // pane_env_drop: unset variables in every spawned pane, reload-aware
     "snapshot-dir-config", // snapshot_dir, session_snapshot_limit

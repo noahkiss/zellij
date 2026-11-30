@@ -49,11 +49,12 @@ mod popups;
 
 use log::{debug, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
-use zellij_utils::agent_detect::{self, PaneAgent};
+use zellij_utils::agent_detect::{self, PaneAgent, PaneLastAgent};
 use zellij_utils::event_stream::{EventStream, StreamEvent, StreamModel, StreamTab};
 
 use crate::close_tab_or_confirm;
 use crate::closed_panes::{ClosedPane, ClosedPaneKind, ClosedPanes, ClosingPane};
+use crate::last_agents::{AgentReading, LastAgents};
 use zellij_utils::data::{
     BorderStyle, BorderStyleOverride, CommandOrPlugin, ContextMenuContext, ContextMenuEntry,
     ContextMenuTarget, Direction, EventType, FloatingPaneCoordinates, GetFocusedPaneInfoResponse,
@@ -82,7 +83,7 @@ use zellij_utils::ipc::{
     MobileSizePayload, MobileStatePayload, MobileTabPayload, ServerToClientMsg,
 };
 use zellij_utils::pane_size::{PaneGeom, Size, SizeInPixels};
-use zellij_utils::resurrect_command_hints::prefill_as_paste;
+use zellij_utils::resurrect_command_hints::{agent_resume_of_kind, prefill_as_paste};
 use zellij_utils::shared::{clean_string_from_control_and_linebreak, detect_theme_hue};
 use zellij_utils::structured_render;
 use zellij_utils::{
@@ -2519,6 +2520,8 @@ pub(crate) struct Screen {
     /// fork addition: terminal_id -> the agent the session saw start in that pane. A message to
     /// an agent with no state is held as `starting`; see [`AgentStart`].
     agent_seen_at: HashMap<u32, AgentStart>,
+    /// fork addition: the last agent each terminal pane ran, for a pane whose agent has left.
+    last_agents: LastAgents,
     /// terminal_id -> the command line to type at that pane's first prompt; see
     /// `ScreenInstruction::PrefillPane`.
     pending_prefills: HashMap<u32, String>,
@@ -2999,6 +3002,7 @@ impl Screen {
             pane_not_created_reasons: HashMap::new(),
             pane_process_info: HashMap::new(),
             agent_seen_at: HashMap::new(),
+            last_agents: LastAgents::default(),
             pending_prefills: HashMap::new(),
             closed_panes: ClosedPanes::default(),
             agent_mail: Default::default(),
@@ -8179,6 +8183,7 @@ impl Screen {
             mut pane_info: PaneInfo,
             tab: &crate::tab::Tab,
             agent: Option<PaneAgent>,
+            last_agent: Option<PaneLastAgent>,
             mailbox: &crate::agent_mail::Mailbox,
         ) -> PaneListEntry {
             // fork: a CLI row reports focus only for a client that is still connected. A
@@ -8240,6 +8245,7 @@ impl Screen {
                 tab_position: tab.position,
                 tab_name: tab.name.clone(),
                 agent,
+                last_agent,
                 command_state,
                 last_command_exit_code,
                 program_status,
@@ -8263,10 +8269,16 @@ impl Screen {
             for pane_info in pane_infos {
                 if should_include_pane(&pane_info, show_all) {
                     let agent = self.agent_in_pane(&pane_info);
+                    // fork: the last agent only for a pane that runs none now
+                    let last_agent =
+                        (self.detect_agents && agent.is_none() && !pane_info.is_plugin)
+                            .then(|| self.last_agents.last_agent(pane_info.id))
+                            .flatten();
                     pane_entries.push(create_pane_list_entry(
                         pane_info,
                         tab,
                         agent,
+                        last_agent,
                         &self.agent_mail,
                     ));
                 }
@@ -8329,6 +8341,65 @@ impl Screen {
         })
     }
 
+    /// fork addition: the command a pane was started with, unless it was started as a plain shell.
+    fn pane_started_with(tab: &Tab, pane_id: PaneId) -> Option<RunCommand> {
+        tab.get_pane_with_id(pane_id)
+            .and_then(|pane| match pane.invoked_with() {
+                // a shell opened with a directory of its own still carries it here
+                Some(Run::Command(run)) if !(run.args.is_empty() && run.use_terminal_title) => {
+                    Some(run.clone())
+                },
+                _ => None,
+            })
+    }
+
+    /// fork addition: one look at every terminal pane's agent for [`LastAgents`], on each
+    /// process-info tick. The resume line is the one a reopen of the pane would type.
+    fn note_last_agents(&mut self) {
+        if !self.detect_agents {
+            self.last_agents.clear();
+            return;
+        }
+        let mut readings = vec![];
+        for tab in self.tabs.values() {
+            for info in self.pane_infos_for_tab(tab) {
+                if info.is_plugin {
+                    continue;
+                }
+                let reading = self.agent_in_pane(&info).map(|agent| {
+                    let started_with = Self::pane_started_with(tab, PaneId::Terminal(info.id));
+                    let resumable =
+                        agent.agent_id.is_some() && agent_resume_of_kind(&agent.kind).is_some();
+                    let resume = resumable
+                        .then(|| ClosingPane {
+                            agent: Some((agent.kind.as_str(), agent.agent_id.as_deref())),
+                            live_argv: self
+                                .pane_process_info
+                                .get(&info.id)
+                                .and_then(|process_info| process_info.command.as_deref()),
+                            started_with: started_with
+                                .as_ref()
+                                .map(|run| (run.command.display().to_string(), run.args.clone())),
+                        })
+                        .and_then(|closing| closing.prefill());
+                    AgentReading {
+                        kind: agent.kind,
+                        agent_id: agent.agent_id,
+                        session_source: agent.session_source,
+                        resume,
+                    }
+                });
+                readings.push((info.id, reading));
+            }
+        }
+        let process_info = &self.pane_process_info;
+        self.last_agents
+            .retain_open(|terminal_id| process_info.contains_key(&terminal_id));
+        for (terminal_id, reading) in readings {
+            self.last_agents.observe(terminal_id, reading);
+        }
+    }
+
     /// fork addition: what a reopen needs of each of `pane_ids` that is a live terminal pane,
     /// read before the panes close. See `remember_closed_panes` for the other half.
     ///
@@ -8358,17 +8429,7 @@ impl Screen {
                     continue;
                 }
                 let pane_id = PaneId::Terminal(info.id);
-                let started_with = tab.get_pane_with_id(pane_id).and_then(|pane| {
-                    match pane.invoked_with() {
-                        // a shell opened with a directory of its own still carries it here
-                        Some(Run::Command(run))
-                            if !(run.args.is_empty() && run.use_terminal_title) =>
-                        {
-                            Some(run.clone())
-                        },
-                        _ => None,
-                    }
-                });
+                let started_with = Self::pane_started_with(tab, pane_id);
                 let process_info = self.pane_process_info.get(&info.id);
                 let agent = self.agent_in_pane(&info);
                 let closing = ClosingPane {
@@ -13619,6 +13680,7 @@ pub(crate) fn screen_thread_main(
                 screen.pane_process_info = process_info;
                 screen.detect_agents = detect_agents;
                 screen.note_agent_starts(Instant::now());
+                screen.note_last_agents();
                 // an agent's identity comes from here, so a watch looks at once
                 screen.look_for_session_events(true);
                 let names: Vec<_> = screen

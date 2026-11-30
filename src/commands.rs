@@ -1502,6 +1502,19 @@ fn attach_with_cli_client(
         );
         std::process::exit(exit_status);
     }
+    // `resume-line` never becomes an action: it reads the pane's row of the pane list
+    if let zellij_utils::cli::CliAction::ResumeLine { pane } = &cli_action {
+        let exit_status = zellij_client::cli_client::start_resume_line_client(
+            &|| {
+                Box::new(get_os_input(
+                    zellij_client::os_input_output::get_cli_client_os_input,
+                ))
+            },
+            session_name,
+            pane.as_deref(),
+        );
+        std::process::exit(exit_status);
+    }
     // `last-reply` never becomes an action: it reads the agent's transcript on this machine,
     // found from the pane list
     if let zellij_utils::cli::CliAction::LastReply { pane_id, json } = &cli_action {

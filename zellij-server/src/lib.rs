@@ -26,6 +26,7 @@ mod bell_dwell;
 mod close_tab_or_confirm;
 mod closed_panes;
 mod global_async_runtime;
+mod last_agents;
 mod logging_pipe;
 mod mobile_web;
 pub mod nested_guest;
