@@ -2016,10 +2016,10 @@ where
 
 /// Whether a version string names a release candidate.
 ///
-/// The one thing that tells a candidate from the release it is a candidate FOR. `release.yml`
-/// patches the whole tag into `Cargo.toml` before it builds, so an RC binary's version is
-/// `0.45.1-nkmk.23-rc.1` where the release's is `0.45.1-nkmk.23` - and `-rc.` is the only part of
-/// that which is guaranteed rather than conventional.
+/// `release.yml` builds an RC tag from the untouched checkout, so a candidate's binary reports the
+/// version it may become (`0.46.1-nkmk.52`) and is promoted without a rebuild. Only a candidate
+/// from before nkmk.52 reports its tag, such as `0.45.1-nkmk.23-rc.1`, and this still recognises
+/// one of those so it never becomes the pin.
 pub fn version_is_a_release_candidate(version: &str) -> bool {
     version.contains("-rc.")
 }

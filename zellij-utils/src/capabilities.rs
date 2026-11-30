@@ -166,9 +166,10 @@ impl VersionInfo {
     /// version it is a pre-release of. A suffix that is not `<name>.<number>` leaves `fork` and
     /// `fork_counter` unset - an upstream build has no fork counter to compare.
     ///
-    /// A release candidate is built with `-rc.<n>` appended to the whole thing, and reports the
-    /// fork counter it is a candidate FOR: `version` keeps the candidate number, `fork_counter`
-    /// does not. The alternative reads `nkmk.17-rc` as the fork name.
+    /// A release candidate from before nkmk.52 reports `-rc.<n>` appended to the whole thing, and
+    /// gives the fork counter it is a candidate FOR: `version` keeps the candidate number,
+    /// `fork_counter` does not. The alternative reads `nkmk.17-rc` as the fork name. A later
+    /// candidate reports the final version and needs none of this.
     pub fn from_version_string(version: &str) -> Self {
         let (base, suffix) = match version.split_once('-') {
             Some((base, suffix)) => (base, Some(suffix)),
