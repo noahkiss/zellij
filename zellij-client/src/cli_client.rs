@@ -2458,6 +2458,34 @@ pub fn clients_attached(
         })
 }
 
+/// fork addition: how long each attached client's person has gone without a key, in seconds
+/// (`idle_s` of `list-clients --json`), one entry per client. `None` for a client whose server
+/// does not count.
+pub fn clients_idle_secs(
+    os_input: Box<dyn ClientOsApi>,
+    session_name: &str,
+) -> Result<Vec<Option<u64>>, String> {
+    let lines = ask(
+        os_input,
+        session_name,
+        Action::ListClients { output_json: true },
+        "the clients of this session",
+    )?;
+    serde_json::from_str::<Vec<serde_json::Value>>(&lines.join("\n"))
+        .map(|clients| {
+            clients
+                .iter()
+                .map(|client| client.get("idle_s").and_then(|idle| idle.as_u64()))
+                .collect()
+        })
+        .map_err(|e| {
+            format!(
+                "Could not read the client list session '{}' answered with: {}",
+                session_name, e
+            )
+        })
+}
+
 fn agent_snapshot(
     make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
     session_name: &str,

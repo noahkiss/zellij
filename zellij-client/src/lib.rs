@@ -1240,6 +1240,33 @@ pub(crate) fn says_goodbye_to_host(host_contacted: bool, switching_sessions: boo
     host_contacted && !switching_sessions
 }
 
+/// fork addition: when a restart of `session_name` is in progress (its marker, written by
+/// `session restart` and the watchdog's upgrade restart), wait for it to finish, and answer the
+/// session to reconnect to once it is back. `None` when no restart is in progress, or the session
+/// did not come back: the client then exits as before.
+fn reattach_after_a_restart(session_name: &str) -> Option<ConnectToSession> {
+    use zellij_utils::session_lifecycle::{restart_in_progress, RESTART_MARKER_TTL};
+    if !restart_in_progress(session_name) {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + RESTART_MARKER_TTL;
+    while restart_in_progress(session_name) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    match zellij_utils::sessions::session_exists(session_name) {
+        Ok(true) => {
+            // this client set it to the session it was in, and an attach to the session named
+            // there is refused as an attach to itself; the reconnect sets it again
+            std::env::remove_var(envs::SESSION_NAME_ENV_KEY);
+            Some(ConnectToSession {
+                name: Some(session_name.to_owned()),
+                ..Default::default()
+            })
+        },
+        _ => None,
+    }
+}
+
 pub fn start_client(
     mut os_input: Box<dyn ClientOsApi>,
     cli_args: CliArgs,
@@ -1275,6 +1302,8 @@ pub fn start_client(
         web_client: false,
     };
     let own_session_name = info.get_session_name().to_owned();
+    // fork addition: a watcher is read-only, and a reattach would come back as a full attach
+    let is_a_watcher = matches!(info, ClientInfo::Watch(..));
     if let Some(message) = sock_dir_ipc_pipe_length_error(&ZELLIJ_SOCK_DIR) {
         eprintln!("{}", message);
         std::process::exit(1);
@@ -1634,6 +1663,16 @@ pub fn start_client(
 
                 if let ExitReason::Error(_) = reason {
                     handle_error(reason.to_string(), outer_grapheme_cluster_mode.is_enabled());
+                }
+                // fork addition: a restart sent this client away; come back to the session once
+                // the restart has brought it back
+                if matches!(reason, ExitReason::Normal) && !is_a_watcher {
+                    let name =
+                        envs::get_session_name().unwrap_or_else(|_| own_session_name.clone());
+                    if let Some(connect) = reattach_after_a_restart(&name) {
+                        reconnect_to_session = Some(connect);
+                        break;
+                    }
                 }
                 exit_msg = reason.to_string();
                 break;

@@ -59,6 +59,9 @@ pub struct SessionLayoutMetadata {
     /// The rootshell tab per attached client (`LC_ROOTSHELL_PANE`), same reason again. Only the
     /// JSON client list reads it.
     client_rootshell_panes: BTreeMap<ClientId, String>,
+    /// fork addition: seconds since each client's person last pressed a key, clicked or
+    /// scrolled, same reason again. Only the JSON client list reads it.
+    client_idle_secs: BTreeMap<ClientId, u64>,
 }
 
 impl SessionLayoutMetadata {
@@ -120,6 +123,7 @@ impl SessionLayoutMetadata {
             .into_iter()
             .map(|client| ClientListEntry {
                 rootshell_pane: self.client_rootshell_panes.get(&client.client_id).cloned(),
+                idle_s: self.client_idle_secs.get(&client.client_id).copied(),
                 client,
             })
             .collect();
@@ -153,6 +157,9 @@ impl SessionLayoutMetadata {
         client_rootshell_panes: BTreeMap<ClientId, String>,
     ) {
         self.client_rootshell_panes = client_rootshell_panes;
+    }
+    pub fn set_client_idle_secs(&mut self, client_idle_secs: BTreeMap<ClientId, u64>) {
+        self.client_idle_secs = client_idle_secs;
     }
     /// Every client this layout knows about, and the pane each one is focused on.
     ///
@@ -238,6 +245,7 @@ impl SessionLayoutMetadata {
             client_sizes: _,
             client_ttys: _,
             client_rootshell_panes: _,
+            client_idle_secs: _,
             session_attention_muted,
         } = self;
         let mut hasher = DefaultHasher::new();

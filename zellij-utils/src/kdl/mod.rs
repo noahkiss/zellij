@@ -4902,7 +4902,7 @@ impl Options {
                         Some(mode) => session_service.upgrade_restarts = Some(mode),
                         None => session_service.note_unknown_entry(format!(
                             "unknown upgrade_restarts value {:?} in session_service, ignored \
-                             (expected \"clientless\" or \"never\"; the default is \"clientless\")",
+                             (expected \"clientless\", \"idle\" or \"never\"; the default is \"clientless\")",
                             value.unwrap_or_default()
                         )),
                     }
@@ -14770,6 +14770,12 @@ fn upgrade_restarts_is_clientless_unless_the_config_says_never() {
             options("session_service {\n    upgrade_restarts \"clientless\"\n}").as_ref()
         ),
         UpgradeRestarts::Clientless
+    );
+    assert_eq!(
+        configured_upgrade_restarts(
+            options("session_service {\n    upgrade_restarts \"idle\"\n}").as_ref()
+        ),
+        UpgradeRestarts::Idle
     );
 
     // an unknown value, or one that is not a string, warns and falls back to the default

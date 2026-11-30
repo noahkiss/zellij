@@ -4116,6 +4116,11 @@ pub struct ClientListEntry {
     /// its environment. Absent for a client that had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootshell_pane: Option<String>,
+    /// How many seconds this client's person has gone without a key, a click or a scroll; for a
+    /// client that has had none, since the server first counted it. The watchdog's
+    /// `upgrade_restarts "idle"` reads it. Absent from a server that does not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_s: Option<u64>,
 }
 
 impl ClientInfo {

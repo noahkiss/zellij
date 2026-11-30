@@ -6289,7 +6289,7 @@ pub fn upgrade_restart_wanted(
     need: &RestartNeed,
     already_tried: bool,
 ) -> bool {
-    mode == crate::session_service::UpgradeRestarts::Clientless
+    mode != crate::session_service::UpgradeRestarts::Never
         && build == BuildMatch::Different
         && matches!(need, RestartNeed::Needed(_))
         && !already_tried
@@ -6309,6 +6309,59 @@ pub fn upgrade_restart_decided_now(saw_a_new_installed_build: bool, still_the_pi
 /// nobody typed here.
 pub fn upgrade_restart_allowed(clients: Option<usize>, busy_agents: Option<usize>) -> bool {
     clients == Some(0) && busy_agents == Some(0)
+}
+
+/// fork addition: the gate `upgrade_restarts "idle"` adds for a session with clients attached:
+/// every client answered how long its person has gone without a key, a click or a scroll, and each
+/// has gone `idle_for` or longer. A client that did not answer (`None`: a server from before the
+/// field) is not idle, so a session on an older server is never restarted with a client attached.
+/// No client at all is the clientless gate's business, not this one's.
+pub fn clients_idle_for(idle_s: &[Option<u64>], idle_for: std::time::Duration) -> bool {
+    !idle_s.is_empty()
+        && idle_s
+            .iter()
+            .all(|idle| idle.is_some_and(|idle| idle >= idle_for.as_secs()))
+}
+
+/// fork addition: the marker a restart leaves beside the up lock while it tears a session down and
+/// brings it back, so a client the teardown sends away knows to wait and reattach. Holds the
+/// epoch seconds it was written at.
+pub fn restart_marker_path(name: &str) -> PathBuf {
+    crate::consts::ZELLIJ_SOCK_DIR.join(format!(".{}.restarting", name))
+}
+
+/// How long a restart marker counts. A restart's teardown and restore take well under this; a
+/// marker older than it belongs to a restart that died.
+pub const RESTART_MARKER_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Write the restart marker for `name`. Best effort: without it, clients exit as before.
+pub fn write_restart_marker(name: &str) {
+    let path = restart_marker_path(name);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = std::fs::write(path, format!("{}\n", now));
+}
+
+pub fn clear_restart_marker(name: &str) {
+    let _ = std::fs::remove_file(restart_marker_path(name));
+}
+
+/// Whether a marker written at `written_s` (its contents) still counts at `now_s`.
+pub fn restart_marker_is_live(contents: &str, now_s: u64) -> bool {
+    contents
+        .trim()
+        .parse::<u64>()
+        .is_ok_and(|written| now_s.saturating_sub(written) <= RESTART_MARKER_TTL.as_secs())
+}
+
+/// Whether a restart of `name` is in progress now, by its marker.
+pub fn restart_in_progress(name: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    std::fs::read_to_string(restart_marker_path(name))
+        .is_ok_and(|contents| restart_marker_is_live(&contents, now))
 }
 
 /// fork addition: whether a session the watchdog first found clientless at `since_s` (seconds
@@ -6459,6 +6512,41 @@ mod upgrade_tests {
             &needed,
             false
         ));
+        assert!(upgrade_restart_wanted(
+            UpgradeRestarts::Idle,
+            Different,
+            &needed,
+            false
+        ));
+    }
+
+    #[test]
+    fn idle_restarts_only_when_every_client_has_been_idle_long_enough() {
+        let idle_for = std::time::Duration::from_secs(30 * 60);
+        // every client quiet past the span
+        assert!(clients_idle_for(&[Some(1800), Some(4000)], idle_for));
+        // one person typed within it
+        assert!(!clients_idle_for(&[Some(1800), Some(60)], idle_for));
+        // a server from before the field answers nothing: never idle
+        assert!(!clients_idle_for(&[None], idle_for));
+        assert!(!clients_idle_for(&[Some(4000), None], idle_for));
+        // no client is the clientless gate's case
+        assert!(!clients_idle_for(&[], idle_for));
+    }
+
+    #[test]
+    fn a_restart_marker_counts_only_while_fresh() {
+        assert!(restart_marker_is_live("1000\n", 1000));
+        assert!(restart_marker_is_live(
+            "1000",
+            1000 + RESTART_MARKER_TTL.as_secs()
+        ));
+        assert!(!restart_marker_is_live(
+            "1000",
+            1001 + RESTART_MARKER_TTL.as_secs()
+        ));
+        assert!(!restart_marker_is_live("", 1000));
+        assert!(!restart_marker_is_live("not a time", 1000));
     }
 
     /// The mark of the pin decides between a proven mismatch that needs a restart and one that
