@@ -547,6 +547,10 @@ pub(crate) struct Pty {
     /// terminal_id -> command line, set aside by `prefill_for_resurrected` until the layout that
     /// opens those panes has reached the screen
     pending_prefills: Vec<(u32, String)>,
+    /// fork: terminal_id -> the agent command `prefill_for_resurrected` typed into that pane. While
+    /// the screen reports the prefill still pending, serialization records the pane as this
+    /// command and not as the shell it runs, so a second restart before any input keeps it.
+    prefilled_runs: HashMap<u32, RunCommand>,
     /// Whether to work out which panes run a coding agent at all. `detect_agents`, default true.
     detect_agents: bool,
     pub pane_frame_agent_name: bool,
@@ -1448,6 +1452,7 @@ impl Pty {
             resurrect_command_hints,
             resurrect_mode: resurrect_commands.unwrap_or(ResurrectCommands::All),
             pending_prefills: Vec::new(),
+            prefilled_runs: HashMap::new(),
             detect_agents: detect_agents.unwrap_or(DETECT_AGENTS_DEFAULT),
             pane_frame_agent_name: false,
             last_reported_pane_frame_agent_name: None,
@@ -2162,7 +2167,9 @@ impl Pty {
         };
         // an override reaches the screen batched with others, later, so there is no point at
         // which a prefill is known to arrive before its pane's bytes; the panes stay plain shells
-        self.pending_prefills.clear();
+        for (terminal_id, _) in self.pending_prefills.drain(..) {
+            self.prefilled_runs.remove(&terminal_id);
+        }
 
         let mut terminals_to_start = vec![];
 
@@ -2254,7 +2261,10 @@ impl Pty {
         if let Some((shell_run, prefill)) = self.prefill_for_resurrected(&run_instruction) {
             let spawned = self.apply_run_instruction(shell_run, default_shell)?;
             if let (Some(prefill), Some((terminal_id, ..))) = (prefill, spawned.as_ref()) {
-                self.pending_prefills.push((*terminal_id, prefill));
+                let command_line =
+                    command_line_for_prompt(&prefill.command.display().to_string(), &prefill.args);
+                self.pending_prefills.push((*terminal_id, command_line));
+                self.prefilled_runs.insert(*terminal_id, prefill);
             }
             return Ok(spawned);
         }
@@ -2503,7 +2513,7 @@ impl Pty {
     fn prefill_for_resurrected(
         &self,
         run_instruction: &Option<Run>,
-    ) -> Option<(Option<Run>, Option<String>)> {
+    ) -> Option<(Option<Run>, Option<RunCommand>)> {
         if self.resurrect_mode != ResurrectCommands::Prefill {
             return None;
         }
@@ -2516,9 +2526,10 @@ impl Pty {
         let program = command.command.display().to_string();
         let prefill =
             is_resurrectable_agent(&program, self.resurrect_command_hints.as_ref()).then(|| {
-                let args = builtin_resume_args(&program, &command.args)
+                let mut resume = RunCommand::new(command.command.clone());
+                resume.args = builtin_resume_args(&program, &command.args)
                     .unwrap_or_else(|| command.args.clone());
-                command_line_for_prompt(&program, &args)
+                resume
             });
         Some((command.cwd.clone().map(Run::Cwd), prefill))
     }
@@ -2612,6 +2623,7 @@ impl Pty {
                 self.terminal_foreground_cmds.remove(&id);
                 self.terminals_with_shell_cwd.remove(&id);
                 self.resurrect_commands.remove(&id);
+                self.prefilled_runs.remove(&id);
                 self.origin_pane_ids.remove(&id);
                 self.command_terminal_ids.remove(&id);
                 self.bus
@@ -2868,6 +2880,9 @@ impl Pty {
         session_layout_metadata.update_default_editor(&self.default_editor);
         session_layout_metadata.detect_editor_panes();
         self.apply_resurrect_command_hints(session_layout_metadata, &panes);
+        // fork: a restored pane whose resume line is still waiting at its prompt is recorded as
+        // that agent command, not as the idle shell it runs
+        session_layout_metadata.record_pending_prefills(&self.prefilled_runs);
         // fork: an explicit `set-resurrect-command` wins over the fork's hints, agent pinning and
         // `resurrect_commands` mode, so it is written again after them
         if !explicit_overrides.is_empty() {

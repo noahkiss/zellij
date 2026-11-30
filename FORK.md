@@ -4182,10 +4182,19 @@ still a working shell.
 No pane is held, so none of this goes near the held-pane path, and Enter runs the line the way any
 typed command runs. The screen builds the pane from a layout that names the shell, not the
 command, so the pane is not titled or listed as running something it is not. A non-agent command
-in an older snapshot comes back as a shell with nothing typed. A pane whose line is never run is
-recorded as a shell at the next serialization, the same cost the ESC on a held pane paid. A
-layout override (`override-layout`) reaches the screen batched with other work, so it types
-nothing.
+in an older snapshot comes back as a shell with nothing typed. A layout override
+(`override-layout`) reaches the screen batched with other work, so it types nothing.
+
+**A line nobody has run yet is serialized as its agent.** A prefilled pane runs a shell, so the
+next serialization used to record it as a plain shell: a second restart before anyone touched the
+pane typed nothing, and the resume was lost. The pty thread now keeps the command it handed the
+screen for each prefilled pane. The screen marks a pane's layout entry pending while it holds that
+pane's line: waiting for the line editor, or typed and untouched. While the mark is set, the pane
+is recorded as that command, whatever discovery found in it, so any number of back-to-back restarts
+carry it through. The mark clears with `prefilled_command`, at the first input or `OSC 133;C`, and
+the pane is then recorded as whatever it runs. A line still waiting for a line editor that never
+turns bracketed paste on stops counting at the first input as well. An explicit
+`set-resurrect-command` still wins. Nothing crosses the plugin API or the client/server contract.
 
 **`list-panes --json` names the line while it waits.** `restored_from` marks every restored pane,
 so a consumer could not tell a prefilled shell from any other. `prefilled_command` can: it holds

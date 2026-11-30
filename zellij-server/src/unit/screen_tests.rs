@@ -24665,6 +24665,85 @@ pub fn any_input_to_the_pane_clears_its_prefilled_command() {
     );
 }
 
+/// Two restored panes, a prefill pending on pane 0, and `steps` sent after it. Returns whether
+/// the layout the screen hands over for serialization marks panes 0 and 1 prefill-pending.
+fn prefill_pending_in_layout_after(steps: Vec<ScreenInstruction>) -> (Option<bool>, Option<bool>) {
+    let size = Size { cols: 80, rows: 10 };
+    let mut mock_screen = MockScreen::new(size);
+    let pty_writer_receiver = mock_screen.pty_writer_receiver.take().unwrap();
+    let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
+    let screen_thread = mock_screen.run(Some(two_pane_layout()), vec![]);
+    let received_pty_instructions = Arc::new(Mutex::new(vec![]));
+    let pty_writer_thread = log_actions_in_thread!(
+        received_pty_instructions,
+        PtyWriteInstruction::Exit,
+        pty_writer_receiver
+    );
+    let received_plugin_instructions = Arc::new(Mutex::new(vec![]));
+    let plugin_thread = log_actions_in_thread!(
+        received_plugin_instructions,
+        PluginInstruction::Exit,
+        plugin_receiver
+    );
+    let _ = mock_screen.to_screen.send(ScreenInstruction::PrefillPane(
+        0,
+        "claude --resume abc".to_owned(),
+    ));
+    for step in steps {
+        let _ = mock_screen.to_screen.send(step);
+    }
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::DumpLayout(None, 1, None));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    mock_screen.teardown(vec![pty_writer_thread, plugin_thread, screen_thread]);
+    let received_plugin_instructions = received_plugin_instructions.lock().unwrap();
+    let layout = received_plugin_instructions
+        .iter()
+        .find_map(|instruction| match instruction {
+            PluginInstruction::DumpLayout(layout, ..) => Some(layout),
+            _ => None,
+        })
+        .expect("the screen hands over the layout to serialize");
+    (
+        layout.terminal_prefill_pending(0),
+        layout.terminal_prefill_pending(1),
+    )
+}
+
+/// A resume line is pending for serialization from the moment the screen holds it - before the
+/// line editor is up and once it is typed - until input reaches its pane. Only its own pane.
+#[test]
+pub fn a_prefill_is_pending_for_serialization_until_input_reaches_its_pane() {
+    assert_eq!(
+        prefill_pending_in_layout_after(vec![]),
+        (Some(true), Some(false)),
+        "held while the shell is still starting"
+    );
+    assert_eq!(
+        prefill_pending_in_layout_after(vec![line_editor_ready(0)]),
+        (Some(true), Some(false)),
+        "typed at the prompt and untouched"
+    );
+    assert_eq!(
+        prefill_pending_in_layout_after(vec![
+            line_editor_ready(0),
+            ScreenInstruction::WriteToPaneId(b"x".to_vec(), PaneId::Terminal(0), None),
+        ]),
+        (Some(false), Some(false)),
+        "consumed by input"
+    );
+    assert_eq!(
+        prefill_pending_in_layout_after(vec![ScreenInstruction::WriteToPaneId(
+            b"x".to_vec(),
+            PaneId::Terminal(0),
+            None
+        )]),
+        (Some(false), Some(false)),
+        "input before the line editor is up drops the untyped line too"
+    );
+}
+
 // fork addition: `reopen-pane`
 
 fn reopen_list_panes(mock_screen: &MockScreen) -> ListPanesResponse {

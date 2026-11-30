@@ -409,6 +409,14 @@ impl SessionLayoutMetadata {
             .find(|pane| pane.id == PaneId::Terminal(terminal_id))
             .and_then(|pane| pane.run.as_ref())
     }
+    #[cfg(test)]
+    pub fn terminal_prefill_pending(&self, terminal_id: u32) -> Option<bool> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.tiled_panes.iter().chain(tab.floating_panes.iter()))
+            .find(|pane| pane.id == PaneId::Terminal(terminal_id))
+            .map(|pane| pane.prefill_pending)
+    }
     /// Whether any terminal pane runs a harness this build knows: claude, codex, opencode, pi or
     /// agy.
     pub fn runs_a_known_agent(&self) -> bool {
@@ -851,6 +859,34 @@ impl SessionLayoutMetadata {
             }
         }
     }
+    /// fork: records every pane whose prefilled resume line is still pending as the command that
+    /// line types, in place of the idle shell the pane runs. `prefilled_runs` maps a terminal id to
+    /// that command. Once input reaches the pane the screen stops reporting it pending, and the
+    /// pane is recorded as whatever it runs, like any other.
+    ///
+    /// Without this a pane restored by `resurrect_commands "prefill"` and serialized again before
+    /// anyone touches it is recorded as a plain shell, and the next restore types nothing.
+    pub fn record_pending_prefills(&mut self, prefilled_runs: &HashMap<u32, RunCommand>) {
+        for tab in self.tabs.iter_mut() {
+            for pane in tab
+                .tiled_panes
+                .iter_mut()
+                .chain(tab.floating_panes.iter_mut())
+            {
+                let PaneId::Terminal(terminal_id) = pane.id else {
+                    continue;
+                };
+                // whatever discovery found in the pane, nobody started it: no input has reached
+                // the pane since its shell came up
+                if !pane.prefill_pending {
+                    continue;
+                }
+                if let Some(run_command) = prefilled_runs.get(&terminal_id) {
+                    pane.run = Some(Run::Command(run_command.clone()));
+                }
+            }
+        }
+    }
     pub fn update_plugin_aliases_in_default_layout(&mut self, plugin_aliases: &PluginAliases) {
         self.default_layout
             .populate_plugin_aliases_in_layout(&plugin_aliases);
@@ -999,6 +1035,9 @@ pub struct PaneLayoutMetadata {
     pane_uuid: Option<String>,
     /// This pane's handle, so a pane restored from the serialized layout comes back at it.
     pane_handle: Option<String>,
+    /// fork: the screen holds a resume line for this pane that no input has consumed yet. See
+    /// `SessionLayoutMetadata::record_pending_prefills`.
+    prefill_pending: bool,
 }
 
 impl PaneLayoutMetadata {
@@ -1035,7 +1074,12 @@ impl PaneLayoutMetadata {
             ignore_output: false,
             pane_uuid,
             pane_handle,
+            prefill_pending: false,
         }
+    }
+    pub fn with_prefill_pending(mut self, prefill_pending: bool) -> Self {
+        self.prefill_pending = prefill_pending;
+        self
     }
     pub fn with_stack_orientation(
         mut self,
@@ -1078,6 +1122,8 @@ impl PaneLayoutMetadata {
             stack_orientation,
             pane_uuid,
             pane_handle,
+            // not serialized itself: `record_pending_prefills` turns it into `run`
+            prefill_pending: _,
         } = self;
         id.hash(hasher);
         format!("{:?}", border_style).hash(hasher);

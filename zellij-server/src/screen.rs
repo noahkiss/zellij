@@ -12329,6 +12329,19 @@ impl Screen {
         }
         Ok(())
     }
+    /// fork: whether this pane still holds the resume line a `resurrect_commands "prefill"`
+    /// restore gave it: typed and untouched, or not yet typed because its line editor is not up
+    /// and nothing has been typed there either.
+    fn prefill_is_pending(&self, pane_id: PaneId, pane: &dyn Pane) -> bool {
+        match pane_id {
+            PaneId::Terminal(terminal_id) => {
+                pane.prefilled_command().is_some()
+                    || (self.pending_prefills.contains_key(&terminal_id)
+                        && !pane.input_since_prompt())
+            },
+            PaneId::Plugin(_) => false,
+        }
+    }
     fn get_layout_metadata(
         &self,
         default_shell: Option<PathBuf>,
@@ -12460,6 +12473,7 @@ impl Screen {
                         self.attention.pane_is_muted(&pane_id.into()),
                         self.attention.pane_ignores_output(&pane_id.into()),
                     )
+                    .with_prefill_pending(self.prefill_is_pending(pane_id, p.as_ref()))
                 })
                 .collect();
             let floating_panes: Vec<PaneLayoutMetadata> = tab
@@ -12511,6 +12525,7 @@ impl Screen {
                         self.attention.pane_is_muted(&pane_id.into()),
                         self.attention.pane_ignores_output(&pane_id.into()),
                     )
+                    .with_prefill_pending(self.prefill_is_pending(pane_id, p.as_ref()))
                 })
                 .collect();
             session_layout_metadata.add_tab(

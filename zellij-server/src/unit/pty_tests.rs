@@ -1491,19 +1491,111 @@ fn a_prefill_types_only_the_bare_resume_of_an_old_snapshot() {
         "/usr/local/bin/claude",
         &["--model", "opus", "Read X and do it.", "--resume", "old-id"],
     );
+    let line = |resume: &RunCommand| {
+        zellij_utils::resurrect_command_hints::command_line_for_prompt(
+            &resume.command.display().to_string(),
+            &resume.args,
+        )
+    };
+    let (shell, resume) = pty.prefill_for_resurrected(&old).unwrap();
+    assert_eq!(shell, Some(Run::Cwd(PathBuf::from("/work"))));
     assert_eq!(
-        pty.prefill_for_resurrected(&old),
-        Some((
-            Some(Run::Cwd(PathBuf::from("/work"))),
-            Some("/usr/local/bin/claude --resume old-id".to_owned())
-        ))
+        resume.as_ref().map(line),
+        Some("/usr/local/bin/claude --resume old-id".to_owned())
     );
     let hinted = resurrected("aider", &["--model", "opus", "--restore-chat-history"]);
     assert_eq!(
         pty.prefill_for_resurrected(&hinted)
-            .and_then(|(_, line)| line),
+            .and_then(|(_, resume)| resume)
+            .as_ref()
+            .map(line),
         Some("aider --model opus --restore-chat-history".to_owned())
     );
+}
+
+/// The idle shell a prefill restore opens, with its resume line still pending at the prompt.
+fn shell_pane_with_prefill(terminal_id: u32, pending: bool) -> SessionLayoutMetadata {
+    let mut meta = SessionLayoutMetadata::default();
+    meta.add_tab(
+        "tab1".to_owned(),
+        true,
+        false,
+        vec![pane_running(terminal_id, None).with_prefill_pending(pending)],
+        vec![],
+    );
+    meta
+}
+
+/// A prefill restore that pty opened: the pane runs a shell, and the screen holds the resume.
+fn pty_with_a_prefilled_pane(terminal_id: u32, child_pid: u32) -> Pty {
+    let mock = MockOsApi::new();
+    mock.set_foreground_cmd(child_pid, vec!["/bin/zsh".into()]);
+    mock.set_cwd(child_pid, PathBuf::from("/work/api"));
+    let (mut pty, _rx) = make_pty_with_plugin_receiver(mock);
+    pty.resurrect_mode = ResurrectCommands::Prefill;
+    set_active_terminal(&mut pty, terminal_id, child_pid);
+    let mut resume = RunCommand::new(PathBuf::from("claude"));
+    resume.args = vec!["--resume".to_owned(), "abc-123".to_owned()];
+    pty.prefilled_runs.insert(terminal_id, resume);
+    pty
+}
+
+/// A restored pane serialized again before anyone touched it is recorded as the agent its
+/// pending resume line names, not as the shell it runs - so a second restart types it again.
+#[test]
+fn a_pending_prefill_is_recorded_as_its_agent_command() {
+    let mut pty = pty_with_a_prefilled_pane(1, 100);
+    let mut meta = shell_pane_with_prefill(1, true);
+
+    pty.populate_session_layout_metadata(&mut meta);
+
+    assert_eq!(
+        meta.terminal_run(1),
+        run_command("claude", vec!["--resume", "abc-123"]).as_ref()
+    );
+    let manifest: session_serialization::GlobalLayoutManifest = meta.into();
+    let (kdl, _) = session_serialization::serialize_session_layout(manifest).unwrap();
+    assert!(
+        kdl.contains("command=\"claude\"") && kdl.contains("\"--resume\" \"abc-123\""),
+        "the snapshot names the agent: {}",
+        kdl
+    );
+}
+
+/// Once input reaches the pane the screen no longer reports its prefill pending, and the pane is
+/// recorded as what it runs: here the idle shell.
+#[test]
+fn a_consumed_prefill_is_recorded_as_what_the_pane_runs() {
+    let mut pty = pty_with_a_prefilled_pane(1, 100);
+    let mut meta = shell_pane_with_prefill(1, false);
+
+    pty.populate_session_layout_metadata(&mut meta);
+
+    assert_eq!(meta.terminal_run(1), None);
+}
+
+/// An explicit `set-resurrect-command` still wins over a pending prefill.
+#[test]
+fn an_explicit_resurrect_command_wins_over_a_pending_prefill() {
+    let mut pty = pty_with_a_prefilled_pane(1, 100);
+    pty.set_resurrect_command(1, Some(resurrect_command("opencode", vec![], None)))
+        .unwrap();
+    let mut meta = shell_pane_with_prefill(1, true);
+
+    pty.populate_session_layout_metadata(&mut meta);
+
+    assert_eq!(
+        meta.terminal_run(1),
+        run_command("opencode", vec![]).as_ref()
+    );
+}
+
+/// A closed pane forgets the command it was prefilled with.
+#[test]
+fn closing_a_pane_forgets_its_prefilled_run() {
+    let mut pty = pty_with_a_prefilled_pane(1, 100);
+    pty.close_pane(PaneId::Terminal(1)).unwrap();
+    assert!(!pty.prefilled_runs.contains_key(&1));
 }
 
 #[test]
