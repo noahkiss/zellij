@@ -139,6 +139,10 @@ pub const CAPABILITIES: &[&str] = &[
     // session restart relaunches the agents it restores; --resume-agents, --no-resume-agents,
     // --quit-agents, session_service { restart_resume_agents }, kept launch flags on resume lines
     "restart-resume-agents",
+    // session_service { upgrade_restarts "idle" }: the watchdog restarts a session with clients
+    // attached once nobody has pressed a key for a while; idle_s on list-clients --json; a client
+    // a restart sends away reattaches
+    "upgrade-restarts-idle",
 ];
 
 /// The version, split into the parts that can actually be compared.

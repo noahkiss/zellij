@@ -4829,7 +4829,8 @@ build", which is the question a script asks.
 
 * `restart_needed` — whether moving the session onto the build running the command needs a
   restart. It is the decision `session restart --dry-run` prints: `false` when the session already
-  runs this build, or runs a version this build declares the same server as. Anything not known
+  runs this build, runs this build's own version, or runs a version this build declares the same
+  server as. Anything not known
   reads `true`.
 * `restart_reason` — why, in the words of the dry-run's `restart` line.
 
@@ -6389,6 +6390,7 @@ print a `restart` line from it and the running server's version (the one `ls --j
 |---|---|
 | this build | `not needed - the session already runs this build` |
 | version unknown | `needed` |
+| this build's own version, from another build of it (a reinstall, a promoted candidate) | `not needed` |
 | a version in `same_server_as` | `not needed` |
 | any other version | `needed` |
 | `declared_for` is not this build's version | `needed`: the statement belongs to another release |
@@ -6409,6 +6411,7 @@ Capability: `session-restart-when-idle`.
 ```kdl
 session_service {
     upgrade_restarts "clientless"   // the default
+    upgrade_restarts "idle"         // also with clients attached, once nobody has typed for 30 min
     upgrade_restarts "never"        // leave every session on its build until someone restarts it
     upgrade_restart_clientless_for "15m"   // wait until nobody has been attached this long
 }
@@ -6446,18 +6449,38 @@ gate, in order:
 | the server is PROVEN another build than the pin (`compare_builds` says `Different`) | nothing; "cannot tell" never restarts |
 | the pin's own `SERVER_UNCHANGED` does not declare the server's stamped version the same server (the `restart_needed` of `ls --json`); a version that is not known reads as needed | nothing |
 | no restart was tried for this pin build yet (`<state-dir>/upgrade-restarted/<session>`) | nothing |
-| the server answers that 0 clients are attached (`ListClients`, asked live) | asked again next tick |
-| the session has been clientless for `upgrade_restart_clientless_for` (`<state-dir>/clientless-since/<session>`) | asked again next tick |
+| the server answers that 0 clients are attached (`ListClients`, asked live); under `"idle"`, or every attached client's `idle_s` is 30 minutes or more | asked again next tick |
+| the session has been clientless for `upgrade_restart_clientless_for` (`<state-dir>/clientless-since/<session>`); not asked on the idle path | asked again next tick |
 | the server answers, and no agent is working by the teardown guard's rule | asked again next tick |
 | no Claude agent's own record (`~/.claude/sessions/<pid>.json`) says `busy`, or `shell` with a background shell that is not a stale poller | asked again next tick |
 | no pane runs a command that has not exited: a command pane neither exited nor held, or a shell whose OSC 133 marks or foreground tracker say `running` (agents are left to the rows above) | asked again next tick; the reason is printed once per change (`<state-dir>/upgrade-waiting/<session>`) |
 | the pin passes the restart pre-flight (`--version`, `setup --check`) | a warning, once per pin build |
-| still 0 clients, and still no command running, after the pre-flight | asked again next tick |
+| still 0 clients (on the idle path, still every client idle), and still no command running, after the pre-flight | asked again next tick |
 
-- **A session with a client attached is never restarted.** A teardown kills every pane, and a
-  person at a terminal loses whatever was in it, with no warning and no way to say no. The client
-  count is asked of the server, not read from the metadata it last wrote. A session that does not
-  answer is not restarted: nobody typed this restart.
+- **A session with a client attached is never restarted, unless `upgrade_restarts "idle"`.** A
+  teardown kills every pane, and a person at a terminal loses whatever was in it, with no warning
+  and no way to say no. The client count is asked of the server, not read from the metadata it
+  last wrote. A session that does not answer is not restarted: nobody typed this restart.
+- **`upgrade_restarts "idle"` restarts a session a person left attached.** From nkmk.52. A
+  terminal left attached overnight kept its session on the old build until someone restarted it.
+  Under `"idle"`, a session with clients attached is restarted once every client's person has gone
+  30 minutes (`UPGRADE_RESTART_IDLE_FOR`) without a key, a click or a scroll, and every other row
+  of the gate holds: no agent working (a turn, a prompt waiting for an answer, a background shell
+  or subagent), no command running. `list-clients --json` reports each client's `idle_s`: seconds
+  since its person's last key, click or scroll, or, for a client with none, since the server first
+  counted it. The server keeps no count across a restart. A server from before nkmk.52 reports no
+  `idle_s`, and a client with none is never idle, so the idle path never restarts a session whose
+  server is older than nkmk.52: the move onto nkmk.52 itself still waits for no client. The
+  clientless dwell is not asked on this path; the 30 minutes stand in for it. The span is fixed.
+  An older build reads `"idle"` as an unknown value, warns, and keeps `"clientless"`; see
+  `docs/config-compatibility.md`.
+- **A client a restart sends away reattaches.** `session restart` and the upgrade restart write
+  `<socket-dir>/.<session>.restarting` (epoch seconds) before the teardown and remove it once the
+  session is back, or the restart failed. A client the teardown exits finds the marker, waits for
+  it to go (up to 3 minutes, `RESTART_MARKER_TTL`), and reconnects to the session if it is up, as a
+  session switch does. A client without this (an nkmk.51 or older client process) exits as
+  before, and so does a watching client (`zellij watch`), which a reconnect would turn into a
+  full attach. A `session down`, a `kill-session` and a quit write no marker, so their clients exit.
 - **`upgrade_restart_clientless_for` waits out a short detach.** An ssh drop or a detach during a
   long shell job can land on a `brew upgrade`, and the next tick would kill that job. With a span
   set, the restart waits until the session has had no client that long. The count starts at the
@@ -6524,7 +6547,17 @@ keeps `clientless`. No `Action`, protobuf tag or client/server message is added.
 is unknown and restarts at the first clientless tick; a build at or before nkmk.17 rejects the
 whole config.
 
-Capabilities: `session-upgrade-restarts`; `upgrade-restart-clientless-for` for the dwell.
+`"idle"` adds no message either: `idle_s` is a field of the CLI-only `ClientListEntry`, and the
+reattach reads a file beside the up lock.
+
+Files for `"idle"` and the reattach: `zellij-server/src/input_guard.rs` (`idle_secs`),
+`zellij-server/src/screen.rs` and `zellij-server/src/session_layout_metadata.rs` (`idle_s`),
+`zellij-utils/src/session_lifecycle.rs` (`clients_idle_for`, the restart marker),
+`zellij-client/src/lib.rs` (`reattach_after_a_restart`), `src/session_commands.rs` (the gate,
+`restart_in_place`).
+
+Capabilities: `session-upgrade-restarts`; `upgrade-restart-clientless-for` for the dwell;
+`upgrade-restarts-idle` for `"idle"`, `idle_s` and the reattach.
 
 ### A restart relaunches the agents it restores
 
@@ -6544,8 +6577,23 @@ zellij session restart --quit-agents       # ask each agent to exit first, so it
 From nkmk.51. A restart restored each agent pane with its resume line, typed at the prompt under
 `resurrect_commands "prefill"` or as a command pane waiting to run otherwise, and somebody pressed
 Enter in each pane. Now the restart presses it, in every pane whose line passes the rules below,
-and the watchdog's upgrade restart does the same. Only a restart does it: a crash respawn's
-`session up`, the watchdog's ordinary tick and an `attach` never relaunch anything.
+and the watchdog's upgrade restart does the same. From nkmk.52 a graceful shutdown does it too
+(below). A crash respawn's `session up`, the watchdog's ordinary tick and an `attach` never
+relaunch anything.
+
+**After a graceful shutdown.** A SIGTERM ends a server on a reboot, a logout and a unit stop. The
+server then writes the same request file, with the origin `shutdown`, before it serializes and
+exits. The next `session up` that creates the session takes the file before it starts the server,
+restores, and relaunches as a restart does, reporting to its own output and `restart.log`.
+`restart_resume_agents false` still wins: that `up` says the relaunch is off and leaves the agents
+prefilled. A crash (`kill -9`, an OOM kill) writes nothing, so the `up` after it relaunches nothing.
+`kill-session`, `delete-session` and `session down` write nothing either. Only the request's origin
+tells the two apart: an `up` never takes a restart's own request, and a server that starts while a
+`shutdown` request is still in place (an `attach --create` came first) discards it, so a later
+crash cannot relaunch from it. A `shutdown` request stays good for 7 days, since a machine can stay
+off for a weekend; `up --fresh` restores no agent and leaves the request for its server to discard.
+The pane list is asked of the screen at the signal, while agents the same signal reached are most
+likely still listed; an agent pane that exited first is not in the request and stays prefilled.
 
 **How.** Before the teardown, the restart lists the session's agent panes (a running agent, a
 resume line still prefilled, an agent pane still waiting to run) and writes them to a request
@@ -6616,8 +6664,10 @@ file that does not parse drops nothing.
 Files: `zellij-utils/src/agent_detect.rs` (the harness rows: id shape, kept flags, config default,
 headless words, quit command), `zellij-utils/src/agent_relaunch.rs` (the rules),
 `zellij-utils/src/resurrect_command_hints.rs` and `zellij-server/src/session_layout_metadata.rs`
-(kept flags at serialization), `src/session_relaunch.rs` (the request, the slots, the relaunch and
-`--quit-agents`), `src/session_commands.rs` (where a restart calls them). Capability:
+(kept flags at serialization), `zellij-utils/src/relaunch_request.rs` (the request file, written
+by the command line and by the server), `zellij-server/src/lib.rs` (the SIGTERM request),
+`src/session_relaunch.rs` (the slots, the relaunch and `--quit-agents`), `src/session_commands.rs`
+(where a restart and an `up` call them). Capability:
 `restart-resume-agents`.
 
 ### A pin the launcher does not run is inert everywhere, not only in the message

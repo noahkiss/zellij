@@ -4360,6 +4360,12 @@ pub fn start_server_impl(
     // is the test harness's. The stamp sits in the session-info folder, named by the session id.
     if install_panic_hook {
         zellij_utils::sessions::write_server_version_stamp(&session_id);
+        // fork addition: a relaunch request a graceful shutdown left is for the `up` that takes it
+        // before it starts this server. Still here, it belongs to a shutdown that something else
+        // came back from, and must not relaunch the agents after a later crash.
+        if let Ok(name) = envs::get_session_name() {
+            zellij_utils::relaunch_request::discard_shutdown_request(&name);
+        }
     }
 
     let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
@@ -4370,6 +4376,10 @@ pub fn start_server_impl(
     // point can serve a client, and a connection accepted anyway is worse than one refused -- see
     // the accept loop for what it costs.
     let shutting_down = Arc::new(AtomicBool::new(false));
+    // fork addition: set by the SIGTERM listener before it asks for `KillSession`, so the
+    // shutdown can tell a graceful stop (relaunch the agents on the next `up`) from a
+    // `kill-session` or a `session down` (relaunch nothing).
+    let terminated_by_signal = Arc::new(AtomicBool::new(false));
 
     if install_panic_hook {
         std::panic::set_hook({
@@ -4394,12 +4404,14 @@ pub fn start_server_impl(
     #[cfg(unix)]
     if install_panic_hook {
         let to_server = to_server.clone();
+        let terminated_by_signal = terminated_by_signal.clone();
         let _ = thread::Builder::new()
             .name("signal_listener".to_string())
             .spawn(move || {
                 match signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM]) {
                     Ok(mut signals) => {
                         if signals.forever().next().is_some() {
+                            terminated_by_signal.store(true, Ordering::SeqCst);
                             let _ = to_server.send(ServerInstruction::KillSession);
                         }
                     },
@@ -5230,6 +5242,12 @@ pub fn start_server_impl(
                 remove_client!(client_id, os_input, session_state, session_data);
             },
             ServerInstruction::KillSession => {
+                // fork addition: a SIGTERM is a graceful stop, and the agents it ends are
+                // relaunched by the `up` that brings the session back. Asked first, while the
+                // agents the signal also reached are most likely still listed as agents.
+                if terminated_by_signal.load(Ordering::SeqCst) {
+                    write_shutdown_relaunch_request(&session_data);
+                }
                 // the archive is cut on the way out below; serialize once more first, so what it
                 // captures is the shape the session had when it was killed rather than one up to a
                 // whole serialization interval old
@@ -6223,6 +6241,45 @@ fn delete_unused_session_after_exit(session_id: &str, session_name: &str) {
 ///
 /// Best effort: a session that is already tearing down, or that has serialization turned off, just
 /// leaves whatever the periodic serializer last wrote.
+/// fork addition: on a SIGTERM, write the relaunch request for the agent panes the session holds,
+/// so the `up` that restores it relaunches them. The pane list is the one `list-panes --json`
+/// answers with, asked of the screen thread under a short timeout: a shutdown must not hang on it.
+fn write_shutdown_relaunch_request(session_data: &Arc<RwLock<Option<SessionMetaData>>>) {
+    const PANE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let Ok(name) = envs::get_session_name() else {
+        return;
+    };
+    let (response_tx, response_rx) = crossbeam::channel::bounded(1);
+    {
+        let session_data = session_data.read().unwrap();
+        let Some(session_data) = session_data.as_ref() else {
+            return;
+        };
+        if session_data
+            .senders
+            .send_to_screen(ScreenInstruction::ListPanes {
+                show_all: false,
+                response_channel: response_tx,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+    let Ok(panes) = response_rx.recv_timeout(PANE_LIST_TIMEOUT) else {
+        log::warn!("Timed out listing the panes for the relaunch request");
+        return;
+    };
+    match zellij_utils::relaunch_request::write_shutdown_request(&name, &panes) {
+        Ok(0) => {},
+        Ok(count) => log::info!(
+            "SIGTERM: {} agent pane(s) to relaunch when the session comes back",
+            count
+        ),
+        Err(e) => log::error!("Failed to write the relaunch request: {}", e),
+    }
+}
+
 fn serialize_session_before_exit(session_data: &Arc<RwLock<Option<SessionMetaData>>>) {
     const FINAL_SERIALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();

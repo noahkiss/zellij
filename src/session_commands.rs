@@ -2423,13 +2423,18 @@ fn restart_onto_the_pin(
             let _ = std::fs::remove_file(&since_stamp);
         }
     }
-    if !upgrade_restart_allowed(clients, Some(0)) {
+    // `upgrade_restarts "idle"`: clients attached, and every one's person away from the keys for
+    // `UPGRADE_RESTART_IDLE_FOR`. Its own span stands in for the clientless dwell.
+    let idle = mode == session_service::UpgradeRestarts::Idle
+        && clients.is_some_and(|clients| clients > 0)
+        && clients_idle(name);
+    if !idle && !upgrade_restart_allowed(clients, Some(0)) {
         return;
     }
     let since = std::fs::read_to_string(&since_stamp)
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok());
-    if !clientless_dwell_met(since, now_epoch_s(), clientless_for) {
+    if !idle && !clientless_dwell_met(since, now_epoch_s(), clientless_for) {
         return;
     }
     if !upgrade_restart_allowed(Some(0), working_agents(name)) {
@@ -2449,16 +2454,26 @@ fn restart_onto_the_pin(
         );
         return;
     }
-    // The pre-flight took a moment, and somebody may have attached, or a job started, in it.
-    if attached_clients(name) != Some(0) || !no_command_running(name) {
+    // The pre-flight took a moment, and somebody may have attached, typed, or started a job in it.
+    let still_quiet = if idle {
+        clients_idle(name)
+    } else {
+        attached_clients(name) == Some(0)
+    };
+    if !still_quiet || !no_command_running(name) {
         let _ = std::fs::remove_file(&stamp);
         return;
     }
     println!(
-        "upgrade: restarting '{}' onto the build pinned at {}: no client is attached, no agent \
-         is working and no command is running",
+        "upgrade: restarting '{}' onto the build pinned at {}: {}, no agent is working and no \
+         command is running",
         name,
-        pin.display()
+        pin.display(),
+        if idle {
+            "nobody attached has pressed a key for a while (the clients reattach)"
+        } else {
+            "no client is attached"
+        }
     );
     UPGRADE_RESTARTING.store(true, Ordering::SeqCst);
     let log_file = zellij_utils::consts::ZELLIJ_STATE_DIR.join("restart.log");
@@ -2544,6 +2559,21 @@ fn no_command_running(name: &str) -> bool {
 fn attached_clients(name: &str) -> Option<usize> {
     let os_input = zellij_client::os_input_output::get_cli_client_os_input().ok()?;
     zellij_client::cli_client::clients_attached(Box::new(os_input), name).ok()
+}
+
+/// fork addition: whether every client attached to `name` has gone without a key for
+/// `UPGRADE_RESTART_IDLE_FOR`. A session that does not answer, or a server that does not count,
+/// is not idle.
+fn clients_idle(name: &str) -> bool {
+    let Ok(os_input) = zellij_client::os_input_output::get_cli_client_os_input() else {
+        return false;
+    };
+    zellij_client::cli_client::clients_idle_secs(Box::new(os_input), name).is_ok_and(|idle| {
+        zellij_utils::session_lifecycle::clients_idle_for(
+            &idle,
+            session_service::UPGRADE_RESTART_IDLE_FOR,
+        )
+    })
 }
 
 /// How many agents in `name` are working, by the teardown guard's rule plus Claude Code's own
@@ -2795,7 +2825,7 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
     // Held for the rest of this function, which is what makes `up` idempotent under concurrency:
     // the check and the creation are one step, so a `restart` overlapping the watchdog's minute
     // tick waits here and then finds the session already up. See `session_lifecycle::lock_up`.
-    let _up_lock = lock_up(name);
+    let up_lock = lock_up(name);
 
     let facts = SessionFacts::collect(name);
     let healthy = facts.assert_up().is_ok();
@@ -2969,6 +2999,21 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
         PendingShape::Nothing => shape,
     };
 
+    // A graceful shutdown (a reboot, a logout, a unit stop) left the agents it ended to be
+    // relaunched. Taken before the server starts, because a server that starts with the request
+    // still in place discards it. A `--fresh` session restores no agent, so it leaves the request
+    // for that server to discard.
+    let shutdown_request = match shape {
+        UpShape::Fresh => None,
+        UpShape::Resume | UpShape::Snapshot(_) => {
+            crate::session_relaunch::take_shutdown_request(name)
+        },
+    };
+    let relaunch_wanted = zellij_utils::agent_relaunch::relaunch_wanted(
+        None,
+        session_service::configured_restart_resume_agents(configured_extras(opts).as_ref()),
+    );
+
     // Which shape this session is built from, decided once, here. `attach` resurrects from the
     // in-place cache by itself, so `Resume` only has work to do when that file is gone.
     let derived = match &shape {
@@ -3015,7 +3060,33 @@ fn up(name: &str, shape: UpShape, opts: &CliArgs) -> Result<(), ()> {
         (None, Some(id)) => println!("      restored from snapshot {}", id),
         (None, None) => {},
     }
+    if let Some(request) = shutdown_request {
+        relaunch_after_a_shutdown(name, request, up_lock, relaunch_wanted);
+    }
     Ok(())
+}
+
+/// The `up` that restored a session a graceful shutdown ended: relaunch the agents it ended, as a
+/// restart does, unless `session_service { restart_resume_agents false }` says not to. Run with
+/// the up lock given up: a relaunch takes a minute or more, and the watchdog's next tick and the
+/// operator's own commands must not wait behind it.
+fn relaunch_after_a_shutdown(
+    name: &str,
+    request: crate::session_relaunch::RelaunchRequest,
+    up_lock: Option<zellij_utils::session_lifecycle::UpLock>,
+    wanted: bool,
+) {
+    let log_file = zellij_utils::consts::ZELLIJ_STATE_DIR.join("restart.log");
+    if !wanted {
+        crate::session_relaunch::report_off(
+            name,
+            "session_service { restart_resume_agents false }",
+            Some(&log_file),
+        );
+        return;
+    }
+    drop(up_lock);
+    crate::session_relaunch::drive_request(name, request, Some(&log_file));
 }
 
 /// The context `up` creates a session with. The creating client asks for no startup card, the
@@ -3432,6 +3503,22 @@ fn down_then_up(name: &str, shape: UpShape, wait_timeout: u64, opts: &CliArgs) -
 
 /// [`down_then_up`], returning instead of exiting, for the watchdog's upgrade restart.
 fn restart_in_place(
+    name: &str,
+    shape: UpShape,
+    wait_timeout: u64,
+    opts: &CliArgs,
+) -> Result<(), ()> {
+    // fork addition: the clients the teardown sends away read this marker, wait for the session
+    // to come back, and reattach. Cleared on every way out, so a client never waits on a restart
+    // that has ended.
+    zellij_utils::session_lifecycle::write_restart_marker(name);
+    let restored = down_then_up_in_place(name, shape, wait_timeout, opts);
+    zellij_utils::session_lifecycle::clear_restart_marker(name);
+    restored
+}
+
+/// The body of [`restart_in_place`], inside its restart marker.
+fn down_then_up_in_place(
     name: &str,
     shape: UpShape,
     wait_timeout: u64,

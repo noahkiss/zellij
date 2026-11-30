@@ -49,6 +49,13 @@ The reverse is not true and is the trap: a shell alias, a service unit, or a scr
 **new subcommand** breaks immediately on any install that has not upgraded. Config is forgiving;
 the command surface is not. When a change spans both, land the config early and the callers last.
 
+**A new value can fall back to a different behaviour, not only to nothing.** `session_service {
+upgrade_restarts "idle" }` is such a value. A build that knows only `"clientless"` and `"never"`
+warns that `"idle"` is unknown and keeps the default, `"clientless"`. So a config that replaces a
+live `upgrade_restarts "never"` with `"idle"` turns the watchdog of every older pin back on, in
+clientless mode: such a pin restarts its clientless sessions onto an upgrade it would otherwise have
+left alone. Seed `"idle"` over `"never"` only once every pin parses it.
+
 Worth re-verifying rather than assuming if a future release changes config parsing — the check is
 two minutes: fetch the previous release's binary and run `setup --check` against the new config.
 

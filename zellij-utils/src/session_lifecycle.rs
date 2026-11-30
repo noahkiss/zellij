@@ -1538,6 +1538,16 @@ pub fn restart_need(
     let Some(running) = running else {
         return RestartNeed::Needed("the running server's version is not known".to_owned());
     };
+    // A reinstall of the same version: a package manager re-pouring one release, or a release
+    // promoted from its candidate's build. The version names one server, so a restart onto it
+    // changes nothing. Only while this build's own statement is current, so a version string that
+    // a forgotten bump left behind still reads as needed.
+    if running == ours && mark.declared_for == ours {
+        return RestartNeed::NotNeeded(format!(
+            "the server runs {}, this build's own version",
+            running
+        ));
+    }
     if mark.declared_for != ours {
         return RestartNeed::Needed(format!(
             "the server runs {} and this build ({}) does not say its server is unchanged",
@@ -1620,18 +1630,40 @@ mod restart_need_tests {
     }
 
     #[test]
-    fn the_same_build_needs_none_and_the_same_version_of_another_build_does() {
+    fn the_same_build_needs_none() {
         assert!(!needed(restart_need(
             "0.46.0-nkmk.2",
             &MARK,
             None,
             BuildMatch::Same
         )));
-        // a second build of one version is a different program until shown otherwise
+    }
+
+    #[test]
+    fn a_reinstall_of_this_version_needs_none() {
+        // a second build of this release's own version, as a reinstall or a promotion leaves
         let need = restart_need(
             "0.46.0-nkmk.2",
             &MARK,
             Some("0.46.0-nkmk.2"),
+            BuildMatch::Different,
+        );
+        assert!(!needed(need));
+        assert!(!needed(restart_need(
+            "0.46.0-nkmk.2",
+            &MARK,
+            Some("0.46.0-nkmk.2"),
+            BuildMatch::Unknown,
+        )));
+    }
+
+    #[test]
+    fn the_same_version_under_a_stale_mark_still_needs_one() {
+        // the release after MARK's forgot the const: its version string proves nothing
+        let need = restart_need(
+            "0.46.0-nkmk.3",
+            &MARK,
+            Some("0.46.0-nkmk.3"),
             BuildMatch::Different,
         );
         assert!(needed(need));
@@ -6257,7 +6289,7 @@ pub fn upgrade_restart_wanted(
     need: &RestartNeed,
     already_tried: bool,
 ) -> bool {
-    mode == crate::session_service::UpgradeRestarts::Clientless
+    mode != crate::session_service::UpgradeRestarts::Never
         && build == BuildMatch::Different
         && matches!(need, RestartNeed::Needed(_))
         && !already_tried
@@ -6277,6 +6309,59 @@ pub fn upgrade_restart_decided_now(saw_a_new_installed_build: bool, still_the_pi
 /// nobody typed here.
 pub fn upgrade_restart_allowed(clients: Option<usize>, busy_agents: Option<usize>) -> bool {
     clients == Some(0) && busy_agents == Some(0)
+}
+
+/// fork addition: the gate `upgrade_restarts "idle"` adds for a session with clients attached:
+/// every client answered how long its person has gone without a key, a click or a scroll, and each
+/// has gone `idle_for` or longer. A client that did not answer (`None`: a server from before the
+/// field) is not idle, so a session on an older server is never restarted with a client attached.
+/// No client at all is the clientless gate's business, not this one's.
+pub fn clients_idle_for(idle_s: &[Option<u64>], idle_for: std::time::Duration) -> bool {
+    !idle_s.is_empty()
+        && idle_s
+            .iter()
+            .all(|idle| idle.is_some_and(|idle| idle >= idle_for.as_secs()))
+}
+
+/// fork addition: the marker a restart leaves beside the up lock while it tears a session down and
+/// brings it back, so a client the teardown sends away knows to wait and reattach. Holds the
+/// epoch seconds it was written at.
+pub fn restart_marker_path(name: &str) -> PathBuf {
+    crate::consts::ZELLIJ_SOCK_DIR.join(format!(".{}.restarting", name))
+}
+
+/// How long a restart marker counts. A restart's teardown and restore take well under this; a
+/// marker older than it belongs to a restart that died.
+pub const RESTART_MARKER_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Write the restart marker for `name`. Best effort: without it, clients exit as before.
+pub fn write_restart_marker(name: &str) {
+    let path = restart_marker_path(name);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = std::fs::write(path, format!("{}\n", now));
+}
+
+pub fn clear_restart_marker(name: &str) {
+    let _ = std::fs::remove_file(restart_marker_path(name));
+}
+
+/// Whether a marker written at `written_s` (its contents) still counts at `now_s`.
+pub fn restart_marker_is_live(contents: &str, now_s: u64) -> bool {
+    contents
+        .trim()
+        .parse::<u64>()
+        .is_ok_and(|written| now_s.saturating_sub(written) <= RESTART_MARKER_TTL.as_secs())
+}
+
+/// Whether a restart of `name` is in progress now, by its marker.
+pub fn restart_in_progress(name: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    std::fs::read_to_string(restart_marker_path(name))
+        .is_ok_and(|contents| restart_marker_is_live(&contents, now))
 }
 
 /// fork addition: whether a session the watchdog first found clientless at `since_s` (seconds
@@ -6427,6 +6512,41 @@ mod upgrade_tests {
             &needed,
             false
         ));
+        assert!(upgrade_restart_wanted(
+            UpgradeRestarts::Idle,
+            Different,
+            &needed,
+            false
+        ));
+    }
+
+    #[test]
+    fn idle_restarts_only_when_every_client_has_been_idle_long_enough() {
+        let idle_for = std::time::Duration::from_secs(30 * 60);
+        // every client quiet past the span
+        assert!(clients_idle_for(&[Some(1800), Some(4000)], idle_for));
+        // one person typed within it
+        assert!(!clients_idle_for(&[Some(1800), Some(60)], idle_for));
+        // a server from before the field answers nothing: never idle
+        assert!(!clients_idle_for(&[None], idle_for));
+        assert!(!clients_idle_for(&[Some(4000), None], idle_for));
+        // no client is the clientless gate's case
+        assert!(!clients_idle_for(&[], idle_for));
+    }
+
+    #[test]
+    fn a_restart_marker_counts_only_while_fresh() {
+        assert!(restart_marker_is_live("1000\n", 1000));
+        assert!(restart_marker_is_live(
+            "1000",
+            1000 + RESTART_MARKER_TTL.as_secs()
+        ));
+        assert!(!restart_marker_is_live(
+            "1000",
+            1001 + RESTART_MARKER_TTL.as_secs()
+        ));
+        assert!(!restart_marker_is_live("", 1000));
+        assert!(!restart_marker_is_live("not a time", 1000));
     }
 
     /// The mark of the pin decides between a proven mismatch that needs a restart and one that
@@ -6476,9 +6596,10 @@ mod upgrade_tests {
             upgrade_restart_decided_now(saw_new, still_pin)
                 && upgrade_restart_wanted(on, BuildMatch::Different, &need, false)
         };
-        // the old build's own mark alone would restart: the stale-mark trap
+        // the old build's mark, read for the new build's version, says "needed": the stale-mark
+        // trap (read for its own version it says "not needed", a reinstall)
         assert!(matches!(
-            restart_need("0.46.0-nkmk.7", &OLD, running, BuildMatch::Different),
+            restart_need("0.46.0-nkmk.8", &OLD, running, BuildMatch::Different),
             RestartNeed::Needed(_)
         ));
         // tick 1, the old build, which just wrote the pin: no decision

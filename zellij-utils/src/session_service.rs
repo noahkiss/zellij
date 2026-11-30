@@ -1140,23 +1140,31 @@ pub struct SessionServiceOptions {
     pub unknown_entries: Vec<String>,
 }
 
-/// fork addition: `session_service { upgrade_restarts "clientless" | "never" }`.
+/// fork addition: `session_service { upgrade_restarts "clientless" | "idle" | "never" }`.
 ///
 /// After an upgrade refreshes the pin, the watchdog's `session up` restarts a session onto it
-/// only when no client is attached and no agent in it is working. `never` leaves every session on
-/// the build it started with until someone restarts it.
+/// only when no client is attached and no agent in it is working. `idle` also restarts a session
+/// with clients attached, once nobody has pressed a key in it for
+/// [`UPGRADE_RESTART_IDLE_FOR`]; the clients reattach. `never` leaves every session on the build
+/// it started with until someone restarts it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpgradeRestarts {
     #[default]
     Clientless,
+    Idle,
     Never,
 }
+
+/// fork addition: how long every attached client must have gone without a key, a click or a
+/// scroll before `upgrade_restarts "idle"` restarts a session with clients attached.
+pub const UPGRADE_RESTART_IDLE_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 impl UpgradeRestarts {
     /// The config value, or `None` for one this build does not know.
     pub fn from_config_value(value: &str) -> Option<Self> {
         match value {
             "clientless" => Some(UpgradeRestarts::Clientless),
+            "idle" => Some(UpgradeRestarts::Idle),
             "never" => Some(UpgradeRestarts::Never),
             _ => None,
         }
@@ -1165,6 +1173,7 @@ impl UpgradeRestarts {
     pub fn config_value(&self) -> &'static str {
         match self {
             UpgradeRestarts::Clientless => "clientless",
+            UpgradeRestarts::Idle => "idle",
             UpgradeRestarts::Never => "never",
         }
     }
