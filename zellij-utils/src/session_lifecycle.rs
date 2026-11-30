@@ -1538,6 +1538,16 @@ pub fn restart_need(
     let Some(running) = running else {
         return RestartNeed::Needed("the running server's version is not known".to_owned());
     };
+    // A reinstall of the same version: a package manager re-pouring one release, or a release
+    // promoted from its candidate's build. The version names one server, so a restart onto it
+    // changes nothing. Only while this build's own statement is current, so a version string that
+    // a forgotten bump left behind still reads as needed.
+    if running == ours && mark.declared_for == ours {
+        return RestartNeed::NotNeeded(format!(
+            "the server runs {}, this build's own version",
+            running
+        ));
+    }
     if mark.declared_for != ours {
         return RestartNeed::Needed(format!(
             "the server runs {} and this build ({}) does not say its server is unchanged",
@@ -1620,18 +1630,40 @@ mod restart_need_tests {
     }
 
     #[test]
-    fn the_same_build_needs_none_and_the_same_version_of_another_build_does() {
+    fn the_same_build_needs_none() {
         assert!(!needed(restart_need(
             "0.46.0-nkmk.2",
             &MARK,
             None,
             BuildMatch::Same
         )));
-        // a second build of one version is a different program until shown otherwise
+    }
+
+    #[test]
+    fn a_reinstall_of_this_version_needs_none() {
+        // a second build of this release's own version, as a reinstall or a promotion leaves
         let need = restart_need(
             "0.46.0-nkmk.2",
             &MARK,
             Some("0.46.0-nkmk.2"),
+            BuildMatch::Different,
+        );
+        assert!(!needed(need));
+        assert!(!needed(restart_need(
+            "0.46.0-nkmk.2",
+            &MARK,
+            Some("0.46.0-nkmk.2"),
+            BuildMatch::Unknown,
+        )));
+    }
+
+    #[test]
+    fn the_same_version_under_a_stale_mark_still_needs_one() {
+        // the release after MARK's forgot the const: its version string proves nothing
+        let need = restart_need(
+            "0.46.0-nkmk.3",
+            &MARK,
+            Some("0.46.0-nkmk.3"),
             BuildMatch::Different,
         );
         assert!(needed(need));
@@ -6476,9 +6508,10 @@ mod upgrade_tests {
             upgrade_restart_decided_now(saw_new, still_pin)
                 && upgrade_restart_wanted(on, BuildMatch::Different, &need, false)
         };
-        // the old build's own mark alone would restart: the stale-mark trap
+        // the old build's mark, read for the new build's version, says "needed": the stale-mark
+        // trap (read for its own version it says "not needed", a reinstall)
         assert!(matches!(
-            restart_need("0.46.0-nkmk.7", &OLD, running, BuildMatch::Different),
+            restart_need("0.46.0-nkmk.8", &OLD, running, BuildMatch::Different),
             RestartNeed::Needed(_)
         ));
         // tick 1, the old build, which just wrote the pin: no decision

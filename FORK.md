@@ -4788,7 +4788,8 @@ build", which is the question a script asks.
 
 * `restart_needed` — whether moving the session onto the build running the command needs a
   restart. It is the decision `session restart --dry-run` prints: `false` when the session already
-  runs this build, or runs a version this build declares the same server as. Anything not known
+  runs this build, runs this build's own version, or runs a version this build declares the same
+  server as. Anything not known
   reads `true`.
 * `restart_reason` — why, in the words of the dry-run's `restart` line.
 
@@ -6344,6 +6345,7 @@ print a `restart` line from it and the running server's version (the one `ls --j
 |---|---|
 | this build | `not needed - the session already runs this build` |
 | version unknown | `needed` |
+| this build's own version, from another build of it (a reinstall, a promoted candidate) | `not needed` |
 | a version in `same_server_as` | `not needed` |
 | any other version | `needed` |
 | `declared_for` is not this build's version | `needed`: the statement belongs to another release |
