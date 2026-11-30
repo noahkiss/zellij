@@ -328,6 +328,7 @@ mod tests {
             prefilled_command: None,
             queued_messages: 0,
             program_status: None,
+            last_agent: None,
         }
     }
 
