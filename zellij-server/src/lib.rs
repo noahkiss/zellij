@@ -8,6 +8,31 @@ mod os_input_output_windows;
 pub mod host_query;
 pub mod input_guard;
 pub mod os_input_output;
+pub mod agent_mail;
+pub mod attention;
+pub mod background_jobs;
+mod desktop_app;
+pub use desktop_app::{set_app_starter, AppStarter};
+mod bell_dwell;
+mod closed_panes;
+mod global_async_runtime;
+mod plugins;
+pub mod program_status;
+mod pty;
+mod pty_writer;
+mod resurrect_hints;
+mod route;
+mod screen;
+mod session_layout_metadata;
+pub mod session_link;
+mod session_previews;
+pub mod session_suggestions;
+mod session_warnings;
+mod socket_folder_watcher;
+mod terminal_bytes;
+pub mod terminal_progress;
+mod thread_bus;
+mod trzsz;
 mod ui;
 
 use background_jobs::{background_jobs_main, BackgroundJob};
@@ -1457,6 +1482,10 @@ impl SessionMetaData {
                     default_editor: new_config.options.scrollback_editor,
                     post_command_discovery_hook: new_config.options.post_command_discovery_hook,
                     pane_env: pane_env.clone(),
+                    resurrect_command_hints: new_config.options.resurrect_command_hints,
+                    resurrect_commands: new_config.options.resurrect_commands,
+                    detect_agents: new_config.options.detect_agents,
+                    pane_frame_agent_name: new_config.options.pane_frame_agent_name,
                 })
                 .unwrap();
         }
@@ -4086,6 +4115,12 @@ pub fn start_server_impl(
     // is the test harness's. The stamp sits in the session-info folder, named by the session id.
     if install_panic_hook {
         zellij_utils::sessions::write_server_version_stamp(&session_id);
+        // fork addition: a relaunch request a graceful shutdown left is for the `up` that takes it
+        // before it starts this server. Still here, it belongs to a shutdown that something else
+        // came back from, and must not relaunch the agents after a later crash.
+        if let Ok(name) = envs::get_session_name() {
+            zellij_utils::relaunch_request::discard_shutdown_request(&name);
+        }
     }
 
     let (to_server, server_receiver): ChannelWithContext<ServerInstruction> = channels::bounded(50);
@@ -4096,6 +4131,10 @@ pub fn start_server_impl(
     // point can serve a client, and a connection accepted anyway is worse than one refused -- see
     // the accept loop for what it costs.
     let shutting_down = Arc::new(AtomicBool::new(false));
+    // fork addition: set by the SIGTERM listener before it asks for `KillSession`, so the
+    // shutdown can tell a graceful stop (relaunch the agents on the next `up`) from a
+    // `kill-session` or a `session down` (relaunch nothing).
+    let terminated_by_signal = Arc::new(AtomicBool::new(false));
 
     if install_panic_hook {
         std::panic::set_hook({
@@ -4108,6 +4147,8 @@ pub fn start_server_impl(
     }
 
     let server_socket = ServerSocket::new(socket_path.clone());
+        let terminated_by_signal = terminated_by_signal.clone();
+                            terminated_by_signal.store(true, Ordering::SeqCst);
 
     let _ = thread::Builder::new()
         .name("server_listener".to_string())
@@ -4887,6 +4928,12 @@ pub fn start_server_impl(
                 remove_client!(client_id, os_input, session_state, session_data);
             },
             ServerInstruction::KillSession => {
+                // fork addition: a SIGTERM is a graceful stop, and the agents it ends are
+                // relaunched by the `up` that brings the session back. Asked first, while the
+                // agents the signal also reached are most likely still listed as agents.
+                if terminated_by_signal.load(Ordering::SeqCst) {
+                    write_shutdown_relaunch_request(&session_data);
+                }
                 let client_ids = session_state.read().unwrap().client_ids();
                 for client_id in client_ids {
                     let _ = os_input.send_to_client(
@@ -5842,6 +5889,74 @@ fn delete_unused_session_after_exit(session_id: &str, session_name: &str) {
     ));
 }
 
+/// fork addition: on a SIGTERM, write the relaunch request for the agent panes the session holds,
+/// so the `up` that restores it relaunches them. The pane list is the one `list-panes --json`
+/// answers with, asked of the screen thread under a short timeout: a shutdown must not hang on it.
+fn write_shutdown_relaunch_request(session_data: &Arc<RwLock<Option<SessionMetaData>>>) {
+    const PANE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let Ok(name) = envs::get_session_name() else {
+        return;
+    };
+    let (response_tx, response_rx) = crossbeam::channel::bounded(1);
+    {
+        let session_data = session_data.read().unwrap();
+        let Some(session_data) = session_data.as_ref() else {
+            return;
+        };
+        if session_data
+            .senders
+            .send_to_screen(ScreenInstruction::ListPanes {
+                show_all: false,
+                response_channel: response_tx,
+            })
+            .is_err()
+        {
+            return;
+        }
+    }
+    let Ok(panes) = response_rx.recv_timeout(PANE_LIST_TIMEOUT) else {
+        log::warn!("Timed out listing the panes for the relaunch request");
+        return;
+    };
+    match zellij_utils::relaunch_request::write_shutdown_request(&name, &panes) {
+        Ok(0) => {},
+        Ok(count) => log::info!(
+            "SIGTERM: {} agent pane(s) to relaunch when the session comes back",
+            count
+        ),
+        Err(e) => log::error!("Failed to write the relaunch request: {}", e),
+    }
+}
+
+/// The pty thread's bus.
+///
+/// It carries a sender to the pty thread itself: the reaper of a held pane's child runs on
+/// another thread and tells this one to forget the pid (`PtyInstruction::ChildProcessExited`).
+/// Upstream's bus had no such sender, so that message was dropped and a held pane kept its dead
+/// pid. Built here, not inline, so a test can build the bus a real server runs on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pty_thread_bus(
+    pty_receiver: channels::Receiver<(PtyInstruction, zellij_utils::errors::ErrorContext)>,
+    to_screen: &SenderWithContext<ScreenInstruction>,
+    to_pty: &SenderWithContext<PtyInstruction>,
+    to_plugin: &SenderWithContext<PluginInstruction>,
+    to_server: &SenderWithContext<ServerInstruction>,
+    to_pty_writer: &SenderWithContext<PtyWriteInstruction>,
+    to_background_jobs: &SenderWithContext<BackgroundJob>,
+    os_input: Box<dyn ServerOsApi>,
+) -> Bus<PtyInstruction> {
+    Bus::new(
+        vec![pty_receiver],
+        Some(to_screen),
+        Some(to_pty), // the held-pane reaper tells this thread to forget the pid
+        Some(to_plugin),
+        Some(to_server),
+        Some(to_pty_writer),
+        Some(to_background_jobs),
+        Some(os_input),
+    )
+}
+
 fn init_session(
     os_input: Box<dyn ServerOsApi>,
     to_server: SenderWithContext<ServerInstruction>,
@@ -5920,6 +6035,27 @@ fn init_session(
     let default_keybinds: SharedKeybinds = Arc::new(config.keybinds.to_keybinds_vec());
     let live_view_captures = crate::pane_mirror::SharedLiveViewCaptures::default();
     let input_guards = crate::input_guard::SharedInputGuards::default();
+        .spawn({
+            let layout = layout.clone();
+            let mut pty = Pty::new(
+                pty_thread_bus(
+                    pty_receiver,
+                    &to_screen_bounded,
+                    &to_pty,
+                    &to_plugin,
+                    &to_server,
+                    &to_pty_writer,
+                    &to_background_jobs,
+                    os_input.clone(),
+                ),
+                cli_assets.is_debug,
+                config_options.scrollback_editor.clone(),
+                config_options.post_command_discovery_hook.clone(),
+                applied_env.pane_env(),
+                config_options.resurrect_command_hints.clone(),
+                config_options.resurrect_commands,
+                config_options.detect_agents,
+            );
             move || pty_thread_main(pty, layout.clone(), session_id).fatal()
         })
         .unwrap();

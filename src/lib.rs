@@ -2,17 +2,10 @@ pub mod commands;
 mod double_click;
 #[cfg(target_os = "macos")]
 mod macos_app;
+mod session_relaunch;
 #[cfg(test)]
 mod tests;
 
-use zellij_utils::{
-    cli::{CliAction, CliArgs, Command, Sessions, TerminalArgs},
-    consts::{create_config_and_cache_folders, VERSION},
-    data::UnblockCondition,
-    distribution::set_distribution,
-    envs,
-    input::config::Config,
-    logging::*,
     setup::Setup,
     shared::web_server_base_url_from_config,
 };

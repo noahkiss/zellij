@@ -379,9 +379,17 @@ pub trait ServerOsApi: Send + Sync {
     fn get_all_cmds_by_ppid(&self, _post_hook: &Option<String>) -> HashMap<String, Vec<String>> {
         HashMap::new()
     }
-    /// For each `(terminal_id, shell_pid)` pane, return the foreground command running in its
-    /// controlling terminal, keyed by `terminal_id`.
-    fn get_foreground_cmds(
+        _post_hook: &Option<String>,
+    ) -> HashMap<u32, Vec<String>> {
+        HashMap::new()
+    }
+    /// The same question as [`Self::get_foreground_cmds`], for `(terminal_id, pid)` panes whose
+    /// own process is the pane's command rather than a shell - a command pane, or an editor.
+    ///
+    /// Such a process leads its own process group, so the terminal names it whenever it has not
+    /// handed the terminal to a job of its own. Its children are its helpers, not a job a user
+    /// started, so that case records the process's own argv instead of its newest child.
+    fn get_foreground_cmds_of_commands(
         &self,
         _panes: &[(u32, u32)],
         _post_hook: &Option<String>,
@@ -588,12 +596,11 @@ impl ServerOsApi for ServerOsInputOutput {
                 }
                 let cmd = process.cmd();
                 if !cmd.is_empty() {
-                    cmds.insert(
-                        pid,
-                        cmd.iter()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .collect(),
-                    );
+                    let argv = cmd
+                        .iter()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .collect();
+                    cmds.insert(pid, crate::resurrect_hints::caller_argv(pid, argv));
                 }
             }
         }
@@ -647,6 +654,25 @@ impl ServerOsApi for ServerOsInputOutput {
         let mut cmds = foreground_cmds_by_pid(&terminal_to_fg_pid, post_hook);
         cmds.extend(foreground_cmds_by_child(&panes_to_scan, post_hook));
         cmds
+    }
+
+    #[cfg(unix)]
+    fn get_foreground_cmds_of_commands(
+        &self,
+        panes: &[(u32, u32)],
+        post_hook: &Option<String>,
+    ) -> HashMap<u32, Vec<String>> {
+        let terminal_to_fg_pid: HashMap<u32, u32> = panes
+            .iter()
+            .map(|&(terminal_id, pid)| {
+                let fg_pid = match self.pty_backend.tcgetpgrp(terminal_id) {
+                    Some(fpgid) if fpgid > 0 => fpgid as u32,
+                    _ => pid,
+                };
+                (terminal_id, fg_pid)
+            })
+            .collect();
+        foreground_cmds_by_pid(&terminal_to_fg_pid, post_hook)
     }
 
     #[cfg(not(unix))]
@@ -797,6 +823,7 @@ fn foreground_cmds_by_pid(
         if command.is_empty() {
             continue;
         }
+        let command = crate::resurrect_hints::caller_argv(fg_pid, command);
         let command = apply_post_command_hook(command, post_hook);
         cmds.insert(terminal_id, command);
     }
@@ -856,6 +883,7 @@ fn foreground_cmds_by_child(
         if command.is_empty() {
             continue;
         }
+        let command = crate::resurrect_hints::caller_argv(child_pid, command);
         cmds.insert(terminal_id, apply_post_command_hook(command, post_hook));
     }
     cmds

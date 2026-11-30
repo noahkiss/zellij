@@ -1377,6 +1377,21 @@ tail -f /tmp/my-live-logfile | zellij pipe --name logs --plugin https://example.
     },
 }
 
+
+        /// Relaunch the agents the restart restores: press Enter on each pane whose resume line
+        /// names its session, two at a time. This is the default unless the config sets
+        /// `session_service { restart_resume_agents false }`
+        #[clap(long, conflicts_with("no_resume_agents"))]
+        resume_agents: bool,
+
+        /// Leave every restored agent pane as it comes back, prefilled or waiting to run
+        #[clap(long)]
+        no_resume_agents: bool,
+
+        /// Before the teardown, save the session's shape and ask each agent to exit, so its own
+        /// exit hooks run. The restart then restores the saved shape
+        #[clap(long, conflicts_with("fresh"))]
+        quit_agents: bool,
 /// The condition a `zellij action wait` blocks on.
 #[derive(ValueEnum, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]

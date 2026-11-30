@@ -1639,6 +1639,50 @@ fn last_reply_of(
     })
 }
 
+/// fork addition: the panes of one session, as `list-panes --json` answers: what `session
+/// restart` reads to find the agent panes it restored and to relaunch them.
+pub fn session_panes(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+) -> Result<Vec<PaneListEntry>, String> {
+    panes_of_session(make_os_input(), session_name)
+}
+
+/// fork addition: write `bytes` to one terminal pane of a session, exactly as `action write
+/// --pane-id` does: `session restart` presses Enter on a restored resume line with it.
+pub fn write_to_terminal_pane(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    terminal_id: u32,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    ask(
+        make_os_input(),
+        session_name,
+        Action::WriteToPaneId {
+            bytes,
+            pane_id: PaneId::Terminal(terminal_id),
+        },
+        "a pane of this session",
+    )
+    .map(|_| ())
+}
+
+/// fork addition: serialize the session's shape to its cache now, as `action save-session`
+/// does, and return once the server has written it.
+pub fn save_session_now(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+) -> Result<(), String> {
+    ask(
+        make_os_input(),
+        session_name,
+        Action::SaveSession,
+        "saving this session",
+    )
+    .map(|_| ())
+}
+
 /// How long a session event stream waits for its `hello` before calling the server too old. A
 /// server that predates the stream ignores the subscription it does not know, and says nothing.
 const SESSION_EVENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);

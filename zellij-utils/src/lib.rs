@@ -1,3 +1,5 @@
+pub mod agent_relaunch;
+pub mod attention;
 pub mod distribution;
 pub mod envs;
 pub mod errors;
@@ -21,12 +23,9 @@ pub mod pane_mirror;
 pub mod pipe_access;
 #[cfg(windows)]
 pub mod pipe_pairs;
+#[cfg(not(target_family = "wasm"))]
+pub mod relaunch_request;
 #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]
-pub mod remote_session_tokens;
-#[cfg(not(target_family = "wasm"))]
-pub mod session_index;
-#[cfg(not(target_family = "wasm"))]
-pub mod session_link;
 #[cfg(not(target_family = "wasm"))]
 pub mod sessions;
 #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]

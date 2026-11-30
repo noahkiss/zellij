@@ -96,6 +96,9 @@ pub const CAPABILITIES: &[&str] = &[
     "input-guard",
     // focus_wait_idle, focus_wait_max, action --now: an agent's focus change waits for a pause
     "focus-wait",
+    // session restart relaunches the agents it restores; --resume-agents, --no-resume-agents,
+    // --quit-agents, session_service { restart_resume_agents }, kept launch flags on resume lines
+    "restart-resume-agents",
 ];
 
 /// The version, split into the parts that can actually be compared.
