@@ -7,7 +7,6 @@
 //! pays nothing for it.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
@@ -20,22 +19,6 @@ pub const PANES_MAX: usize = 120;
 /// What `zellij_overview scope=tabs` runs after `list-panes`: the agent list it joins in.
 pub struct TabsView {
     pub agents_argv: Vec<String>,
-}
-
-/// The repo a directory belongs to: the folder name of its nearest ancestor that holds `.git`.
-///
-/// A `.git` file counts as well as a directory, so a pane in a worktree reports the worktree's
-/// folder. A directory in no repo has no project.
-pub fn git_project(cwd: &str) -> Option<String> {
-    let start = Path::new(cwd);
-    if !start.is_absolute() {
-        return None;
-    }
-    start
-        .ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .and_then(|root| root.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
 }
 
 /// The answer as the caller gets it: tabs in order, each with its main pane and its panes.
@@ -136,25 +119,25 @@ pub fn shape(
     serde_json::to_string_pretty(&Value::Object(answer)).ok()
 }
 
-/// The pane a tab is about: its one agent pane, or else its first pane by position.
-///
-/// Not the focused pane, which only a connected client has, and not the largest, which flips when
-/// someone switches a stack.
+/// The pane a tab is about: `zellij_utils::project::main_pane`, the rule `send-message` finds a
+/// tab's project by.
 fn main_pane<'a>(panes: &'a [(Value, Map<String, Value>)]) -> Option<&'a Map<String, Value>> {
-    let agents: Vec<_> = panes
+    let places: Vec<zellij_utils::project::PanePlace> = panes
         .iter()
-        .filter(|(_, pane)| pane.contains_key("agent"))
-        .collect();
-    if let [(_, only)] = agents.as_slice() {
-        return Some(only);
-    }
-    panes
-        .iter()
-        .min_by_key(|(row, _)| {
-            let at = |key: &str| row.get(key).and_then(Value::as_u64).unwrap_or(u64::MAX);
-            (at("pane_y"), at("pane_x"))
+        .map(|(row, pane)| {
+            let at = |key: &str| {
+                row.get(key)
+                    .and_then(Value::as_u64)
+                    .map_or(usize::MAX, |n| n as usize)
+            };
+            zellij_utils::project::PanePlace {
+                is_agent: pane.contains_key("agent"),
+                y: at("pane_y"),
+                x: at("pane_x"),
+            }
         })
-        .map(|(_, pane)| pane)
+        .collect();
+    zellij_utils::project::main_pane(&places).map(|at| &panes[at].1)
 }
 
 /// One pane, in about ten short fields. An empty field is left out.
@@ -432,27 +415,5 @@ mod tests {
         assert!(said.len() < PANES_MAX * 1_024, "{} bytes", said.len());
         let title = value["tabs"][0]["panes"][0]["title"].as_str().unwrap();
         assert_eq!(title.chars().count(), TEXT_MAX);
-    }
-
-    #[test]
-    fn a_project_is_the_folder_holding_the_nearest_git() {
-        let root = tempfile::tempdir().expect("a temp dir");
-        let repo = root.path().join("handbook");
-        let deep = repo.join("guides").join("style");
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::create_dir(repo.join(".git")).unwrap();
-        assert_eq!(
-            git_project(&deep.to_string_lossy()).as_deref(),
-            Some("handbook")
-        );
-        // a worktree's `.git` is a file, and the worktree is its own project
-        let tree = root.path().join("handbook-wt");
-        std::fs::create_dir(&tree).unwrap();
-        std::fs::write(tree.join(".git"), "gitdir: elsewhere\n").unwrap();
-        assert_eq!(
-            git_project(&tree.to_string_lossy()).as_deref(),
-            Some("handbook-wt")
-        );
-        assert_eq!(git_project("relative/path"), None);
     }
 }

@@ -530,6 +530,10 @@ pub struct PaneProcessInfo {
 
 pub(crate) struct Pty {
     pub active_panes: HashMap<ClientId, PaneId>,
+    /// fork: the pane each client was last seen on, for counting a client's moves as use of a
+    /// project (`zellij_utils::project_usage`). A client is forgotten when it leaves, so its first
+    /// focus after attaching is never a move.
+    focus_seen: HashMap<ClientId, PaneId>,
     pub bus: Bus<PtyInstruction>,
     pub id_to_child_pid: HashMap<u32, u32>, // terminal_id => child pid
     originating_plugins: HashMap<u32, OriginatingPlugin>,
@@ -1440,6 +1444,7 @@ impl Pty {
     ) -> Self {
         Pty {
             active_panes: HashMap::new(),
+            focus_seen: HashMap::new(),
             bus,
             id_to_child_pid: HashMap::new(),
             debug_to_file,
@@ -2653,12 +2658,41 @@ impl Pty {
         Ok(())
     }
     pub fn set_active_pane(&mut self, pane_id: Option<PaneId>, client_id: ClientId) {
-        if let Some(pane_id) = pane_id {
-            let previous = self.active_panes.insert(client_id, pane_id);
-            if previous != Some(pane_id) && matches!(pane_id, PaneId::Terminal(_)) {
-                self.session_context_pane = Some(pane_id);
-                self.report_session_context(ContextTrigger::FocusChanged);
+        let Some(pane_id) = pane_id else {
+            // fork: the client has no pane (it left): its next focus is a first look, not a move
+            self.focus_seen.remove(&client_id);
+            return;
+        };
+        let previous = self.active_panes.insert(client_id, pane_id);
+        if previous != Some(pane_id) && matches!(pane_id, PaneId::Terminal(_)) {
+            self.session_context_pane = Some(pane_id);
+            self.report_session_context(ContextTrigger::FocusChanged);
+        }
+        let seen = self.focus_seen.insert(client_id, pane_id);
+        if let (Some(seen), PaneId::Terminal(terminal_id)) = (seen, pane_id) {
+            if seen != pane_id {
+                self.count_project_focus(terminal_id);
             }
+        }
+    }
+    /// fork: a client moved to `terminal_id`; its project's use is counted on the suggestions
+    /// thread, which reads the markers and writes the record, never this one or the screen's.
+    fn count_project_focus(&self, terminal_id: u32) {
+        let folder = self.terminal_cwds.get(&terminal_id).cloned().or_else(|| {
+            self.id_to_child_pid.get(&terminal_id).and_then(|pid| {
+                self.bus
+                    .os_input
+                    .as_ref()
+                    .and_then(|os_input| os_input.get_cwd(*pid))
+            })
+        });
+        if let Some(folder) = folder {
+            let _ = self
+                .bus
+                .senders
+                .send_to_background_jobs(BackgroundJob::SessionSuggestions(
+                    SessionSuggestionsJob::ProjectFocus { folder },
+                ));
         }
     }
     fn report_session_context(&self, trigger: ContextTrigger) {

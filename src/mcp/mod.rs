@@ -19,6 +19,7 @@
 
 mod fleet;
 pub mod invoke;
+pub mod project_search;
 pub mod remote;
 pub mod send;
 mod summary;
@@ -106,6 +107,8 @@ pub struct ZellijMcp {
     /// The config file whose `remote_hosts` block says which other machines a call may reach.
     /// Read on every call that names a host, so an edit needs no restart.
     config_path: Option<PathBuf>,
+    /// Which hosts' builds can answer a bare-word search, learned once per host.
+    host_capabilities: project_search::HostCapabilities,
 }
 
 impl ZellijMcp {
@@ -123,6 +126,7 @@ impl ZellijMcp {
         let server = ZellijMcp {
             ambient_session: session.or_else(invoke::ambient_session),
             config_path,
+            host_capabilities: project_search::HostCapabilities::default(),
         };
         for warning in server.remote_hosts().warnings {
             eprintln!("zellij mcp: {}", warning);
@@ -230,9 +234,15 @@ impl ZellijMcp {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_millis() as u64);
-            // this server can look for `.git` only on its own machine
+            // this server can look for project markers only on its own machine
             let local = !target.is_remote();
-            let mut project_of = |cwd: &str| local.then(|| summary::git_project(cwd)).flatten();
+            let markers = zellij_utils::project::ProjectMarkers::load(self.config_path.as_deref());
+            let mut project_of = |cwd: &str| {
+                local
+                    .then(|| markers.project_of(std::path::Path::new(cwd)))
+                    .flatten()
+                    .map(|project| project.name)
+            };
             if let Some(shaped) =
                 summary::shape(&outcome.stdout, agents.as_deref(), now_ms, &mut project_of)
             {
@@ -389,10 +399,73 @@ impl ZellijMcp {
             },
         };
         let session = arguments.get("session").and_then(Value::as_str);
-        let route = match send::route(&to, session, &hosts, local) {
+        let mut route = match send::route(&to, session, &hosts, local) {
             Ok(route) => route,
             Err(message) => return bad(message),
         };
+        // a bare word, with no host and no session: every searchable host is asked first
+        let mut notes: Vec<String> = Vec::new();
+        let mut search = Map::new();
+        let searched = session.is_none()
+            && arguments.get("reply_to").is_none()
+            && project_search::is_bare_word(&to)
+            && route.target == remote::Target::Local
+            && !project_search::remote_targets(&hosts, local).is_empty();
+        if searched {
+            let mut targets = vec![(local_name.clone(), remote::Target::Local)];
+            targets.extend(project_search::remote_targets(&hosts, local));
+            let answers =
+                project_search::ask_all(targets, &to, Some(&self.host_capabilities)).await;
+            let local_tier = answers.first().and_then(|(_, _, answer)| match answer {
+                project_search::HostAnswer::Found(found) => Some(found.tier.clone()),
+                project_search::HostAnswer::Skipped(_) => None,
+            });
+            let skipped = project_search::skipped(&answers);
+            if !skipped.is_empty() {
+                search.insert("skipped".to_owned(), json!(skipped));
+            }
+            notes.extend(skipped);
+            // a handle here is an address here: nothing elsewhere is asked about
+            if !matches!(local_tier.as_deref(), Some("handle") | Some("not_agent")) {
+                match project_search::decide(&answers, &local_name) {
+                    project_search::Decision::Send {
+                        host,
+                        to: address,
+                        picked,
+                        others,
+                    } => {
+                        route.target = if host == local_name {
+                            remote::Target::Local
+                        } else {
+                            match hosts.find(&host) {
+                                Some(found) => remote::Target::Remote(found.clone()),
+                                None => remote::Target::Local,
+                            }
+                        };
+                        route.to = address;
+                        route.session = None;
+                        notes.insert(0, format!("picked {}", picked));
+                        if !others.is_empty() {
+                            notes.push(format!(
+                                "also answers to '{}' (pass one as `to` to reach it instead):",
+                                to
+                            ));
+                            notes.extend(others.iter().map(|other| format!("  {}", other)));
+                            search.insert("runner_up".to_owned(), json!(others));
+                        }
+                        search.insert("picked".to_owned(), json!(picked));
+                    },
+                    project_search::Decision::Refuse(message) => {
+                        let mut result = failed(message, json!({"reason": reason::MISS}));
+                        for note in &notes {
+                            result.content.push(ContentBlock::text(note));
+                        }
+                        return result;
+                    },
+                    project_search::Decision::Nothing(lines) => notes.extend(lines),
+                }
+            }
+        }
         // who this is from: this server's own pane, read on this machine
         let pane_id = std::env::var("ZELLIJ_PANE_ID")
             .ok()
@@ -467,6 +540,14 @@ impl ZellijMcp {
                 .ok();
         let mut result = self.report(&argv, outcome);
         record_on_top(&mut result, record);
+        if !notes.is_empty() {
+            result.content.push(ContentBlock::text(notes.join("\n")));
+        }
+        if !search.is_empty() {
+            if let Some(Value::Object(structure)) = result.structured_content.as_mut() {
+                structure.insert("search".to_owned(), Value::Object(search));
+            }
+        }
         with_host(result, &route.target)
     }
 

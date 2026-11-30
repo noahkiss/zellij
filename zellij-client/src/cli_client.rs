@@ -3458,6 +3458,8 @@ pub struct SendMessageRequest {
     pub json: bool,
     /// The config's `default_harness`: started in a target tab or pane that runs no agent.
     pub default_harness: Option<String>,
+    /// The config's `project_markers`: how a pane's project is found.
+    pub project_markers: zellij_utils::project::ProjectMarkers,
 }
 
 /// fork addition: where a `--reply-to <id>` goes: the sender of message `id`, looked up only in
@@ -3545,54 +3547,36 @@ pub fn start_send_message_client(
     };
 
     // every pane of every session in scope, and the agents among them
-    let mut listed: Vec<(String, Vec<PaneListEntry>, ListAgentsResponse)> = Vec::new();
-    for session in &scope {
-        match panes_of_session(make_os_input(), session) {
-            Ok(panes) => {
-                let mut agents = active_agents(panes.clone());
-                // the caller is never the agent a word names; see `agent_send::resolve`
-                agent_detect::mark_self(
-                    &mut agents,
-                    std::env::var("ZELLIJ_PANE_ID")
-                        .ok()
-                        .and_then(|id| id.parse().ok()),
-                    std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref() == Some(session.as_str()),
-                );
-                listed.push((session.clone(), panes, agents));
-            },
-            Err(message) if scope.len() > 1 => eprintln!("session '{}': {}", session, message),
-            Err(message) => {
-                eprintln!("{}", message);
-                return 1;
-            },
-        }
-    }
-    let candidates: Vec<crate::agent_send::Candidate> = listed
-        .iter()
-        .flat_map(|(session, panes, agents)| {
-            panes
-                .iter()
-                .filter(|pane| !pane.pane_info.exited && !pane.pane_info.is_held)
-                .map(move |pane| crate::agent_send::Candidate {
-                    session: session.as_str(),
-                    pane,
-                    // a plugin pane and a terminal pane can share a number; agents are terminals
-                    agent: agents
-                        .iter()
-                        .find(|a| a.pane_id == pane.pane_info.id)
-                        .filter(|_| !pane.pane_info.is_plugin),
-                })
-        })
-        .collect();
+    let listed = match listed_sessions(make_os_input, &scope) {
+        Ok(listed) => listed,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    let (candidates, roots) = candidates_from(&listed, &request.project_markers);
     let resolved = crate::agent_send::resolve(&target, &candidates);
     let no_agent = matches!(
         resolved,
         crate::agent_send::Resolved::NotAgent { .. } | crate::agent_send::Resolved::Nothing(_)
     );
-    let place = match (&request.default_harness, no_agent) {
-        (Some(_), true) => crate::agent_send::harness_place(&target, &candidates),
-        _ => None,
-    };
+    let place = no_agent
+        .then(|| crate::agent_send::harness_place(&target, &candidates))
+        .flatten();
+    if let Some(crate::agent_send::HarnessPlace::ResumePending {
+        session,
+        handle,
+        prefill,
+    }) = &place
+    {
+        eprintln!(
+            "{}/{} holds an agent waiting to be resumed: `{}` is typed at its prompt and has not \
+             run. Nothing was sent, and no second agent was started beside it. Press Enter there \
+             (zellij_write_input submit=true) to resume it, then send again.",
+            session, handle, prefill
+        );
+        return 2;
+    }
     if let (Some(harness), Some(place)) = (&request.default_harness, place) {
         match start_default_harness(make_os_input, harness, place) {
             Ok(started) => {
@@ -3613,11 +3597,49 @@ pub fn start_send_message_client(
             },
         }
     }
+    let folder_hint = || {
+        let word = target.rsplit('/').next().unwrap_or(&target);
+        match zellij_utils::project::folder_beside(
+            word,
+            roots.iter().map(|root| root.as_path()),
+            &request.project_markers,
+        ) {
+            Some(folder) => format!(
+                "No tab works in project '{}'. Its folder is {}: open a tab there (zellij action \
+                 new-tab --cwd {}) and start an agent in it, then send again.",
+                folder.name,
+                folder.root.display(),
+                folder.root.display()
+            ),
+            None => format!(
+                "No tab works in a project named '{}', and no folder of that name sits beside \
+                 the projects the open tabs work in.",
+                word
+            ),
+        }
+    };
     let (session, terminal_id) = match resolved {
         crate::agent_send::Resolved::One {
             session,
             terminal_id,
         } => (session, terminal_id),
+        crate::agent_send::Resolved::Project { project, matches } => {
+            let pick = &matches[0];
+            if matches.len() > 1 {
+                eprintln!(
+                    "{} agents work in project '{}'; sending to {}/{}. The others, by handle \
+                     (send to one with --to <session>/<handle>):",
+                    matches.len(),
+                    project,
+                    pick.session,
+                    pick.handle
+                );
+                matches[1..]
+                    .iter()
+                    .for_each(|other| eprintln!("  {}", other.line));
+            }
+            (pick.session.clone(), pick.terminal_id)
+        },
         crate::agent_send::Resolved::NotAgent { session, handle } => {
             eprintln!(
                 "{}/{} runs no coding agent, so there is nobody to message. Type into it with zellij_write_input, or zellij action paste.",
@@ -3635,11 +3657,13 @@ pub fn start_send_message_client(
                     "any session on this machine".to_owned()
                 }
             );
+            eprintln!("{}", folder_hint());
             return 2;
         },
         crate::agent_send::Resolved::Nothing(lines) => {
             eprintln!("No agent answers to '{}'. The agents:", target);
             lines.iter().for_each(|line| eprintln!("  {}", line));
+            eprintln!("{}", folder_hint());
             return 2;
         },
         crate::agent_send::Resolved::Several(lines) => {
@@ -3653,7 +3677,353 @@ pub fn start_send_message_client(
         },
     };
 
-    deliver_message(make_os_input, &request, text, session, terminal_id)
+    let project = candidates
+        .iter()
+        .find(|c| {
+            c.session == session
+                && !c.pane.pane_info.is_plugin
+                && c.pane.pane_info.id == terminal_id
+        })
+        .and_then(|c| c.project.clone());
+    let code = deliver_message(make_os_input, &request, text, session, terminal_id);
+    // a message an agent got (delivered or held) is one use of its project here; a session's own
+    // notice is not
+    let notice = request
+        .from
+        .as_deref()
+        .is_some_and(zellij_utils::agent_mail::is_session_sender);
+    if let (0, Some(project), false) = (code, project, notice) {
+        let _ = zellij_utils::project_usage::record(
+            &project,
+            zellij_utils::project_usage::Use::Message {
+                from_person: request.from_person.is_some(),
+            },
+        );
+    }
+    code
+}
+
+/// Every pane of every session in `scope`, and the agents among them. With several sessions, one
+/// that does not answer is said on stderr and left out; with one, it is the error.
+fn listed_sessions(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    scope: &[String],
+) -> Result<Vec<(String, Vec<PaneListEntry>, ListAgentsResponse)>, String> {
+    let mut listed = Vec::new();
+    for session in scope {
+        match panes_of_session(make_os_input(), session) {
+            Ok(panes) => {
+                let mut agents = active_agents(panes.clone());
+                // the caller is never the agent a word names; see `agent_send::resolve`
+                agent_detect::mark_self(
+                    &mut agents,
+                    std::env::var("ZELLIJ_PANE_ID")
+                        .ok()
+                        .and_then(|id| id.parse().ok()),
+                    std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref() == Some(session.as_str()),
+                );
+                listed.push((session.clone(), panes, agents));
+            },
+            Err(message) if scope.len() > 1 => eprintln!("session '{}': {}", session, message),
+            Err(message) => return Err(message),
+        }
+    }
+    Ok(listed)
+}
+
+/// The live panes of `listed` as the target search sees them, each with its project, and the
+/// roots of the projects found.
+fn candidates_from<'a>(
+    listed: &'a [(String, Vec<PaneListEntry>, ListAgentsResponse)],
+    markers: &zellij_utils::project::ProjectMarkers,
+) -> (
+    Vec<crate::agent_send::Candidate<'a>>,
+    Vec<std::path::PathBuf>,
+) {
+    let mut projects = zellij_utils::project::ProjectCache::new(markers);
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let candidates = listed
+        .iter()
+        .flat_map(|(session, panes, agents)| {
+            panes
+                .iter()
+                .filter(|pane| !pane.pane_info.exited && !pane.pane_info.is_held)
+                .map(move |pane| (session, pane, agents))
+        })
+        .map(|(session, pane, agents)| {
+            let project = (!pane.pane_info.is_plugin)
+                .then(|| zellij_utils::project::pane_dir(&pane.pane_info))
+                .flatten()
+                .and_then(|dir| projects.project_of(dir));
+            if let Some(project) = &project {
+                roots.push(project.root.clone());
+            }
+            crate::agent_send::Candidate {
+                session: session.as_str(),
+                pane,
+                // a plugin pane and a terminal pane can share a number; agents are terminals
+                agent: agents
+                    .iter()
+                    .find(|a| a.pane_id == pane.pane_info.id)
+                    .filter(|_| !pane.pane_info.is_plugin),
+                project: project.map(|project| project.name),
+            }
+        })
+        .collect();
+    roots.sort();
+    roots.dedup();
+    (candidates, roots)
+}
+
+/// fork addition: one agent `find-agent` reached.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FoundAgent {
+    pub session: String,
+    pub handle: String,
+    pub terminal_id: u32,
+    /// The agent on one line, as a miss lists it.
+    pub line: String,
+}
+
+/// fork addition: a pane `find-agent` names that is not an agent: a tab a default harness would
+/// start in, or a pane holding a resume line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FoundPane {
+    pub session: String,
+    /// The tab's name, for a place; the pane's handle, for a waiting resume.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<String>,
+}
+
+/// fork addition: what `zellij action find-agent --json` prints.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FindAgentAnswer {
+    pub word: String,
+    /// `handle`, `name`, `project`, `pending` (a tab whose agent waits to be resumed), `place`
+    /// (a tab with no agent that a default harness would start in), `several` (a name several
+    /// agents answer to), `not_agent` (a handle that names a shell) or `none`.
+    pub tier: String,
+    /// The agents reached, the pick first; every candidate for `several`.
+    #[serde(default)]
+    pub agents: Vec<FoundAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<FoundPane>,
+    /// A folder named like the word, beside the known projects, when nothing was reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The lines `send-message` would print for a miss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    /// How much `project` has been used on this machine lately (`zellij_utils::project_usage`):
+    /// the score as of now and the seconds since the last use. An older build leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<zellij_utils::project_usage::Usage>,
+}
+
+/// fork addition: which agent `word` reaches among the sessions of `sessions`, by the tiers of
+/// `agent_send::resolve`, and what `send-message` would do when it reaches none.
+///
+/// A tab with no agent is a `place` only when `default_harness` is set, so `send-message` there
+/// would start one; without it, it is `none`.
+pub fn find_agent(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    word: &str,
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+) -> Result<FindAgentAnswer, String> {
+    use crate::agent_send::{HarnessPlace, Resolved};
+    let listed = listed_sessions(make_os_input, sessions)?;
+    let (candidates, roots) = candidates_from(&listed, markers);
+    let handle_of = |session: &str, terminal_id: u32| {
+        candidates
+            .iter()
+            .find(|c| {
+                c.session == session
+                    && !c.pane.pane_info.is_plugin
+                    && c.pane.pane_info.id == terminal_id
+            })
+            .map(|c| c.pane.pane_info.handle.clone())
+            .unwrap_or_default()
+    };
+    let mut answer = FindAgentAnswer {
+        word: word.to_owned(),
+        ..Default::default()
+    };
+    let exact = {
+        let bare = word.rsplit('/').next().unwrap_or(word);
+        let id = bare
+            .strip_prefix("terminal_")
+            .unwrap_or(bare)
+            .parse::<u32>()
+            .ok();
+        candidates.iter().any(|c| {
+            !c.pane.pane_info.is_plugin
+                && (c.pane.pane_info.handle == bare || id == Some(c.pane.pane_info.id))
+        })
+    };
+    match crate::agent_send::resolve(word, &candidates) {
+        Resolved::One {
+            session,
+            terminal_id,
+        } => {
+            answer.tier = if exact { "handle" } else { "name" }.to_owned();
+            let reached = candidates.iter().find(|c| {
+                c.session == session
+                    && !c.pane.pane_info.is_plugin
+                    && c.pane.pane_info.id == terminal_id
+            });
+            answer.project = reached.and_then(|c| c.project.clone());
+            let line = reached.map(crate::agent_send::describe);
+            answer.usage = answer
+                .project
+                .as_deref()
+                .and_then(zellij_utils::project_usage::usage);
+            let handle = handle_of(&session, terminal_id);
+            answer.agents.push(FoundAgent {
+                line: line.unwrap_or_else(|| format!("{}/{}", session, handle)),
+                session,
+                handle,
+                terminal_id,
+            });
+            return Ok(answer);
+        },
+        Resolved::Project { project, matches } => {
+            answer.tier = "project".to_owned();
+            answer.usage = zellij_utils::project_usage::usage(&project);
+            answer.project = Some(project);
+            answer.agents = matches
+                .into_iter()
+                .map(|m| FoundAgent {
+                    session: m.session,
+                    handle: m.handle,
+                    terminal_id: m.terminal_id,
+                    line: m.line,
+                })
+                .collect();
+            return Ok(answer);
+        },
+        Resolved::Several(lines) => {
+            answer.tier = "several".to_owned();
+            answer.lines = lines;
+            return Ok(answer);
+        },
+        Resolved::NotAgent { session, handle } => {
+            answer.tier = "not_agent".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: handle,
+                prefill: None,
+            });
+        },
+        Resolved::Nothing(lines) => {
+            answer.tier = "none".to_owned();
+            answer.lines = lines;
+        },
+    }
+    match crate::agent_send::harness_place(word, &candidates) {
+        Some(HarnessPlace::ResumePending {
+            session,
+            handle,
+            prefill,
+        }) => {
+            answer.tier = "pending".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: handle,
+                prefill: Some(prefill),
+            });
+        },
+        Some(HarnessPlace::NewPaneIn {
+            session, tab_name, ..
+        }) if answer.tier == "none" && default_harness => {
+            answer.tier = "place".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: tab_name,
+                prefill: None,
+            });
+            answer.usage = zellij_utils::project_usage::usage(word);
+        },
+        Some(HarnessPlace::TypeInto {
+            session,
+            terminal_id,
+        }) if answer.tier == "none" && default_harness => {
+            let tab = candidates
+                .iter()
+                .find(|c| c.session == session && c.pane.pane_info.id == terminal_id)
+                .map(|c| c.pane.tab_name.clone())
+                .unwrap_or_default();
+            answer.tier = "place".to_owned();
+            answer.pane = Some(FoundPane {
+                session,
+                name: tab,
+                prefill: None,
+            });
+            answer.usage = zellij_utils::project_usage::usage(word);
+        },
+        _ => {},
+    }
+    if answer.tier == "none" {
+        let bare = word.rsplit('/').next().unwrap_or(word);
+        answer.folder = zellij_utils::project::folder_beside(
+            bare,
+            roots.iter().map(|root| root.as_path()),
+            markers,
+        )
+        .map(|folder| folder.root.display().to_string());
+    }
+    Ok(answer)
+}
+
+/// fork addition: `zellij action find-agent`.
+pub fn start_find_agent_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    sessions: &[String],
+    word: &str,
+    markers: &zellij_utils::project::ProjectMarkers,
+    default_harness: bool,
+    json: bool,
+) -> i32 {
+    let answer = match find_agent(make_os_input, sessions, word, markers, default_harness) {
+        Ok(answer) => answer,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&answer).unwrap_or_else(|_| "{}".to_owned())
+        );
+        return 0;
+    }
+    println!("{}: {}", answer.word, answer.tier);
+    for agent in &answer.agents {
+        println!("  {}", agent.line);
+    }
+    if let Some(pane) = &answer.pane {
+        println!(
+            "  {}/{}{}",
+            pane.session,
+            pane.name,
+            pane.prefill
+                .as_deref()
+                .map(|line| format!("  waiting: {}", line))
+                .unwrap_or_default()
+        );
+    }
+    for line in &answer.lines {
+        println!("  {}", line);
+    }
+    if let Some(folder) = &answer.folder {
+        println!("  folder: {}", folder);
+    }
+    0
 }
 
 /// A default harness that was started for a message, and where.
@@ -3705,6 +4075,7 @@ fn start_default_harness(
                     session: &session,
                     pane: &pane,
                     agent: None,
+                    project: None,
                 })
             });
             if still_idle {
@@ -3725,6 +4096,14 @@ fn start_default_harness(
         } => {
             let terminal_id = open_shell_pane(make_os_input, &session, tab_id)?;
             (session, terminal_id, "in a new pane")
+        },
+        HarnessPlace::ResumePending {
+            session, handle, ..
+        } => {
+            return Err(format!(
+                "{}/{} holds an agent waiting to be resumed; no second one was started.",
+                session, handle
+            ))
         },
     };
     ask(

@@ -6248,6 +6248,8 @@ fn init_session(
             .scroll_buffer_size
             .unwrap_or(DEFAULT_SCROLL_BUFFER_SIZE),
     );
+    // fork: the focus counting of `project_usage` reads `project_markers` from this file
+    zellij_utils::project_usage::set_config_path(cli_assets.config_file_path.clone());
 
     let (to_screen, screen_receiver): ChannelWithContext<ScreenInstruction> = channels::unbounded();
     let (to_screen_priority, screen_priority_receiver): ChannelWithContext<ScreenInstruction> =

@@ -3196,9 +3196,12 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
     },
     /// Send the coding agent in another pane a message, typed in only when it is safe
     ///
-    /// The target is one word, matched against `list-agents`: a pane handle, a tab name, an
-    /// agent name, or the name of the agent's project directory. Exactly one agent must match;
-    /// none or several is a miss, exit 2, with the candidates on stderr.
+    /// The target is one word, matched against `list-agents` in tiers: a pane handle, then an
+    /// agent name or a tab name, then a project (`project_markers`). A handle, name or tab must
+    /// match exactly one agent; none or several is a miss, exit 2, with the candidates on stderr.
+    /// Several agents in one project are a pick, and stderr names the others. With
+    /// --all-sessions and no session in the target, a word that is not a handle here is looked
+    /// for on every host in `remote_hosts` too, except those it lists in `search_exclude`.
     ///
     /// The session types the message in - one bracketed paste, then Enter - only when the agent
     /// reported `idle`, `done` or `error`, nothing typed into its prompt is waiting there, and no
@@ -3221,7 +3224,8 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
     /// the wait ran out. Exit 0 for delivered and queued, 2 for refused, expired or a target that
     /// matched no agent or several.
     SendMessage {
-        /// Who gets it: a pane handle, a tab name, an agent name or a project directory name
+        /// Who gets it: a pane handle, then an agent or tab name, then a project (the repository a
+        /// pane works in, by `project_markers`); a lower kind is tried only when a higher names none
         #[clap(long, value_parser, required_unless_present = "reply_to")]
         to: Option<String>,
 
@@ -3278,6 +3282,27 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
         /// decides an unset --expire-s. A host that names this machine sends here
         #[clap(long, value_parser)]
         host: Option<String>,
+
+        /// Output as JSON
+        #[clap(short, long, value_parser)]
+        json: bool,
+    },
+    /// Say which agent a `send-message` target would reach on this machine, and send nothing
+    ///
+    /// Every live session is searched, by the same tiers as `send-message`. Another machine's
+    /// `zellij_message_agent` and `send-message --all-sessions` ask this of each host before they
+    /// pick one; a build without it is skipped.
+    ///
+    ///   zellij action find-agent handbook --json
+    ///
+    /// Returns: the tier the word matched at (handle, name, project, pending, place, several,
+    /// not_agent or none), the agents it reached with their sessions and handles, the tab a
+    /// default harness would start in, a waiting resume line, or a folder of that name, and the
+    /// project's recent use on this machine (usage: score, age_s). Exit 0 whatever it found.
+    FindAgent {
+        /// The word, as `send-message --to` takes it
+        #[clap(value_parser)]
+        word: String,
 
         /// Output as JSON
         #[clap(short, long, value_parser)]
@@ -3700,6 +3725,7 @@ impl CliAction {
             | CliAction::Whoami { json, .. }
             | CliAction::LastReply { json, .. }
             | CliAction::SendMessage { json, .. }
+            | CliAction::FindAgent { json, .. }
             | CliAction::MessageStatus { json, .. }
             | CliAction::MessageShow { json, .. }
             | CliAction::MessageCancel { json, .. }

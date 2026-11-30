@@ -63,6 +63,10 @@ pub mod pane_mirror;
 pub mod pipe_access;
 #[cfg(windows)]
 pub mod pipe_pairs;
+#[cfg(not(target_family = "wasm"))]
+pub mod project;
+#[cfg(not(target_family = "wasm"))]
+pub mod project_usage;
 #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]
 pub mod remote_session_tokens;
 pub mod resurrect_command_hints;

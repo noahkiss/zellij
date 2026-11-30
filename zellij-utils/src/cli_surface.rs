@@ -37,6 +37,8 @@ pub const ACTION_GROUPS: &[ActionGroup] = &[
             "current-tab-info",
             "dump-layout",
             "dump-screen",
+            // which agent a send-message target reaches; sends nothing
+            "find-agent",
             "last-reply",
             "list-agents",
             "list-clients",
@@ -227,6 +229,12 @@ const OUTPUTS: &[OutputSpec] = &[
         command: "action last-reply",
         shape: "payload",
         keys: "",
+    },
+    // `--json` makes it a record of word tier agents project pane folder lines usage
+    OutputSpec {
+        command: "action find-agent",
+        shape: "record",
+        keys: "word tier agents project pane folder lines usage",
     },
     OutputSpec {
         command: "action send-message",

@@ -2199,3 +2199,47 @@ fn a_silent_fake_claude_refreshes_its_record_on_the_detection_tick() {
     pty.update_and_report_cwds();
     assert!(!pty.agent_record_cache.contains_key(&1));
 }
+
+/// The project focus a client's moves report, read off the background-jobs channel.
+fn project_focuses(
+    jobs: &channels::Receiver<(crate::background_jobs::BackgroundJob, ErrorContext)>,
+) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    while let Ok((job, _)) = jobs.try_recv() {
+        if let crate::background_jobs::BackgroundJob::SessionSuggestions(
+            crate::session_suggestions::SessionSuggestionsJob::ProjectFocus { folder },
+        ) = job
+        {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// fork: a client's move to another pane is one use of that pane's project; its first focus
+/// after attaching (a restore's, or a reattach's) is not a move.
+#[test]
+fn only_a_clients_move_to_another_pane_counts_as_project_focus() {
+    let mock = MockOsApi::new();
+    mock.set_cwd(100, PathBuf::from("/work/api"));
+    mock.set_cwd(200, PathBuf::from("/work/handbook"));
+    let (mut bus, receivers) = real_pty_bus(mock);
+    bus = bus.should_silently_fail();
+    let mut pty = Pty::new(bus, false, None, None, Default::default(), None, None, None);
+    set_active_terminal(&mut pty, 1, 100);
+    set_active_terminal(&mut pty, 2, 200);
+    let jobs = &receivers._background_jobs;
+    // the first look: nothing counted
+    pty.set_active_pane(Some(PaneId::Terminal(1)), 7);
+    assert_eq!(project_focuses(jobs), Vec::<PathBuf>::new());
+    // the same pane again: nothing; a move: its folder
+    pty.set_active_pane(Some(PaneId::Terminal(1)), 7);
+    pty.set_active_pane(Some(PaneId::Terminal(2)), 7);
+    assert_eq!(project_focuses(jobs), vec![PathBuf::from("/work/handbook")]);
+    // the client leaves and comes back: its first focus is a first look again
+    pty.set_active_pane(None, 7);
+    pty.set_active_pane(Some(PaneId::Terminal(1)), 7);
+    assert_eq!(project_focuses(jobs), Vec::<PathBuf>::new());
+    pty.set_active_pane(Some(PaneId::Terminal(2)), 7);
+    assert_eq!(project_focuses(jobs), vec![PathBuf::from("/work/handbook")]);
+}

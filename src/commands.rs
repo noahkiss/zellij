@@ -750,6 +750,34 @@ pub(crate) fn send_action_to_session(
             ));
         }
     }
+    // `find-agent` answers for the whole machine, as `send-message --all-sessions` searches it
+    if let zellij_utils::cli::CliAction::FindAgent { word, json } = &cli_action {
+        let mut names: Vec<String> = get_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        process::exit(zellij_client::cli_client::start_find_agent_client(
+            &|| {
+                Box::new(get_os_input(
+                    zellij_client::os_input_output::get_cli_client_os_input,
+                ))
+            },
+            &names,
+            word,
+            &zellij_utils::project::ProjectMarkers::load(
+                CONFIG_PATH.get().cloned().flatten().as_deref(),
+            ),
+            CONFIG_PATH
+                .get()
+                .cloned()
+                .flatten()
+                .and_then(default_harness)
+                .is_some(),
+            *json || output_json,
+        ));
+    }
     if let zellij_utils::cli::CliAction::SendMessage {
         all_sessions: true, ..
     } = &cli_action
@@ -763,6 +791,20 @@ pub(crate) fn send_action_to_session(
         let own = requested_session_name
             .clone()
             .or_else(|| envs::get_session_name().ok());
+        let mut cli_action = cli_action;
+        // a bare word is looked for on the other hosts too; the pick is sent to by its handle
+        match search_the_fleet(&cli_action, &names) {
+            Ok(None) => {},
+            Ok(Some((host, address))) => {
+                if let zellij_utils::cli::CliAction::SendMessage { to, .. } = &mut cli_action {
+                    *to = Some(address);
+                }
+                if let Some(host) = host {
+                    process::exit(send_message_on_host(&cli_action, None, &host, output_json));
+                }
+            },
+            Err(code) => process::exit(code),
+        }
         let exit_status = send_message(
             &cli_action,
             own.as_deref(),
@@ -2079,6 +2121,9 @@ fn send_message(
                         .as_deref()
                         .is_some_and(zellij_utils::agent_mail::is_session_sender)
                 }),
+            project_markers: zellij_utils::project::ProjectMarkers::load(
+                CONFIG_PATH.get().cloned().flatten().as_deref(),
+            ),
         },
     )
 }
@@ -2165,6 +2210,105 @@ fn send_message_on_host(
                 host, timeout_s
             );
             1
+        },
+    }
+}
+
+/// fork addition: `send-message --all-sessions --to <word>` with a bare word looks for it on every
+/// searchable host as well as here (`crate::mcp::project_search`). `Ok(None)`: send here as asked.
+/// `Ok(Some((host, to)))`: send to `to`, on `host` when it is another machine. `Err(code)`: refused,
+/// and stderr says why.
+///
+/// A command another machine ran (`ZELLIJ_FLEET_HOP`) never searches, nor does a config with no
+/// other searchable host.
+fn search_the_fleet(
+    cli_action: &zellij_utils::cli::CliAction,
+    sessions: &[String],
+) -> Result<Option<(Option<String>, String)>, i32> {
+    use crate::mcp::project_search::{self, Decision, HostAnswer};
+    use crate::mcp::remote::Target;
+    let zellij_utils::cli::CliAction::SendMessage {
+        to: Some(word),
+        reply_to: None,
+        host: None,
+        from,
+        ..
+    } = cli_action
+    else {
+        return Ok(None);
+    };
+    // a session's own notice goes back to the pane it is about, on this machine
+    let notice = from
+        .as_deref()
+        .is_some_and(zellij_utils::agent_mail::is_session_sender);
+    if notice || project_search::is_hop() || !project_search::is_bare_word(word) {
+        return Ok(None);
+    }
+    let path = CONFIG_PATH.get().cloned().flatten();
+    let hosts = crate::mcp::remote::RemoteHosts::load(path.as_deref());
+    let local = zellij_utils::shared::short_hostname();
+    let remote = project_search::remote_targets(&hosts, local);
+    if remote.is_empty() {
+        return Ok(None);
+    }
+    let markers = zellij_utils::project::ProjectMarkers::load(path.as_deref());
+    let here = zellij_client::cli_client::find_agent(
+        &|| {
+            Box::new(get_os_input(
+                zellij_client::os_input_output::get_cli_client_os_input,
+            ))
+        },
+        sessions,
+        word,
+        &markers,
+        path.clone().and_then(default_harness).is_some(),
+    );
+    let here = match here {
+        Ok(here) => here,
+        // the local send says the same, and says it better
+        Err(_) => return Ok(None),
+    };
+    if matches!(here.tier.as_str(), "handle" | "not_agent") {
+        return Ok(None);
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => return Ok(None),
+    };
+    let local_name = hosts.local_name(local);
+    let mut answers = vec![(local_name.clone(), Target::Local, HostAnswer::Found(here))];
+    answers.extend(runtime.block_on(project_search::ask_all(remote, word, None)));
+    for line in project_search::skipped(&answers) {
+        eprintln!("{}", line);
+    }
+    match project_search::decide(&answers, &local_name) {
+        Decision::Send {
+            host,
+            to,
+            picked,
+            others,
+        } => {
+            eprintln!("picked {}", picked);
+            if !others.is_empty() {
+                eprintln!(
+                    "also answers to '{}' (send to one with --to <session>/<handle> --host <host>):",
+                    word
+                );
+                others.iter().for_each(|other| eprintln!("  {}", other));
+            }
+            let host = (host != local_name).then_some(host);
+            Ok(Some((host, to)))
+        },
+        Decision::Refuse(message) => {
+            eprintln!("{}", message);
+            Err(2)
+        },
+        Decision::Nothing(lines) => {
+            lines.iter().for_each(|line| eprintln!("{}", line));
+            Ok(None)
         },
     }
 }

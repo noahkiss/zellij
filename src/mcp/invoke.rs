@@ -101,6 +101,8 @@ pub async fn run(argv: &[String]) -> Result<Outcome, String> {
     let binary = zellij_binary()?;
     let output = tokio::process::Command::new(&binary)
         .args(argv)
+        // this server searches the fleet itself; the commands it runs never search again
+        .env(super::project_search::HOP_ENV, "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()

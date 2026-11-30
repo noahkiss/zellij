@@ -9882,12 +9882,12 @@ when that cannot mix with a person's typing, and otherwise holds it.
 **`zellij action send-message --to <target> [--reply-to <id>] [--from-person] -- <text>`** (`-`
 reads stdin).
 
-- **The target** is one word matched against `list-agents`: a pane handle or pane id, a tab name,
-  an agent name, or the name of the agent's project directory, compared without case.
-  `session/word` keeps the search to one session; `--all-sessions` searches every session on the
-  machine. A handle or id wins outright. Otherwise the sender's own agent never answers, and
-  exactly one other agent must: none or several
-  is a miss, exit 2, with the candidates on stderr. A pane with no agent is refused: type into it
+- **The target** is one word matched against `list-agents`, compared without case, in tiers: a
+  pane handle or pane id, then a tab name or an agent name, then a project (see
+  [below](#agents-are-reached-by-project-name)). `session/word` keeps the search to one session;
+  `--all-sessions` searches every session on the machine. A handle or id wins outright. Otherwise
+  the sender's own agent never answers, and at the name tier exactly one other agent must: none
+  or several is a miss, exit 2, with the candidates on stderr. A pane with no agent is refused: type into it
   with `zellij_write_input`. With `default_harness` in the config, a tab or pane with no agent
   gets one started instead; see [below](#a-target-with-no-agent-starts-the-default-harness).
 - **The guard** runs on the server, and the message goes in only when all three hold:
@@ -10530,23 +10530,184 @@ in tab order, grouped by `tab_id`:
 - **`runs`** is the agent's kind, or else the command a shell is running, the terminal command or
   the pane command, with the program's directory taken off. `agent` is the agent's name, empty
   when it has none yet.
-- **`project`** is the folder name of the nearest ancestor of the cwd that holds `.git`, a file or a
-  directory; a worktree is its own project. A cwd in no repo has none. The server looks only on its
-  own machine: a `host/session` call, or a cwd that `command_state_detail` marks not local, has
-  none.
+- **`project`** is the pane's project by `project_markers` (see
+  [below](#agents-are-reached-by-project-name)): by default the repository, and a worktree names
+  its main repository. A cwd in no project has none. The server looks only on its own machine: a
+  `host/session` call, or a cwd that `command_state_detail` marks not local, has none.
 - **The main pane** is the tab's agent pane when it has exactly one, and otherwise its first pane
   by (`pane_y`, `pane_x`). Not the focused pane, which only a connected client has, and not the
   largest, which flips with a stack. The tab's `main`, `cwd`, `host` and `project` are that pane's.
+  `send-message` finds a tab by project with the same rule (`zellij_utils::project::main_pane`).
 - **Bounded.** Plugin panes are left out. Free text (title, state message, note, command) is folded
   and cut to 100 chars; a path and `message_to` are never cut. An empty field is left out. At
   most 120 panes are listed, and `omitted_panes` counts the rest.
 
-`src/mcp/summary.rs` (the shaper and the `.git` lookup), `src/mcp/invoke.rs` (the `tabs` plan),
+`src/mcp/summary.rs` (the shaper), `src/mcp/invoke.rs` (the `tabs` plan),
 `src/mcp/mod.rs`, `src/mcp/tools.rs`. Tests: an invented tab whose agent pane is in a repo named
 `handbook`, a pane in no repo, a pane with no agent, the main-pane choice, a non-local cwd, 500
-oversized panes staying bounded, and the `.git` lookup through a file and a directory. MCP layer
+oversized panes staying bounded. MCP layer
 only: no CLI, plugin API or contract change, so a program polling the CLI pays nothing.
 Capability: `mcp-tab-summaries`.
+
+### Agents are reached by project name
+
+```text
+$ zellij action send-message --to handbook --all-sessions -- "Rebase onto main, please."
+2 agents work in project 'handbook'; sending to work/sunny-otter. The others, by handle (send to one with --to <session>/<handle>):
+  work/brisk-heron  tab=pair  kind=codex  project=handbook  dir=handbook-wt
+```
+
+"Have the handbook agent do X" names a project, and the tab that works in it may be called
+anything. `send-message` matched a tab name, an agent name, or the last folder of the agent's
+cwd. An agent that had `cd`'d into `src/` stopped answering to its project, and a worktree
+answered to its folder (`handbook-wt`), not its repository.
+
+- **Tiers.** A target is matched as a pane handle or id, then as an agent name or tab name, then
+  as a project. A lower tier is tried only when the ones above match nothing, so a word that
+  named one agent by its tab still does when an agent elsewhere works in a project of that name.
+- **A pane's project** is found by walking up from its directory to the first that holds a
+  marker. The directory is the one its shell last reported (OSC 7), unless that is another
+  machine's, and else the cwd of the process in it, so an agent that `cd`s keeps its project.
+  The walk is `stat` calls and at most two small reads, no subprocess, once per directory per
+  command.
+- **`project_markers`** lists the markers, tried in order in each directory. Unset, it is `.git`
+  alone. `.git` names the folder holding the repository's common directory, so a worktree names
+  its main repository; a submodule is its own project. `key="<name>"` reads the name from a
+  `name: value` line in the marker file. `stop_at_self=true` makes a marker count only in the
+  directory the walk starts in, never below it:
+
+  ```kdl
+  project_markers {
+      marker ".git"
+      marker ".project.yml" key="name" stop_at_self=true
+  }
+  ```
+
+  A block with an entry this build does not know warns and is skipped; one with no usable
+  marker falls back to `.git`. It is read from the file by name, like `default_harness`, and is
+  in no `Options` struct. Older builds ignore the unknown top-level key.
+- **The project tier** reaches an agent whose own pane is in the project, and every agent in a tab
+  whose main pane is. The main pane is the tab's one agent pane, else its first pane by position:
+  the rule `zellij_overview scope=tabs` uses. Several agents are a pick, not a refusal: a tab's
+  main pane before an agent that is not one, then the earliest session and tab. The others are
+  listed on stderr with their handles.
+- **The folder's own name no longer matches.** An agent in a folder that holds no marker answers
+  to its handle, name and tab only. `describe` lines carry `project=` (the project) and `dir=`
+  (the cwd's last folder) for a reader.
+- **A waiting resume blocks a launch.** A tab whose pane holds an agent's resume line at its
+  prompt (`resurrect_commands "prefill"`, not yet run) is that agent, not running yet. A send to
+  that tab, by name, handle or project, is refused, exit 2, naming the pane, and no
+  `default_harness` is started beside it.
+- **No tab anywhere.** A word that reaches nothing is refused, exit 2. When a folder of that name
+  that is itself a project sits beside the projects the open tabs work in, the refusal names it
+  and the `new-tab --cwd` that opens a tab there. Nothing opens a tab by itself.
+
+`zellij-utils/src/project.rs` (markers, the walk, the main pane, the prefill check),
+`zellij-client/src/agent_send.rs` (the tiers and the pick), `zellij-client/src/cli_client.rs`.
+Tests: the tiers, a tab name over a project, a worktree, a submodule, a bare repository's
+worktree, a pane in no project, a pick among several, a tab by its main pane's project, a waiting
+resume line, the marker block and its fallbacks, a folder found beside known projects. CLI only;
+no `Options`, plugin API or contract change.
+Capability: `agent-project-tiers`.
+
+#### A bare word is looked for on every host
+
+```text
+zellij_message_agent {"to": "handbook", "text": "Rebase onto main, please."}
+  # every searchable host runs: zellij action find-agent handbook --json
+picked boxb/work/sunny-otter  tab=docs  kind=claude  project=handbook  dir=handbook
+also answers to 'handbook' (pass one as `to` to reach it instead):
+  to=boxa/brisk-heron  boxa/main/brisk-heron  tab=pair  kind=codex  project=handbook  dir=handbook-wt
+boxc did not answer within 2 s; skipped
+```
+
+- **What searches.** `zellij_message_agent` with a one-word `to`, no host and no `session`, and
+  `send-message --all-sessions --to <word>` with no `--host`. Every host in `remote_hosts` is
+  asked, this one included, except those `search_exclude` names. A word that is a pane handle
+  here is an address here, and nothing else is asked.
+- **`action find-agent <word> --json`** answers for one machine and sends nothing: the tier the
+  word matched (`handle`, `name`, `project`, `pending`, `place`, `several`, `not_agent`, `none`),
+  the agents with their sessions and handles, the tab a default harness would start in, a waiting
+  resume line, or a project folder of that name, and the project's `usage` (below).
+- **The pick.** The best tier on any host wins: handle, then name or tab, then project, then a
+  tab whose agent waits to be resumed, then a tab a default harness would start in. Several
+  hosts at that tier are a pick: this host first, then the order `remote_hosts` lists them. The
+  answer names the others, each with the address that reaches it (`to=<host>/<handle>`). A host
+  where several agents answer to the name loses to a host with one, and its candidates are named;
+  with no such host the send is refused, with every candidate. A waiting resume is refused,
+  naming the pane. A tab with no agent is a place only on a host whose config sets
+  `default_harness`.
+- **Sent by handle.** The message goes to the pick as `session/handle` (or `session/<word>` for a
+  tab a harness starts in), so the receiving host resolves nothing again.
+- **Bounded.** Each host has 2 s. A host that does not answer is skipped, and the answer says so.
+  The MCP server asks each host's `setup --check --json` once for its life, beside the first
+  question; a build without `agent-project-search`, or one that refuses `find-agent`, is skipped
+  from then on with a line saying so. A timeout is not remembered.
+- **No second hop.** Every remote line, and every command the MCP server runs locally, sets
+  `ZELLIJ_FLEET_HOP=1`. A command run with it never searches: a host-qualified or remotely run
+  send stays on its machine. An older build ignores the variable, and never searched anyway. A
+  session's own notice never searches either.
+- **`search_exclude`** in `remote_hosts` takes host names or aliases. An excluded host is still
+  reachable by `host/...`:
+
+  ```kdl
+  remote_hosts {
+      from "~/.config/fleet/machines.tsv" column="hostname"
+      search_exclude "boxc"
+  }
+  ```
+
+  An older MCP server warns about the unknown entry and ignores it.
+
+`src/mcp/project_search.rs` (the question, the probe, the pick), `src/mcp/mod.rs` (the MCP send),
+`src/commands.rs` (`search_the_fleet`, `find-agent`), `zellij-client/src/cli_client.rs`
+(`find_agent`), `src/mcp/remote.rs` (`search_exclude`, the hop variable). Tests: the best tier
+across hosts, a pick that names the others by handle, a name several agents answer to, a waiting
+resume, a place, nothing anywhere with a folder, `search_exclude` over a `from` table, the hop
+variable on a remote line, and a stand-in ssh with a host that answers, one too old and one that
+never answers. Capability: `agent-project-search`.
+
+#### The host where the project is used most is picked
+
+When several hosts answer at one tier, the one that has used the word's project most lately wins.
+The others are still named, each with its use:
+
+```text
+picked boxb/work/sunny-otter  tab=docs  kind=claude  project=handbook  dir=handbook  (used 6.4, last 3h ago)
+also answers to 'handbook' (pass one as `to` to reach it instead):
+  to=boxa/brisk-heron  boxa/main/brisk-heron  tab=pair  kind=codex  project=handbook  (used 1.2, last 2d ago)
+```
+
+- **What counts.** A client moving its focus to another pane counts one use of that pane's
+  project, on the server. A client's first focus after it attaches is not a move, so an attach
+  or a restore counts nothing; the pty thread forgets a client when it leaves. A message
+  delivered or held for an agent (`send-message`, on the receiving machine) counts one use of the
+  agent's project. A session's own notice counts nothing.
+- **`--from-person` weighs 1.5, never more.** It is the sender's own claim (the envelope's
+  `origin`), so it tips a close call and cannot buy a pick.
+- **Decayed, not logged.** `project-usage.json` in the state directory (`$XDG_STATE_HOME/zellij`
+  on Linux) holds one score per project and the time it was last updated. A use adds its weight
+  after the score has halved for each 7 days since. Focus moves to one project within a minute
+  count once. A score that falls under 0.01 is dropped, and at most 500 projects are kept. A
+  lock file beside it orders writers; a write lands whole, by rename.
+- **Off the screen thread.** The pty thread hands a move's folder to the session-suggestions
+  thread, which finds the project and writes the record.
+- **Relative ages only.** A host's times never leave it: `find-agent` reports `usage` as the
+  score decayed to that host's own now and the seconds since the last use, and the pick compares
+  those. Two hosts whose clocks disagree still compare fairly.
+- **Merged at query time.** Each host's answer to `find-agent` carries its own `usage`, so a host
+  costs one round trip. A build that reports none scores 0, and a tie keeps this host first,
+  then the order `remote_hosts` lists them.
+- **Independent of other frecency.** The session-suggestion ranking (`session_index`) and any
+  per-project use a separate tool keeps are neither read nor written.
+
+`zellij-utils/src/project_usage.rs` (the record), `zellij-server/src/pty.rs` (the moves),
+`zellij-server/src/session_suggestions.rs` (the write), `zellij-server/src/screen.rs` (a client
+leaving), `zellij-client/src/cli_client.rs` (a delivered message, `usage` in `find-agent`),
+`src/mcp/project_search.rs` (the order). Tests: a score that halves each week, recent use over
+old use, focus moves coalesced, a broken record starting over, a faded project dropped, a
+client's first look against its moves, and the pick by use with the use named.
+Capability: `agent-project-usage`.
 
 ## Assessed and deliberately not built
 

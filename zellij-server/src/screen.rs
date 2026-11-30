@@ -7677,6 +7677,11 @@ impl Screen {
             self.recently_disconnected_clients.push_back(client_id);
         }
 
+        // fork: the pty thread forgets where this client was, so its next attach is a first look
+        let _ = self
+            .bus
+            .senders
+            .send_to_pty(PtyInstruction::UpdateActivePane(None, client_id));
         self.set_client_dimmed(client_id, false, None);
         self.close_popup_for_client(client_id);
         self.rename_pane_targets.remove(&client_id);

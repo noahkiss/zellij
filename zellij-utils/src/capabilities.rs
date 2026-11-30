@@ -124,6 +124,15 @@ pub const CAPABILITIES: &[&str] = &[
     "mcp-message-agent",
     // zellij_overview scope=tabs: per tab its main pane and project, about ten fields per pane
     "mcp-tab-summaries",
+    // send-message matches in tiers (handle, then name or tab, then project); project_markers;
+    // a project's several agents are a pick that names the others; a waiting resume blocks a launch
+    "agent-project-tiers",
+    // action find-agent; a bare word in zellij_message_agent and send-message --all-sessions is
+    // looked for on every searchable host (remote_hosts { search_exclude }), the pick named
+    "agent-project-search",
+    // project-usage.json in the state dir: client focus moves and delivered messages, decayed per
+    // project; find-agent reports it as `usage`, and the fleet pick orders hosts by it
+    "agent-project-usage",
 ];
 
 /// The version, split into the parts that can actually be compared.

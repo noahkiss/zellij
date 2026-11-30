@@ -459,6 +459,7 @@ mod tests {
             warnings: vec!["a warning".to_owned()],
             path: None,
             timeouts: Default::default(),
+            search_exclude: Vec::new(),
         };
         let result = merge(&answers, 1_042_000, &listed, Some("boxz"));
         assert_eq!(result.is_error, Some(false));

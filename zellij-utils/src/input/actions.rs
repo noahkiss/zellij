@@ -2626,6 +2626,9 @@ impl Action {
             CliAction::SendMessage { .. } => {
                 Err("`send-message` is run by the client, not sent as an action".into())
             },
+            CliAction::FindAgent { .. } => {
+                Err("`find-agent` is run by the client, not sent as an action".into())
+            },
             CliAction::MessageStatus { .. } => {
                 Err("`message-status` is run by the client, not sent as an action".into())
             },

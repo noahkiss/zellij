@@ -114,7 +114,7 @@ pub const TOOLS: &[ToolSpec] = &[
         reports: &["action list-panes", "action list-agents", "list-sessions"],
         tips: "Call this before zellij_create: a pane you already own is cheaper than a new one, \
                and its handle is in this answer. scope=tabs is the short view: per tab its main \
-               pane, cwd, host and project (the folder of the nearest .git), and per pane what \
+               pane, cwd, host and project (by project_markers; a worktree names its repo), and per pane what \
                runs, the agent, state, state_msg, title, command_state, cwd, output_age_s and \
                note. scope=agents narrows the same walk to the panes \
                running claude, opencode, codex, pi or agy, each with a live name (Claude only for now), \
@@ -493,10 +493,14 @@ pub const TOOLS: &[ToolSpec] = &[
                 kind: ParamKind::Str,
                 required: false,
                 from: Some(("action send-message", "--to")),
-                describe: "Who gets it: a pane handle, a tab name, an agent name or a project \
-                           directory name, optionally after host/ and session/: boxa/develop, \
-                           boxa/work/develop. With no session, every session on that machine \
-                           is searched; exactly one agent must match. Required unless reply_to.",
+                describe: "Who gets it: a pane handle, then an agent or tab name, then a \
+                           project (the repo a pane works in), optionally after host/ and \
+                           session/: boxa/develop, boxa/work/develop. With no session, every \
+                           session on that machine is searched, and a bare word is looked for \
+                           on every host in remote_hosts too. A handle, name or tab must match \
+                           one agent; several matches in one project or on several hosts are a \
+                           pick, and the answer names the others as to=host/handle. Required \
+                           unless reply_to.",
                 default: None,
             },
             ParamSpec {
