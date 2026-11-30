@@ -229,6 +229,7 @@ fn agy_deleted_and_re_added_from_config_behaves_the_same() {
             },
             tab_position: 0,
             tab_name: "develop".to_owned(),
+            last_agent: None,
             agent: detect(
                 &words("agy --model m"),
                 &env(&[("AGENT_SESSION_ID", id), (AGENT_KIND, "agy")]),

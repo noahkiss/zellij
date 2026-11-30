@@ -584,6 +584,7 @@ mod tests {
             },
             tab_position: tab_id,
             tab_name: format!("tab{tab_id}"),
+            last_agent: None,
             agent: command.and_then(|command| {
                 crate::agent_detect::detect_command_line(command, &Default::default())
             }),

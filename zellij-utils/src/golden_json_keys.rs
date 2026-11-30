@@ -208,6 +208,7 @@ fn a_list_panes_row_writes_one_command_state_and_it_is_a_string() {
             pane_info: PaneInfo::default(),
             tab_position: 0,
             tab_name: String::new(),
+            last_agent: None,
             agent: None,
             command_state,
             last_command_exit_code: None,

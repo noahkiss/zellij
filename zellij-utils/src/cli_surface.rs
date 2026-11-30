@@ -47,6 +47,8 @@ pub const ACTION_GROUPS: &[ActionGroup] = &[
             "list-tree",
             "message-show",
             "message-status",
+            // the line that resumes the pane's last agent; it runs nothing
+            "resume-line",
             // `wait` blocks, which no other read verb does, but a band says what a verb *changes*
             // and this one changes nothing
             "wait",
@@ -229,6 +231,12 @@ const OUTPUTS: &[OutputSpec] = &[
     // state reply
     OutputSpec {
         command: "action last-reply",
+        shape: "payload",
+        keys: "",
+    },
+    // the resume line alone, for `eval`
+    OutputSpec {
+        command: "action resume-line",
         shape: "payload",
         keys: "",
     },

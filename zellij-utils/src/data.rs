@@ -3846,6 +3846,7 @@ mod command_state_fill_tests {
             pane_info: PaneInfo::default(),
             tab_position: 0,
             tab_name: String::new(),
+            last_agent: None,
             agent: None,
             command_state: Some(PaneCommandState::Done),
             last_command_exit_code: None,
@@ -3890,6 +3891,10 @@ pub struct PaneListEntry {
     /// something they can already be told for free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<PaneAgent>,
+    /// fork addition: the last agent this pane ran, when none runs now. Absent while `agent` is
+    /// present, and for a pane that has never run one since the session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<crate::agent_detect::PaneLastAgent>,
     /// What the pane's shell says it is doing, from its OSC 133 markers.
     ///
     /// For a shell that emits no markers, upstream's foreground-process tracker fills it:

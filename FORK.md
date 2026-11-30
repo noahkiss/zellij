@@ -1041,6 +1041,45 @@ it for pane mode's exit key, and lost the `Ctrl +` prefix on every hint. Every d
 rebuilt in this commit for that reason; a third-party plugin built before it shows the same
 symptom until it is rebuilt.
 
+### `resume-line`: a shell pane remembers its last agent
+
+```
+$ zellij action resume-line                    # the pane this runs in
+claude --resume 8f2c... --dangerously-skip-permissions
+$ zellij action resume-line --pane sunny-otter
+$ eval "$(zellij action resume-line)"          # resume THIS pane's session
+```
+
+When an agent run from a pane's shell exits, its `agent` row goes with the process: the shell is
+the pane's command again. The session now keeps the last agent each terminal pane ran - its kind,
+its session id and the line that resumes it - until another agent runs in that pane or the pane
+closes. In memory only: a restart forgets it, because a pane serializes as what it runs, and an
+idle shell serialized as its old agent would bring that agent back.
+
+- **`last_agent` on `list-panes --json`**: `{kind, agent_id, resume}`, on a pane that runs no agent
+  now. `agent_id` and `resume` are absent when the session was never known. CLI-only, like `agent`:
+  no `PaneInfo` field, no protobuf tag.
+- **`zellij action resume-line [--pane <pane>]`** prints `resume` alone, for `eval`. `resume` is
+  built by the reopen-pane prefill (`ClosingPane::prefill`): the bare resume of the session plus
+  the launch flags the harness keeps. It is computed while the agent runs, from its live argv.
+  Default pane: `$ZELLIJ_PANE_ID`, in the caller's own session.
+- **Exit codes.** 0 with the line. 2, nothing on stdout and the reason on stderr, when an agent runs
+  in the pane now, none has run since the session started, or its session id was never known. 1
+  when the session could not be asked.
+- **Keep and clear rules.** A new run (the first look, a look after the agent left, or another
+  harness) replaces the record whole, even before it has an id. Within one run a look never loses
+  a known id: a look with none keeps it, and an `env` or `argv` id does not replace one the agent
+  reported live (`osc`, `record`, `open-file`). `detect_agents false` drops every record.
+
+It is client-side over `list-panes`, not an `Action`, so the client/server contract is unchanged.
+A client against an older server finds no `last_agent` and exits 2. Capability: `pane-last-agent`.
+Files: `zellij-server/src/last_agents.rs` (new: the store and its rules), `screen.rs`
+(`note_last_agents` on each process-info tick, `pane_started_with`, the row), `zellij-utils`
+(`PaneLastAgent`, `PaneListEntry::last_agent`, `ResumeLine`, the refusal arm, `cli_surface.rs`,
+`capabilities.rs`), `zellij-client/src/cli_client.rs` (`start_resume_line_client`,
+`resume_line_of`), `src/commands.rs`. Tests: the rules in `last_agents.rs`; two screen tests (keep
+until another runs; a hostile `OSC 1337` id comes back from `sh` as one word); `resume_line_tests`.
+
 ### `go-to-pane`
 
 ```

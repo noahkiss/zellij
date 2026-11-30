@@ -27345,3 +27345,103 @@ fn pasting_into_a_held_pane_reports_its_closing() {
     let names = event_names(&run.events);
     assert!(names.contains(&"pane_closed".to_owned()), "{:?}", names);
 }
+
+// fork addition: `last_agent` and `resume-line`
+
+fn last_agent_row(mock_screen: &MockScreen, terminal_id: u32) -> zellij_utils::data::PaneListEntry {
+    reopen_list_panes(mock_screen)
+        .into_iter()
+        .find(|entry| !entry.pane_info.is_plugin && entry.pane_info.id == terminal_id)
+        .expect("the pane is listed")
+}
+
+fn last_agent_shell_info() -> crate::pty::PaneProcessInfo {
+    crate::pty::PaneProcessInfo {
+        pid: Some(4242),
+        cwd: Some(PathBuf::from("/work/agent")),
+        command: Some(vec!["zsh".to_owned()]),
+        ..Default::default()
+    }
+}
+
+/// An agent that exits back to its shell leaves its kind, session and resume line on the pane,
+/// listed only while no agent runs there. Another agent replaces it, id or not.
+#[test]
+pub fn a_shell_pane_keeps_its_last_agent_until_another_runs() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut mock_screen = MockScreen::new(size);
+    let screen_thread = mock_screen.run(Some(two_pane_layout()), vec![]);
+    let codex = crate::pty::PaneProcessInfo {
+        command: Some(vec!["codex".to_owned()]),
+        ..last_agent_shell_info()
+    };
+    reopen_send_process_info(
+        &mock_screen,
+        vec![
+            (0, last_agent_shell_info()),
+            (1, reopen_agent_process_info("abc-123", "/work/agent")),
+        ],
+    );
+    let running = last_agent_row(&mock_screen, 1);
+    assert!(running.agent.is_some());
+    assert_eq!(running.last_agent, None, "not while the agent runs");
+    assert_eq!(last_agent_row(&mock_screen, 0).last_agent, None);
+
+    reopen_send_process_info(
+        &mock_screen,
+        vec![(0, last_agent_shell_info()), (1, last_agent_shell_info())],
+    );
+    let left = last_agent_row(&mock_screen, 1);
+    assert_eq!(left.agent, None);
+    assert_eq!(
+        left.last_agent,
+        Some(zellij_utils::agent_detect::PaneLastAgent {
+            kind: "claude".to_owned(),
+            agent_id: Some("abc-123".to_owned()),
+            resume: Some("claude --resume abc-123 --model opus".to_owned()),
+        })
+    );
+
+    reopen_send_process_info(&mock_screen, vec![(0, last_agent_shell_info()), (1, codex)]);
+    assert_eq!(last_agent_row(&mock_screen, 1).last_agent, None);
+    reopen_send_process_info(
+        &mock_screen,
+        vec![(0, last_agent_shell_info()), (1, last_agent_shell_info())],
+    );
+    let after_codex = last_agent_row(&mock_screen, 1).last_agent.unwrap();
+    assert_eq!(after_codex.kind, "codex");
+    assert_eq!(after_codex.agent_id, None);
+    assert_eq!(after_codex.resume, None);
+    mock_screen.teardown(vec![screen_thread]);
+}
+
+/// The resume line is `eval`'d, and an `OSC 1337` session id is whatever the pane printed: every
+/// word of the line must come back from a shell as exactly one word.
+#[test]
+pub fn a_hostile_session_id_is_quoted_in_the_resume_line() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut mock_screen = MockScreen::new(size);
+    let screen_thread = mock_screen.run(Some(two_pane_layout()), vec![]);
+    let hostile = "x'; touch pwned; '$(id) `id` \"q\" a b";
+    reopen_send_process_info(
+        &mock_screen,
+        vec![(1, reopen_agent_process_info(hostile, "/work/agent"))],
+    );
+    reopen_send_process_info(&mock_screen, vec![(1, last_agent_shell_info())]);
+    let line = last_agent_row(&mock_screen, 1)
+        .last_agent
+        .and_then(|agent| agent.resume)
+        .expect("a resume line");
+    let words = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("printf '%s\\n' {}", line))
+        .output()
+        .expect("sh runs");
+    assert_eq!(
+        String::from_utf8_lossy(&words.stdout),
+        format!("claude\n--resume\n{}\n--model\nopus\n", hostile),
+        "{}",
+        line
+    );
+    mock_screen.teardown(vec![screen_thread]);
+}

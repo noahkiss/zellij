@@ -1701,6 +1701,88 @@ pub fn start_last_reply_client(
     }
 }
 
+/// fork addition: `zellij action resume-line`. Prints the pane's resume line and exits 0; exits 2
+/// with the reason on stderr and nothing on stdout when there is none, and 1 when the session
+/// could not be asked. Stdout is meant for `eval`, so it holds the line or nothing.
+pub fn start_resume_line_client(
+    make_os_input: &dyn Fn() -> Box<dyn ClientOsApi>,
+    session_name: &str,
+    target: Option<&str>,
+) -> i32 {
+    let pane_id = match target {
+        Some(target) => match resolve_pane_target(make_os_input(), session_name, target) {
+            Ok(PaneId::Terminal(id)) => id,
+            Ok(PaneId::Plugin(_)) => {
+                eprintln!("{}: a plugin pane runs no agent", target);
+                return 2;
+            },
+            Err(message) => {
+                eprintln!("{}", message);
+                return 2;
+            },
+        },
+        None => {
+            if zellij_utils::sessions::own_session_name()
+                .as_deref()
+                .is_some_and(|own_session| own_session != session_name)
+            {
+                eprintln!("resume-line without --pane must target the caller's own session");
+                return 2;
+            }
+            match std::env::var("ZELLIJ_PANE_ID").ok().and_then(|id| {
+                id.strip_prefix("terminal_")
+                    .unwrap_or(&id)
+                    .parse::<u32>()
+                    .ok()
+            }) {
+                Some(id) => id,
+                None => {
+                    eprintln!("resume-line needs --pane, or ZELLIJ_PANE_ID from a terminal pane");
+                    return 2;
+                },
+            }
+        },
+    };
+    let panes = match panes_of_session(make_os_input(), session_name) {
+        Ok(panes) => panes,
+        Err(message) => {
+            eprintln!("{}", message);
+            return 1;
+        },
+    };
+    let Some(pane) = panes
+        .iter()
+        .find(|pane| !pane.pane_info.is_plugin && pane.pane_info.id == pane_id)
+    else {
+        eprintln!("terminal_{}: no such pane in this session", pane_id);
+        return 2;
+    };
+    match resume_line_of(pane) {
+        Ok(line) => {
+            println!("{}", line);
+            0
+        },
+        Err(message) => {
+            eprintln!("{}: {}", pane.pane_info.handle, message);
+            2
+        },
+    }
+}
+
+/// The resume line a `list-panes` row offers, or why it offers none.
+fn resume_line_of(pane: &PaneListEntry) -> Result<String, String> {
+    if let Some(agent) = &pane.agent {
+        return Err(format!("{} runs in this pane now", agent.kind));
+    }
+    let Some(last) = &pane.last_agent else {
+        return Err("no agent has run in this pane since the session started".to_owned());
+    };
+    last.resume
+        .clone()
+        .filter(|line| !line.trim().is_empty())
+        .ok_or_else(|| format!("the session of its last {} was never known", last.kind))
+}
+
 /// What `agent-restart` prints: the restarted pane, or with `--detach` the pane that runs it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentRestartReport {
@@ -5430,6 +5512,7 @@ mod tests {
                 },
                 tab_position: 0,
                 tab_name: "tab".to_owned(),
+                last_agent: None,
                 agent: None,
                 command_state: None,
                 last_command_exit_code: None,
@@ -6390,5 +6473,60 @@ mod events_stream_tests {
             )
         );
         late.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod resume_line_tests {
+    use super::resume_line_of;
+    use zellij_utils::agent_detect::{PaneAgent, PaneLastAgent};
+    use zellij_utils::data::{PaneInfo, PaneListEntry};
+
+    fn row(agent: Option<&str>, last: Option<(&str, Option<&str>)>) -> PaneListEntry {
+        PaneListEntry {
+            pane_info: PaneInfo::default(),
+            tab_position: 0,
+            tab_name: String::new(),
+            agent: agent.map(|kind| PaneAgent {
+                kind: kind.to_owned(),
+                name: None,
+                agent_id: None,
+                source: "command".to_owned(),
+                session_source: None,
+            }),
+            last_agent: last.map(|(kind, id)| PaneLastAgent {
+                kind: kind.to_owned(),
+                agent_id: id.map(str::to_owned),
+                resume: id.map(|id| format!("{} --resume {}", kind, id)),
+            }),
+            command_state: None,
+            last_command_exit_code: None,
+            input_since_prompt: false,
+            input_since_state: false,
+            prefilled_command: None,
+            queued_messages: 0,
+            program_status: None,
+        }
+    }
+
+    #[test]
+    fn the_line_is_the_last_agents_resume() {
+        assert_eq!(
+            resume_line_of(&row(None, Some(("claude", Some("abc"))))),
+            Ok("claude --resume abc".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_running_agent_an_unknown_session_or_none_prints_nothing() {
+        let running = resume_line_of(&row(Some("claude"), None)).unwrap_err();
+        assert!(
+            running.contains("claude runs in this pane now"),
+            "{running}"
+        );
+        let unknown = resume_line_of(&row(None, Some(("codex", None)))).unwrap_err();
+        assert!(unknown.contains("last codex was never known"), "{unknown}");
+        let none = resume_line_of(&row(None, None)).unwrap_err();
+        assert!(none.contains("no agent has run"), "{none}");
     }
 }

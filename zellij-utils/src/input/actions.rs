@@ -2625,6 +2625,10 @@ impl Action {
             CliAction::LastReply { .. } => {
                 Err("`last-reply` is run by the client, not sent as an action".into())
             },
+            // `resume-line` reads the pane's row of the `list-panes` answer
+            CliAction::ResumeLine { .. } => {
+                Err("`resume-line` is run by the client, not sent as an action".into())
+            },
             // `agent-restart` is a sequence of pastes and waits, each an action of its own
             CliAction::AgentRestart { .. } => {
                 Err("`agent-restart` is run by the client, not sent as an action".into())
