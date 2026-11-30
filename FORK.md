@@ -1,7 +1,7 @@
 # zellij (noahkiss fork)
 
 A personal fork of [zellij](https://github.com/zellij-org/zellij), rebased onto the upstream
-**`v0.46.0`** tag (upstream workspace version **0.46.0**, commit `aedee21cb`), carrying a curated
+**`v0.46.1`** tag (upstream workspace version **0.46.1**, commit `af1cb3567`), carrying a curated
 patch set aimed at the plugin development loop and a few session-lifecycle papercuts.
 
 **This fork is not accepting issues or pull requests, and none of these patches have been submitted
@@ -68,16 +68,17 @@ The capability is `wait-agent-change`.
 
 ## Versioning
 
-`<upstream version>-nkmk.<fork counter>`, e.g. `0.45.0-nkmk.1`. `zellij --version` reports the fork
-version, so an install can be verified. The counter resets when the upstream workspace version
-moves; a rebase within the same upstream version does not reset it.
+`<upstream version>-nkmk.<fork counter>`, e.g. `0.46.1-nkmk.52`. `zellij --version` reports the fork
+version, so an install can be verified. The counter does not reset when the upstream workspace
+version moves: it keeps counting across a rebase, so `0.45.1-nkmk.40` is followed by
+`0.46.0-nkmk.41`.
 
 Because the version keys `$ZELLIJ_CACHE_DIR/<version>`, the fork does not share plugin artifact or
 release-note caches with an upstream build of the same version.
 
-**The version string is not orderable, so do not gate features on it.** Because the counter resets,
-`0.45.0-nkmk.4` is newer than `0.44.3-nkmk.7` while `4 < 7` — a consumer comparing counters switches
-features OFF on an upgrade, silently. Ask the binary what it has instead:
+**The version string is not orderable, so do not gate features on it.** The counter reset once, at
+the move to 0.45.0: `0.45.0-nkmk.4` is newer than `0.44.3-nkmk.7` while `4 < 7` — a consumer
+comparing counters switches features OFF on an upgrade, silently. Ask the binary what it has instead:
 [`zellij setup --check --json`](#zellij-setup---check---json).
 
 **The version bump also sets `SERVER_UNCHANGED.declared_for`** to the new version, and says whether
@@ -11050,7 +11051,7 @@ row's `session_source` and `origin`, `open_file_session_id`), `resurrect_command
 ## Working on this fork
 
 `upstream` points at `zellij-org/zellij`. Between rebases each patch is its own commit on top of
-the recorded upstream base, currently the **`v0.46.0`** tag. Moving to a newer base merges the
+the recorded upstream base, currently the **`v0.46.1`** tag. Moving to a newer base merges the
 series onto the new tag, resolves the merge, and carves the result into one commit per area on the
 tag (`docs/fork-history.md`). Then it records the new base here.
 
@@ -11059,10 +11060,10 @@ tag (`docs/fork-history.md`). Then it records the new base here.
 both when the base moves. The commit is `git rev-parse --short '<new-tag>^{commit}'`; upstream
 tags are annotated, so `--short <new-tag>` gives the tag object instead and is the wrong answer.
 
-The base is the **`v0.46.0`** tag (`aedee21cb`). `v0.45.1` sits on a release branch that v0.46.0
-does not contain; the two meet at `18cb94e1c`. Where upstream now does what a fork patch did, the
-fork keeps upstream's code and its entry here says what the fork still adds. A patch with nothing
-left moved to [docs/removed-patches.md](docs/removed-patches.md).
+The base is the **`v0.46.1`** tag (`af1cb3567`), a descendant of the previous base, `v0.46.0`.
+Where upstream now does what a fork patch did, the fork keeps upstream's code and its entry here
+says what the fork still adds. A patch with nothing left moved to
+[docs/removed-patches.md](docs/removed-patches.md).
 
 Upstream has its own opt-out for scroll-mode sync (`748a6fa9a`, #5532), a `scroll_mode_sync`
 boolean, where the fork carries the three-value `input_while_scrolled`. Both are kept and both are

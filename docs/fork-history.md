@@ -44,10 +44,11 @@ body. Release bumps, changelogs and the `chore(upstream)` pick were not touched,
 would have needed a conflict resolution was left as its own commit. Every release tag up to
 v0.45.1-nkmk.30 points into the pre-condense branch, not into `main`; the trees are identical.
 
-**The current base is `v0.46.0` (`aedee21cb`).** The base before it, `v0.45.1` (`efd8fd5a8`), sits
-on a release branch that v0.46.0 does not contain; the two meet at `18cb94e1c`. Across that move, a
-three-way view whose base is the merge base shows code older than v0.45.1. Read the fork's intent
-from `git diff v0.45.1 <old-tip>`, not from the merge base.
+**The current base is `v0.46.1` (`af1cb3567`).** The base before it, `v0.46.0` (`aedee21cb`), is
+its ancestor, so the merge base of that move is v0.46.0 itself. The base before that, `v0.45.1`
+(`efd8fd5a8`), sits on a release branch that v0.46.0 does not contain; the two meet at `18cb94e1c`.
+Across that move, a three-way view whose base is the merge base shows code older than v0.45.1. Read
+the fork's intent from `git diff v0.45.1 <old-tip>`, not from the merge base.
 
 **After any history rewrite, check the series before you trust it.** Every latent bug a rewrite
 has shipped so far was visible in the series itself on the day of the rewrite. Nobody looked. Two
