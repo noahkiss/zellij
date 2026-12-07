@@ -7,6 +7,8 @@ repository.workspace = true
 edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
+# Every test file is a module of one binary; see tests/integration.rs.
+autotests = false
 
 [dependencies]
 zellij-client = { path = "../zellij-client", version = "0.46.1-nkmk.52" }
@@ -38,3 +40,11 @@ zellij-terminal = { path = "../zellij-terminal", version = "0.46.1-nkmk.52", fea
 # Acts as an XDND drag source in the desktop app tests; already in the tree through winit.
 x11rb = { version = "0.13", default-features = false }
 arboard = { workspace = true }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "desktop_app"
+path = "tests/desktop_app.rs"

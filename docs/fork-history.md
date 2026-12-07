@@ -11,7 +11,9 @@ result.
 2. **Merge.** Merge the condensed tip into the new tag in one merge commit, conflict markers and
    all.
 3. **Resolve.** Resolve the merge crate by crate, one commit per step, until the whole gate from
-   "Build and test" passes on the tip.
+   "Build and test" passes on the tip. The integration tests link as one binary (FORK.md): give
+   a new upstream test file a `mod` line in `tests/integration.rs`, and `git mv` a new upstream
+   snapshot to its `integration__` name.
 4. **Carve.** Rebuild the resolved tree as one commit per area on the new tag. `git blame` through
    the merge's second parent names the area of each line in `git diff <new-tag> <resolved-tip>`. A
    line the resolution changed goes to the area that owns the rest of its hunk.

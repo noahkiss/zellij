@@ -15,7 +15,7 @@ if [[ ! -d $snapshot_dir ]]; then
     exit 1
 fi
 
-prefix=${file:-*}
+prefix=integration__${file:-*}
 
 shopt -s nullglob
 candidates=("$snapshot_dir"/${prefix}__"$test_name".snap "$snapshot_dir"/${prefix}__"$test_name"-*.snap)

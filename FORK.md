@@ -9470,6 +9470,15 @@ Their `serial_test` locks apply only within one process.
 A nextest group now runs these tests one at a time across test processes.
 Other tests retain parallel execution. Production authentication behavior stays unchanged.
 
+### The whole-app integration tests link as one binary
+
+Each file in `zellij-integration-tests/tests/` is a module of one `integration` test binary.
+Upstream links one binary per file. Each binary is about 280 MB, so a run wrote about 25 GB.
+`desktop_app.rs` stays its own binary, because CI runs it alone under an X server.
+`tests/integration.rs` lists the modules. Its `every_test_file_is_a_module` test fails on an
+unlisted file. Every snapshot name gains an `integration__` prefix, because insta names a
+snapshot by its module path. The nextest overrides select tests by `module::` path, not by binary.
+
 ### `setup --harness-map`: shared harness facts and screen rules
 
 `zellij setup --harness-map [--json]` prints one inventory for Claude, Codex, OpenCode, Pi, and agy.
